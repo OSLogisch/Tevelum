@@ -1,0 +1,368 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/adapters/platform/device_secret_store.dart';
+import 'package:tevelum/adapters/telegram/tdlib_client.dart';
+import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
+import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+
+class _Secrets implements DeviceSecretStore {
+  final records = <DeviceSecretId, Uint8List>{};
+
+  @override
+  Future<Uint8List?> read(DeviceSecretId id) async {
+    final record = records[id];
+    return record == null ? null : Uint8List.fromList(record);
+  }
+
+  @override
+  Future<void> write(
+    DeviceSecretId id,
+    Uint8List value, {
+    required DeviceSecretAccess access,
+  }) async {
+    records[id] = Uint8List.fromList(value);
+  }
+
+  @override
+  Future<void> delete(DeviceSecretId id) async => records.remove(id);
+}
+
+class _Directories implements TelegramSessionDirectories {
+  bool held = false;
+  bool prepared = false;
+
+  @override
+  Future<TelegramSessionDirectoryLease> acquire(String profileId) async {
+    if (held) {
+      throw const TelegramProfileException(TelegramProfileError.sessionInUse);
+    }
+    held = true;
+    return _Lease(this);
+  }
+}
+
+class _Lease implements TelegramSessionDirectoryLease {
+  _Lease(this.owner);
+
+  final _Directories owner;
+
+  @override
+  String get databaseDirectory => '/sandbox/database';
+
+  @override
+  String get filesDirectory => '/sandbox/files';
+
+  @override
+  Future<bool> hasSessionData() async => owner.prepared;
+
+  @override
+  Future<void> prepare() async => owner.prepared = true;
+
+  @override
+  Future<void> remove() async => owner.prepared = false;
+
+  @override
+  Future<void> release() async => owner.held = false;
+}
+
+class _Wire implements TdlibWire {
+  final _events = StreamController<TdlibJson>.broadcast(sync: true);
+  final requests = <TdlibJson>[];
+  final replies = <String, TdlibJson>{};
+
+  @override
+  Stream<TdlibJson> get messages => _events.stream;
+
+  @override
+  Future<void> start() async => auth('WaitTdlibParameters');
+
+  @override
+  void send(TdlibJson request) {
+    requests.add(request);
+    final type = request['@type']! as String;
+    if (type == 'close') {
+      unawaited(finish());
+    } else {
+      final response = replies.remove(type) ?? {'@type': 'ok'};
+      _events.add({...response, '@extra': request['@extra']});
+    }
+  }
+
+  void auth(String step, [TdlibJson metadata = const {}]) {
+    _events.add({
+      '@type': 'updateAuthorizationState',
+      'authorization_state': {'@type': 'authorizationState$step', ...metadata},
+    });
+  }
+
+  void connection(String step) {
+    _events.add({
+      '@type': 'updateConnectionState',
+      'state': {'@type': 'connectionState$step'},
+    });
+  }
+
+  Future<void> finish() async {
+    auth('Closed');
+    await _events.close();
+  }
+}
+
+class _Fixture {
+  final secrets = _Secrets();
+  final directories = _Directories();
+  final wires = <_Wire>[];
+  late final profiles = TelegramProfileStore(
+    secrets: secrets,
+    directories: directories,
+  );
+  late final controller = TelegramAuthController(
+    profiles: profiles,
+    createClient: () {
+      final wire = _Wire();
+      wires.add(wire);
+      return TdlibClient(() => wire);
+    },
+    systemLanguageCode: 'de',
+    deviceModel: 'Synthetic fixture',
+    appVersion: '0.0.0',
+    now: () => now,
+  );
+  var now = DateTime.utc(2026);
+  late final String profileId = profiles.newProfileId();
+
+  Future<void> configure() => profiles.configure(
+    profileId,
+    apiId: 1,
+    apiHash: '00000000000000000000000000000000',
+    autoOpen: true,
+  );
+
+  Future<void> until(TelegramAuthStep step) async {
+    if (controller.state.step == step) return;
+    await controller.states
+        .firstWhere((state) => state.step == step)
+        .timeout(const Duration(seconds: 2));
+  }
+
+  _Wire get wire => wires.last;
+}
+
+void main() {
+  late _Fixture fixture;
+  late TelegramAuthController auth;
+
+  setUp(() async {
+    fixture = _Fixture();
+    auth = fixture.controller;
+    await fixture.configure();
+  });
+
+  tearDown(() => auth.dispose());
+
+  test(
+    'explicit offline startup skips an auto-open profile entirely',
+    () async {
+      await auth.start(fixture.profileId, offline: true, onlyAutoOpen: true);
+      expect(fixture.wires, isEmpty);
+      expect(fixture.directories.prepared, isFalse);
+      expect(auth.state.step, TelegramAuthStep.offline);
+    },
+  );
+
+  test(
+    'uses TDLib steps and distinguishes incorrect and expired inputs',
+    () async {
+      final opened = auth.start(fixture.profileId);
+      expect(auth.start(fixture.profileId), same(opened));
+      await opened;
+      final wire = fixture.wire;
+      wire.auth('WaitPhoneNumber');
+      await fixture.until(TelegramAuthStep.phone);
+      await auth.submitPhone('+12025550100');
+      expect(wire.requests.last['@type'], 'setAuthenticationPhoneNumber');
+
+      wire.auth('WaitCode', {
+        'code_info': {
+          'type': {'@type': 'authenticationCodeTypeTelegramMessage'},
+          'next_type': {'@type': 'authenticationCodeTypeSms'},
+          'timeout': 4,
+        },
+      });
+      await fixture.until(TelegramAuthStep.code);
+      expect(auth.state.code?.delivery, TelegramCodeDelivery.telegram);
+      expect(auth.resendCode, throwsStateError);
+      fixture.now = fixture.now.add(const Duration(seconds: 4));
+      await auth.resendCode();
+      expect(wire.requests.last['@type'], 'resendAuthenticationCode');
+
+      wire.replies['checkAuthenticationCode'] = {
+        '@type': 'error',
+        'code': 400,
+        'message': 'PHONE_CODE_INVALID',
+      };
+      await auth.submitCode('0000');
+      expect(auth.state.problem, TelegramAuthProblem.invalidCode);
+      wire.replies['checkAuthenticationCode'] = {
+        '@type': 'error',
+        'code': 400,
+        'message': 'PHONE_CODE_EXPIRED',
+      };
+      await auth.submitCode('0000');
+      expect(auth.state.problem, TelegramAuthProblem.expiredCode);
+
+      wire.auth('WaitPassword');
+      await fixture.until(TelegramAuthStep.password);
+      wire.replies['checkAuthenticationPassword'] = {
+        '@type': 'error',
+        'code': 400,
+        'message': 'PASSWORD_HASH_INVALID',
+      };
+      await auth.submitPassword('sample password');
+      expect(auth.state.problem, TelegramAuthProblem.invalidPassword);
+      await auth.submitPassword('sample second password');
+
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.connection('Ready');
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+      expect(auth.state.accountId, 42);
+      expect(auth.state.onlineReady, isTrue);
+      expect(fixture.wires, hasLength(1));
+    },
+  );
+
+  test(
+    'cold start uses the same protected database key and skips input',
+    () async {
+      await auth.start(fixture.profileId);
+      await Future<void>.delayed(Duration.zero);
+      final firstParameters = fixture.wire.requests.single;
+      expect(
+        base64Decode(firstParameters['database_encryption_key']! as String),
+        hasLength(32),
+      );
+      await auth.close();
+      await auth.start(fixture.profileId, onlyAutoOpen: true);
+      final wire = fixture.wire;
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+      expect(
+        wire.requests.first,
+        containsPair(
+          'database_encryption_key',
+          firstParameters['database_encryption_key'],
+        ),
+      );
+      expect(
+        wire.requests.first,
+        containsPair(
+          'database_directory',
+          firstParameters['database_directory'],
+        ),
+      );
+      expect(wire.requests.map((request) => request['@type']), [
+        'setTdlibParameters',
+        'getMe',
+      ]);
+    },
+  );
+
+  test(
+    'offline logout persists and resumes before allowing online work',
+    () async {
+      await auth.start(fixture.profileId);
+      fixture.wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      fixture.wire.auth('Ready');
+      fixture.wire.connection('WaitingForNetwork');
+      await fixture.until(TelegramAuthStep.ready);
+      await auth.logout();
+      expect(auth.state.problem, TelegramAuthProblem.network);
+      expect(
+        (await fixture.profiles.getProfile(fixture.profileId))?.pendingLogout,
+        isTrue,
+      );
+      expect(
+        fixture.wire.requests.map((request) => request['@type']),
+        isNot(contains('logOut')),
+      );
+      await auth.close();
+
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.loggingOut);
+      await Future<void>.delayed(Duration.zero);
+      expect(wire.requests.last['@type'], 'logOut');
+      expect(auth.state.onlineReady, isFalse);
+      wire.auth('LoggingOut');
+      await wire.finish();
+      await fixture.until(TelegramAuthStep.offline);
+      expect(
+        (await fixture.profiles.getProfile(fixture.profileId))?.pendingLogout,
+        isFalse,
+      );
+      expect(fixture.directories.prepared, isFalse);
+      expect(
+        fixture.secrets.records.keys.map((id) => id.namespace),
+        isNot(contains(DeviceSecretNamespace.telegramDatabase)),
+      );
+    },
+  );
+
+  test(
+    'online logout resolves only after TDLib closes and cleanup finishes',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+
+      var finished = false;
+      final pending = auth.logout().then((_) => finished = true);
+      await fixture.until(TelegramAuthStep.loggingOut);
+      await Future<void>.delayed(Duration.zero);
+      expect(finished, isFalse);
+      expect(fixture.directories.prepared, isTrue);
+
+      wire.auth('LoggingOut');
+      await wire.finish();
+      await pending;
+      expect(finished, isTrue);
+      expect(fixture.directories.prepared, isFalse);
+    },
+  );
+
+  test('missing database key prevents opening a native client', () async {
+    await auth.start(fixture.profileId);
+    await auth.close();
+    fixture.secrets.records.removeWhere(
+      (id, _) => id.namespace == DeviceSecretNamespace.telegramDatabase,
+    );
+
+    await auth.start(fixture.profileId);
+    await fixture.until(TelegramAuthStep.failed);
+    expect(auth.state.problem, TelegramAuthProblem.missingDatabaseKey);
+    expect(fixture.wires, hasLength(1));
+    expect(fixture.directories.prepared, isTrue);
+  });
+
+  test(
+    'unsupported verification exposes the typed step without raw metadata',
+    () async {
+      await auth.start(fixture.profileId);
+      fixture.wire.auth('WaitEmailCode', {
+        'code_info': {'pattern': 'sample'},
+      });
+      await fixture.until(TelegramAuthStep.extraVerification);
+      expect(auth.state.verificationStatus, TdlibAuthStep.emailCode);
+      await auth.close();
+      expect(auth.state.step, TelegramAuthStep.offline);
+    },
+  );
+}

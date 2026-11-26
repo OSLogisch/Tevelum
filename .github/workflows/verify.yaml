@@ -1,0 +1,41 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set up Flutter
+        run: |
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Install Linux test libraries
+        run: sudo apt-get update && sudo apt-get install -y libsodium23 libzstd1
+      - run: flutter --version
+      - run: flutter pub get --enforce-lockfile
+      - run: dart pub get --enforce-lockfile
+        working-directory: packages/tvl_core
+      - run: dart format --output=none --set-exit-if-changed lib test packages tool
+      - run: flutter analyze
+      - run: flutter test
+      - name: Test TVL core
+        working-directory: packages/tvl_core
+        run: |
+          dart analyze
+          dart test
+      - name: Test independent TVL reference decoder
+        run: python3 -m unittest discover -s test_vectors -v
+      - name: Verify Dart and Python recovery interoperability
+        run: dart run tool/local_roundtrip.dart
