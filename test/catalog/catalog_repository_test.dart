@@ -1,0 +1,213 @@
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sodium/sodium.dart';
+import 'package:sqlite3/open.dart';
+import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+
+void _openSqliteForLinux() => open.overrideFor(
+  OperatingSystem.linux,
+  () => DynamicLibrary.open('libsqlite3.so.0'),
+);
+
+String _id(int value) => value.toRadixString(16).padLeft(32, '0');
+
+void main() {
+  late Sodium sodium;
+  late SecureKey master;
+  late Directory directory;
+  late String path;
+  late CatalogRepository repository;
+
+  CatalogRepository open({int workspace = 1}) => CatalogRepository.open(
+    path: path,
+    sodium: sodium,
+    masterKey: master,
+    installationId: Uint8List(16),
+    workspace: _id(workspace),
+  );
+
+  setUpAll(() async {
+    if (Platform.isLinux) {
+      _openSqliteForLinux();
+    }
+    final library =
+        Platform.environment['TEVELUM_SODIUM_LIBRARY'] ?? 'libsodium.so.23';
+    sodium = await SodiumInit.init(() => DynamicLibrary.open(library));
+  });
+
+  setUp(() async {
+    master = sodium.secureRandom(32);
+    directory = await Directory.systemTemp.createTemp('tevelum-catalog-');
+    path = '${directory.path}/catalog.sqlite';
+    repository = open();
+  });
+
+  tearDown(() async {
+    repository.close();
+    master.dispose();
+    await directory.delete(recursive: true);
+  });
+
+  test('tracks local tree revisions and rolls back invalid moves', () {
+    final parent = _id(2);
+    final child = _id(3);
+    repository.createFolder(id: parent, name: 'Parent');
+    repository.createFolder(id: child, parent: parent, name: 'Child');
+    repository.putFile(id: _id(4), parent: child, name: 'Document.txt');
+    expect(repository.revision, 2);
+
+    expect(
+      () => repository.moveFolder(parent, parent: child, order: 0),
+      throwsA(
+        isA<CatalogException>().having(
+          (error) => error.code,
+          'code',
+          CatalogError.invalidTree,
+        ),
+      ),
+    );
+    expect(
+      () => repository.deleteFolder(child),
+      throwsA(isA<CatalogException>()),
+    );
+    expect(repository.revision, 2);
+    expect(
+      repository.listChildren(CatalogItemKind.folder, parent: parent).single.id,
+      child,
+    );
+    repository.moveFolder(child, order: 2);
+    expect(
+      repository.listChildren(CatalogItemKind.folder).map((item) => item.id),
+      [parent, child],
+    );
+    expect(repository.revision, 3);
+  });
+
+  test('normalizes Unicode prefixes and checks words beyond 16 scalars', () {
+    repository.createFolder(id: _id(2), name: 'Énergie 東京 Straße １２３');
+    repository.putFile(id: _id(3), name: 'abcdefghijklmnop-Archive');
+    repository.putFile(id: _id(4), name: 'abcdefghijklmnopOther Archive');
+    repository.putFile(id: _id(5), name: 'abcdefghijklmnopTarget Archive');
+
+    expect(repository.search('E\u0301NER 東 １２').single.id, _id(2));
+    expect(repository.search('ABCDEFGHIJKLMNOP').map((item) => item.id), [
+      _id(3),
+      _id(4),
+      _id(5),
+    ]);
+    expect(repository.search('abcdefghijklmnopTa Arch').single.id, _id(5));
+    expect(repository.search('abcdefghijklmnopWrong'), isEmpty);
+
+    repository.renameFolder(_id(2), 'Praxis');
+    expect(repository.search('éner'), isEmpty);
+    expect(repository.search('prax').single.id, _id(2));
+  });
+
+  test('paginates children and search stably across equal sort values', () {
+    for (var index = 2; index < 54; index++) {
+      repository.putFile(id: _id(index), name: 'Shared $index');
+    }
+    final children = repository.listChildren(CatalogItemKind.file);
+    expect(children, hasLength(50));
+    final nextChildren = repository.listChildren(
+      CatalogItemKind.file,
+      after: (order: children.last.order, id: children.last.id),
+    );
+    expect(nextChildren.map((item) => item.id), [_id(52), _id(53)]);
+
+    final matches = repository.search('shared');
+    expect(matches, hasLength(50));
+    final nextMatches = repository.search(
+      'shared',
+      after: (kind: matches.last.kind, id: matches.last.id),
+    );
+    expect(nextMatches.map((item) => item.id), [_id(52), _id(53)]);
+  });
+
+  test('authenticates encrypted rows against their scope and primary key', () {
+    const marker = 'localPrivateName-synthetic-1629';
+    const mime = 'application/synthetic-test';
+    repository.putFile(id: _id(2), name: marker, mime: mime);
+    repository.putFile(id: _id(3), name: marker, mime: mime);
+    final other = open(workspace: 9);
+    addTearDown(other.close);
+    expect(other.search(marker), isEmpty);
+
+    final inspection = sqlite3.open(path);
+    try {
+      final blobs = inspection.select('SELECT metadata FROM files ORDER BY id');
+      expect(blobs[0]['metadata'], isA<Uint8List>());
+      expect(blobs[0]['metadata'], isNot(equals(blobs[1]['metadata'])));
+      for (final file in directory.listSync().whereType<File>()) {
+        final contents = String.fromCharCodes(file.readAsBytesSync());
+        expect(contents, isNot(contains(marker)));
+        expect(contents, isNot(contains(mime)));
+      }
+      inspection.execute('UPDATE files SET metadata = ? WHERE id = ?', [
+        blobs[0]['metadata'],
+        _id(3),
+      ]);
+      expect(
+        () => repository.listChildren(CatalogItemKind.file),
+        throwsA(
+          isA<CatalogException>().having(
+            (error) => error.code,
+            'code',
+            CatalogError.corrupt,
+          ),
+        ),
+      );
+    } finally {
+      inspection.dispose();
+    }
+  });
+
+  test('rejects another workspace key before any row can be written', () {
+    final other = sodium.secureRandom(32);
+    addTearDown(other.dispose);
+    expect(
+      () => CatalogRepository.open(
+        path: path,
+        sodium: sodium,
+        masterKey: other,
+        installationId: Uint8List(16),
+        workspace: _id(1),
+      ),
+      throwsA(
+        isA<CatalogException>().having(
+          (error) => error.code,
+          'code',
+          CatalogError.corrupt,
+        ),
+      ),
+    );
+    repository.createFolder(id: _id(2), name: 'Existing workspace');
+    expect(repository.search('existing').single.id, _id(2));
+  });
+
+  test('reopens version one and refuses an unknown schema version', () {
+    repository.createFolder(id: _id(3), name: 'Persisted name');
+    repository.close();
+    final reopened = open();
+    expect(reopened.search('persist').single.id, _id(3));
+    reopened.close();
+
+    final inspection = sqlite3.open(path);
+    inspection.userVersion = 2;
+    inspection.dispose();
+    expect(
+      () => open(),
+      throwsA(
+        isA<CatalogException>().having(
+          (error) => error.code,
+          'code',
+          CatalogError.unsupportedSchema,
+        ),
+      ),
+    );
+  });
+}

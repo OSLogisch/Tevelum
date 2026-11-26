@@ -8,6 +8,8 @@ import 'format.dart';
 import 'manifest.dart';
 import 'tvl_codec.dart';
 
+enum TvlCompressionMode { off, auto, on }
+
 typedef TvlReadChunk = Future<Uint8List> Function(int maxBytes);
 typedef TvlWriteDocument =
     Future<void> Function(String name, Stream<Uint8List> bytes);
@@ -29,6 +31,7 @@ final class TvlArchive {
     required TvlReadChunk read,
     required TvlWriteDocument write,
     int fragmentBytes = defaultFragmentBytes,
+    TvlCompressionMode compressionMode = TvlCompressionMode.auto,
     String? mime,
     DateTime? created,
     DateTime? modified,
@@ -48,6 +51,7 @@ final class TvlArchive {
     final id = _hex(objectId);
     final parts = <Map<String, Object>>[];
     final codecs = <TvlRecordCodec>{};
+    bool? compressionEnabled;
     final content = _hash();
     String contentHash;
     try {
@@ -67,6 +71,12 @@ final class TvlArchive {
             fragmentNumber: number,
             plaintextLimit: plainBytes,
             onRecord: codecs.add,
+            shouldCompress: (bytes) =>
+                compressionEnabled ??= switch (compressionMode) {
+                  TvlCompressionMode.off => false,
+                  TvlCompressionMode.auto => _shouldCompress(bytes),
+                  TvlCompressionMode.on => true,
+                },
           );
           final name = '${id}_${number.toString().padLeft(6, '0')}.tvlf';
           await write(name, () async* {
@@ -216,6 +226,29 @@ final class TvlArchive {
         _compression(codecs) != manifest.compression) {
       throw _mismatch;
     }
+  }
+
+  bool _shouldCompress(Uint8List bytes) {
+    final compression = _codec.compression;
+    if (compression == null ||
+        _startsWith(bytes, const [0xff, 0xd8, 0xff]) ||
+        _startsWith(bytes, const [0x1f, 0x8b]) ||
+        _startsWith(bytes, const [0x50, 0x4b]) ||
+        _startsWith(bytes, const [0x89, 0x50, 0x4e, 0x47]) ||
+        _startsWith(bytes, const [0x66, 0x74, 0x79, 0x70], offset: 4)) {
+      return false;
+    }
+    final sample = Uint8List.sublistView(bytes, 0, min(bytes.length, 65536));
+    final compressed = compression.compressIfSmaller(sample);
+    return compressed != null && compressed.length * 100 <= sample.length * 95;
+  }
+
+  static bool _startsWith(Uint8List bytes, List<int> magic, {int offset = 0}) {
+    if (bytes.length < magic.length + offset) return false;
+    for (var index = 0; index < magic.length; index++) {
+      if (bytes[offset + index] != magic[index]) return false;
+    }
+    return true;
   }
 
   GenericHashConsumer _hash() =>

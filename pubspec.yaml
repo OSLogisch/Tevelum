@@ -8,13 +8,17 @@ environment:
 
 dependencies:
   ffi: ^2.1.4
+  file_selector: 1.1.0
+  path_provider: 2.1.6
+  sodium: 3.4.6
+  sqlite3: 2.9.4
+  unorm_dart: 0.3.3
   tvl_core:
     path: packages/tvl_core
   flutter:
     sdk: flutter
 
 dev_dependencies:
-  sodium: 3.4.6
   crypto: ^3.0.7
   flutter_test:
     sdk: flutter

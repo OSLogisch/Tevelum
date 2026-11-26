@@ -1,0 +1,274 @@
+import 'package:flutter/material.dart';
+
+import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../services/telegram_workspace.dart';
+
+class TelegramSettings extends StatefulWidget {
+  const TelegramSettings({super.key, required this.workspace});
+
+  final TelegramWorkspace? workspace;
+
+  @override
+  State<TelegramSettings> createState() => _TelegramSettingsState();
+}
+
+class _TelegramSettingsState extends State<TelegramSettings> {
+  final _apiId = TextEditingController();
+  final _apiHash = TextEditingController();
+  final _input = TextEditingController();
+  var _autoOpen = true;
+  var _working = false;
+  var _configured = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshProfile();
+  }
+
+  Future<void> _refreshProfile() async {
+    try {
+      final configured = await widget.workspace?.hasProfile() ?? false;
+      if (mounted) setState(() => _configured = configured);
+    } on Object {
+      if (mounted)
+        setState(() => _error = 'Das Telegram-Profil ist nicht zugänglich.');
+    }
+  }
+
+  @override
+  void dispose() {
+    _apiId.dispose();
+    _apiHash.dispose();
+    _input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() task) async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _error = null;
+    });
+    try {
+      await task();
+      await _refreshProfile();
+    } on Object {
+      if (mounted)
+        setState(() => _error = 'Die Telegram-Aktion ist fehlgeschlagen.');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _remove(TelegramWorkspace workspace) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Telegram von diesem Gerät entfernen'),
+        content: const Text(
+          'Die lokale Sitzung wird gelöscht. Telegram kann die Sitzung '
+          'weiterhin unter Einstellungen → Geräte anzeigen. Dort kannst du '
+          'den serverseitigen Zugriff beenden.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Entfernen'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await _run(() => workspace.removeLocalSession(forgetConfiguration: true));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final workspace = widget.workspace;
+    if (workspace == null || !workspace.liveApproved) {
+      return ListTile(
+        leading: const Icon(Icons.link_off),
+        title: const Text('Telegram-Verbindung'),
+        subtitle: Text(
+          workspace == null
+              ? 'Kein Telegram-Profil eingerichtet'
+              : 'Telegram ist für diesen Build gesperrt.',
+        ),
+      );
+    }
+    final auth = workspace.auth;
+    return StreamBuilder<TelegramAuthState>(
+      stream: auth.states,
+      initialData: auth.state,
+      builder: (context, snapshot) {
+        final state = snapshot.data ?? auth.state;
+        final step = state.step;
+        final problem = _problem(state.problem);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Telegram-Verbindung',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Tevelum ist unabhängig und verbindet dein Gerät über die Telegram-API.',
+            ),
+            const SizedBox(height: 16),
+            if (_error case final error?) Text(error),
+            if (problem != null)
+              Semantics(liveRegion: true, child: Text(problem)),
+            if (_working) const LinearProgressIndicator(),
+            if (step == TelegramAuthStep.opening ||
+                step == TelegramAuthStep.closing ||
+                step == TelegramAuthStep.loggingOut)
+              const LinearProgressIndicator()
+            else if (step == TelegramAuthStep.ready)
+              Text(
+                'Konto ${state.accountId ?? ''} · ${state.onlineReady ? 'Online' : 'Offline'}',
+              )
+            else if (step == TelegramAuthStep.phone ||
+                step == TelegramAuthStep.code ||
+                step == TelegramAuthStep.password) ...[
+              TextField(
+                key: ValueKey(step),
+                controller: _input,
+                enabled: !_working,
+                obscureText: step != TelegramAuthStep.phone,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: step == TelegramAuthStep.phone
+                    ? TextInputType.phone
+                    : TextInputType.text,
+                decoration: InputDecoration(labelText: _label(state)),
+              ),
+              const SizedBox(height: 8),
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(() {
+                        final input = _input.text;
+                        _input.clear();
+                        return switch (step) {
+                          TelegramAuthStep.phone => auth.submitPhone(input),
+                          TelegramAuthStep.code => auth.submitCode(input),
+                          _ => auth.submitPassword(input),
+                        };
+                      }),
+                child: const Text('Weiter'),
+              ),
+            ] else if (step == TelegramAuthStep.extraVerification)
+              const Text(
+                'Telegram verlangt eine zusätzliche Prüfung. Du kannst lokal weiterarbeiten.',
+              )
+            else if (_configured)
+              FilledButton(
+                onPressed: _working ? null : () => _run(workspace.start),
+                child: const Text('Telegram öffnen'),
+              )
+            else ...[
+              TextField(
+                controller: _apiId,
+                keyboardType: TextInputType.number,
+                enableSuggestions: false,
+                decoration: const InputDecoration(labelText: 'API-ID'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _apiHash,
+                obscureText: true,
+                enableSuggestions: false,
+                autocorrect: false,
+                decoration: const InputDecoration(labelText: 'API-Hash'),
+              ),
+              SwitchListTile(
+                value: _autoOpen,
+                onChanged: _working
+                    ? null
+                    : (value) => setState(() => _autoOpen = value),
+                title: const Text('Telegram beim Start öffnen'),
+              ),
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(() {
+                        final apiId = int.tryParse(_apiId.text);
+                        final hash = _apiHash.text;
+                        _apiId.clear();
+                        _apiHash.clear();
+                        if (apiId == null) {
+                          throw const FormatException('Invalid API ID');
+                        }
+                        return workspace.configure(
+                          apiId: apiId,
+                          apiHash: hash,
+                          autoOpen: _autoOpen,
+                        );
+                      }),
+                child: const Text('Telegram verbinden'),
+              ),
+            ],
+            if (_configured) ...[
+              const SizedBox(height: 12),
+              OutlinedButton(
+                onPressed: _working ? null : () => _run(auth.close),
+                child: const Text('Offline arbeiten'),
+              ),
+              if (step == TelegramAuthStep.ready)
+                OutlinedButton(
+                  onPressed: _working ? null : () => _run(auth.logout),
+                  child: const Text('Von Telegram abmelden'),
+                ),
+              TextButton(
+                onPressed: _working ? null : () => _remove(workspace),
+                child: const Text('Nur von diesem Gerät entfernen'),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  String _label(TelegramAuthState state) => switch (state.step) {
+    TelegramAuthStep.phone => 'Telefonnummer mit Ländervorwahl',
+    TelegramAuthStep.password => 'Telegram-2FA-Passwort',
+    _ => switch (state.code?.delivery) {
+      TelegramCodeDelivery.telegram => 'Bestätigungscode aus Telegram',
+      TelegramCodeDelivery.sms => 'SMS-Bestätigungscode',
+      TelegramCodeDelivery.call => 'Bestätigungscode aus dem Anruf',
+      _ => 'Telegram-Bestätigungscode',
+    },
+  };
+
+  String? _problem(TelegramAuthProblem? problem) => switch (problem) {
+    null => null,
+    TelegramAuthProblem.invalidPhone => 'Die Telefonnummer ist ungültig.',
+    TelegramAuthProblem.invalidCode => 'Der Bestätigungscode ist falsch.',
+    TelegramAuthProblem.expiredCode => 'Der Bestätigungscode ist abgelaufen.',
+    TelegramAuthProblem.invalidPassword =>
+      'Das Telegram-2FA-Passwort ist falsch.',
+    TelegramAuthProblem.network => 'Telegram ist derzeit offline.',
+    TelegramAuthProblem.missingDatabaseKey =>
+      'Der lokale Sitzungsschlüssel fehlt.',
+    TelegramAuthProblem.invalidDatabaseKey =>
+      'Die Telegram-Sitzung konnte nicht entschlüsselt werden.',
+    TelegramAuthProblem.unlockCancelled =>
+      'Die Geräteentsperrung wurde abgebrochen.',
+    TelegramAuthProblem.sessionRevoked =>
+      'Telegram hat die Sitzung widerrufen.',
+    TelegramAuthProblem.logoutPending =>
+      'Die Abmeldung wird beim nächsten Online-Start fortgesetzt.',
+    TelegramAuthProblem.timeout =>
+      'Telegram hat nicht rechtzeitig geantwortet.',
+    _ => 'Die Telegram-Sitzung ist derzeit nicht verfügbar.',
+  };
+}

@@ -1,0 +1,85 @@
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:sodium/sodium.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+import 'local_archive_service.dart';
+import 'local_vault.dart';
+
+final class LocalArchiveJobs {
+  const LocalArchiveJobs();
+
+  static var _running = false;
+
+  static bool get supportsNativePaths => LocalArchiveService.isSupported;
+
+  Future<void> encrypt({
+    required String password,
+    required Uint8List wrapper,
+    required String source,
+    required String destination,
+  }) => _withArchive(password, wrapper, (service, master) async {
+    await service.encrypt(
+      masterKey: master,
+      sourcePath: source,
+      destinationDirectory: destination,
+    );
+  });
+
+  Future<void> recover({
+    required String password,
+    required Uint8List wrapper,
+    required String manifest,
+    required List<String> fragments,
+    required String destination,
+  }) => _withArchive(password, wrapper, (service, master) async {
+    await service.restore(
+      masterKey: master,
+      manifestPath: manifest,
+      fragmentPaths: fragments,
+      destinationDirectory: destination,
+    );
+  });
+
+  static Future<void> _withArchive(
+    String password,
+    Uint8List wrapper,
+    Future<void> Function(LocalArchiveService service, SecureKey master) job,
+  ) async {
+    if (_running) {
+      throw const TvlException(
+        TvlErrorCode.conflict,
+        'A local transfer is active',
+      );
+    }
+    _running = true;
+    try {
+      await Isolate.run(() async {
+        final sodium = await LocalVault.openSodium();
+        final root = File(Platform.resolvedExecutable).parent.path;
+        final zstdLibrary = DynamicLibrary.open(
+          Platform.isLinux
+              ? 'libzstd.so.1'
+              : '$root${Platform.pathSeparator}libzstd.dll',
+        );
+        final codec = TvlCodec(
+          sodium,
+          LocalVault.sodiumLibrary(),
+          compression: ZstdCodec(zstdLibrary),
+        );
+        final archive = TvlArchive(sodium, codec);
+        final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+        try {
+          await job(LocalArchiveService(archive, sodium), master);
+        } finally {
+          master.dispose();
+        }
+      });
+    } finally {
+      _running = false;
+    }
+  }
+}

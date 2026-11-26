@@ -1,0 +1,113 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import '../adapters/platform/device_secret_store.dart';
+import '../adapters/platform/native_telegram_storage.dart';
+import '../adapters/telegram/tdlib_client.dart';
+import '../adapters/telegram/telegram_auth_controller.dart';
+import '../adapters/telegram/telegram_profile_store.dart';
+
+/// Connects the account settings to one local Telegram profile.
+final class TelegramWorkspace {
+  TelegramWorkspace({
+    required this.liveApproved,
+    DeviceSecretStore secrets = const NativeDeviceSecretStore(),
+    TelegramSessionDirectories directories =
+        const NativeTelegramSessionDirectories(),
+    TdlibClient Function()? createClient,
+  }) : _secrets = secrets {
+    _profiles = TelegramProfileStore(
+      secrets: secrets,
+      directories: directories,
+    );
+    auth = TelegramAuthController(
+      profiles: _profiles,
+      createClient: createClient ?? TdlibClient.native,
+      systemLanguageCode: 'de',
+      deviceModel: 'Tevelum',
+      appVersion: '0.1.0',
+    );
+  }
+
+  static const _pointer = DeviceSecretId(
+    DeviceSecretNamespace.telegramProfile,
+    '00000000000000000000000000000000',
+  );
+  static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
+
+  final DeviceSecretStore _secrets;
+  final bool liveApproved;
+  late final TelegramProfileStore _profiles;
+  late final TelegramAuthController auth;
+
+  Future<String?> _selected() async {
+    final raw = await _secrets.read(_pointer);
+    if (raw == null) return null;
+    try {
+      final id = ascii.decode(raw);
+      if (id.length != 32 ||
+          !_profileShape.hasMatch(id) ||
+          id == _pointer.scope) {
+        throw const TelegramProfileException(
+          TelegramProfileError.corruptRecord,
+        );
+      }
+      return id;
+    } finally {
+      raw.fillRange(0, raw.length, 0);
+    }
+  }
+
+  Future<bool> hasProfile() async {
+    if (!liveApproved) return false;
+    final id = await _selected();
+    return id != null && await _profiles.getProfile(id) != null;
+  }
+
+  Future<void> start({bool offline = false, bool onlyAutoOpen = false}) async {
+    if (!liveApproved || offline) return;
+    final id = await _selected();
+    if (id != null && await _profiles.getProfile(id) != null) {
+      await auth.start(id, onlyAutoOpen: onlyAutoOpen);
+    }
+  }
+
+  Future<void> configure({
+    required int apiId,
+    required String apiHash,
+    required bool autoOpen,
+  }) async {
+    if (!liveApproved) return;
+    var id = await _selected();
+    if (id == null) {
+      do {
+        id = _profiles.newProfileId();
+      } while (id == _pointer.scope);
+      final raw = Uint8List.fromList(ascii.encode(id));
+      try {
+        await _secrets.write(
+          _pointer,
+          raw,
+          access: DeviceSecretAccess.deviceBound,
+        );
+      } finally {
+        raw.fillRange(0, raw.length, 0);
+      }
+    }
+    await _profiles.configure(
+      id,
+      apiId: apiId,
+      apiHash: apiHash,
+      autoOpen: autoOpen,
+    );
+    await auth.start(id);
+  }
+
+  Future<void> removeLocalSession({bool forgetConfiguration = false}) async {
+    if (!liveApproved) return;
+    final id = await _selected();
+    if (id == null) return;
+    await auth.removeLocalSession(id, forgetConfiguration: forgetConfiguration);
+    if (forgetConfiguration) await _secrets.delete(_pointer);
+  }
+}

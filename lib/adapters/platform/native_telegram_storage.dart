@@ -1,0 +1,130 @@
+import 'package:flutter/services.dart';
+
+import '../telegram/telegram_profile_store.dart';
+import 'device_secret_store.dart';
+
+const _channel = MethodChannel('app.tevelum/private_storage');
+
+final class NativeDeviceSecretStore implements DeviceSecretStore {
+  const NativeDeviceSecretStore();
+
+  @override
+  Future<Uint8List?> read(DeviceSecretId id) =>
+      _invoke<Uint8List>('secretRead', {'id': _recordId(id)});
+
+  @override
+  Future<void> write(
+    DeviceSecretId id,
+    Uint8List value, {
+    required DeviceSecretAccess access,
+  }) async {
+    await _invoke<void>('secretWrite', {
+      'id': _recordId(id),
+      'value': value,
+      'access': access.name,
+    });
+  }
+
+  @override
+  Future<void> delete(DeviceSecretId id) async {
+    await _invoke<void>('secretDelete', {'id': _recordId(id)});
+  }
+
+  static String _recordId(DeviceSecretId id) =>
+      '${id.namespace.name}.${id.scope}';
+
+  static Future<T?> _invoke<T>(
+    String method,
+    Map<String, Object> arguments,
+  ) async {
+    try {
+      return await _channel.invokeMethod<T>(method, arguments);
+    } on MissingPluginException {
+      throw const DeviceSecretStoreException(
+        DeviceSecretStoreError.unavailable,
+      );
+    } on PlatformException catch (error) {
+      final code = switch (error.code) {
+        'unlockCancelled' => DeviceSecretStoreError.unlockCancelled,
+        'accessDenied' => DeviceSecretStoreError.accessDenied,
+        _ => DeviceSecretStoreError.unavailable,
+      };
+      throw DeviceSecretStoreException(code);
+    }
+  }
+}
+
+final class NativeTelegramSessionDirectories
+    implements TelegramSessionDirectories {
+  const NativeTelegramSessionDirectories();
+
+  @override
+  Future<TelegramSessionDirectoryLease> acquire(String profileId) async {
+    final data = await _invokeDirectory<Map<Object?, Object?>>(
+      'sessionAcquire',
+      {'profileId': profileId},
+    );
+    if (data case {
+      'token': final String token,
+      'databaseDirectory': final String database,
+      'filesDirectory': final String files,
+    } when token.isNotEmpty && database.isNotEmpty && files.isNotEmpty) {
+      return _NativeDirectoryLease(token, database, files);
+    }
+    throw const DeviceSecretStoreException(DeviceSecretStoreError.unavailable);
+  }
+}
+
+final class _NativeDirectoryLease implements TelegramSessionDirectoryLease {
+  const _NativeDirectoryLease(
+    this._token,
+    this.databaseDirectory,
+    this.filesDirectory,
+  );
+
+  final String _token;
+
+  @override
+  final String databaseDirectory;
+
+  @override
+  final String filesDirectory;
+
+  @override
+  Future<bool> hasSessionData() async =>
+      await _invoke<bool>('sessionHasData') ??
+      (throw const DeviceSecretStoreException(
+        DeviceSecretStoreError.unavailable,
+      ));
+
+  @override
+  Future<void> prepare() async => _invoke<void>('sessionPrepare');
+
+  @override
+  Future<void> remove() async => _invoke<void>('sessionRemove');
+
+  @override
+  Future<void> release() async => _invoke<void>('sessionRelease');
+
+  Future<T?> _invoke<T>(String method) =>
+      _invokeDirectory<T>(method, {'token': _token});
+}
+
+Future<T?> _invokeDirectory<T>(
+  String method,
+  Map<String, Object> arguments,
+) async {
+  try {
+    return await _channel.invokeMethod<T>(method, arguments);
+  } on MissingPluginException {
+    throw const DeviceSecretStoreException(DeviceSecretStoreError.unavailable);
+  } on PlatformException catch (error) {
+    if (error.code == 'sessionInUse') {
+      throw const TelegramProfileException(TelegramProfileError.sessionInUse);
+    }
+    final code = error.code == 'accessDenied'
+        ? DeviceSecretStoreError.accessDenied
+        : DeviceSecretStoreError.unavailable;
+    throw DeviceSecretStoreException(code);
+  }
+}

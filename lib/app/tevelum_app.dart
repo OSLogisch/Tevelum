@@ -1,4 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
+import '../features/files/local_file_actions.dart';
+import '../features/files/vault_setup_dialog.dart';
+import '../features/settings/telegram_settings.dart';
+import '../services/local_vault.dart';
+import '../services/telegram_workspace.dart';
 
 enum _Section {
   files('Files', Icons.folder_outlined),
@@ -12,14 +20,23 @@ enum _Section {
 }
 
 class TevelumApp extends StatelessWidget {
-  const TevelumApp({super.key});
+  const TevelumApp({
+    super.key,
+    this.vault,
+    this.telegram,
+    this.offline = false,
+  });
+
+  final LocalVault? vault;
+  final TelegramWorkspace? telegram;
+  final bool offline;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Tevelum',
     theme: _theme(Brightness.light),
     darkTheme: _theme(Brightness.dark),
-    home: const _Workspace(),
+    home: _Workspace(vault: vault, telegram: telegram, offline: offline),
   );
 
   static ThemeData _theme(Brightness brightness) {
@@ -72,7 +89,15 @@ class TevelumApp extends StatelessWidget {
 }
 
 class _Workspace extends StatefulWidget {
-  const _Workspace();
+  const _Workspace({
+    required this.vault,
+    required this.telegram,
+    required this.offline,
+  });
+
+  final LocalVault? vault;
+  final TelegramWorkspace? telegram;
+  final bool offline;
 
   @override
   State<_Workspace> createState() => _WorkspaceState();
@@ -80,6 +105,41 @@ class _Workspace extends StatefulWidget {
 
 class _WorkspaceState extends State<_Workspace> {
   var _section = _Section.files;
+  var _hasVault = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshVault());
+    unawaited(_startTelegram());
+  }
+
+  Future<void> _startTelegram() async {
+    try {
+      await widget.telegram?.start(offline: widget.offline, onlyAutoOpen: true);
+    } on Object {
+      // The settings view surfaces availability when the user opens it.
+    }
+  }
+
+  Future<void> _refreshVault() async {
+    final vault = widget.vault;
+    if (vault == null) return;
+    try {
+      final exists = await vault.exists();
+      if (mounted) setState(() => _hasVault = exists);
+    } on Object {
+      // Setup reports storage failures when the user opens it.
+    }
+  }
+
+  Future<void> _setup(VaultSetupMode mode) async {
+    final vault = widget.vault;
+    if (vault == null) return;
+    if (await showVaultSetup(context, vault, mode) && mounted) {
+      setState(() => _hasVault = true);
+    }
+  }
 
   void _select(int index) {
     setState(() => _section = _Section.values[index]);
@@ -104,16 +164,30 @@ class _WorkspaceState extends State<_Workspace> {
                 const SizedBox(height: 16),
                 ...switch (_section) {
                   _Section.files => [
-                    const ListTile(
-                      leading: Icon(Icons.lock_outline),
-                      title: Text('Lokalen Tresor erstellen'),
-                      subtitle: Text('Noch nicht verfügbar'),
-                    ),
-                    const ListTile(
-                      leading: Icon(Icons.restore),
-                      title: Text('Tresor wiederherstellen'),
-                      subtitle: Text('Noch nicht verfügbar'),
-                    ),
+                    if (_hasVault)
+                      const ListTile(
+                        leading: Icon(Icons.lock_outline),
+                        title: Text('Lokaler Tresor'),
+                        subtitle: Text('Eingerichtet'),
+                      )
+                    else ...[
+                      ListTile(
+                        leading: const Icon(Icons.lock_outline),
+                        title: const Text('Lokalen Tresor erstellen'),
+                        onTap: widget.vault == null
+                            ? null
+                            : () => _setup(VaultSetupMode.create),
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.restore),
+                        title: const Text('Tresor wiederherstellen'),
+                        onTap: widget.vault == null
+                            ? null
+                            : () => _setup(VaultSetupMode.recover),
+                      ),
+                    ],
+                    if (_hasVault && widget.vault != null)
+                      LocalFileActions(vault: widget.vault!),
                     ListTile(
                       leading: const Icon(Icons.link),
                       title: const Text('Telegram verbinden'),
@@ -122,11 +196,7 @@ class _WorkspaceState extends State<_Workspace> {
                   ],
                   _Section.transfers => [const Text('Keine Übertragungen')],
                   _Section.settings => [
-                    const ListTile(
-                      leading: Icon(Icons.link_off),
-                      title: Text('Telegram-Verbindung'),
-                      subtitle: Text('Kein Telegram-Profil eingerichtet'),
-                    ),
+                    TelegramSettings(workspace: widget.telegram),
                   ],
                 },
               ],
