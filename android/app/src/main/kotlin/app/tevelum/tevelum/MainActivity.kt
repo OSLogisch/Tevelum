@@ -307,8 +307,10 @@ private fun requireDirectory(path: File) {
 }
 
 private fun fsyncDirectory(path: File) {
-    val fd = Os.open(path.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+    val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+    val fd = Os.open(path.path, flags, 0)
     try {
+        if (!OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) denied()
         Os.fsync(fd)
     } finally {
         Os.close(fd)
