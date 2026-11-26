@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "name": "tdlib",
+      "revision": "1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d",
+      "filename": "tdlib-1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d.tar.gz",
+      "url": "https://codeload.github.com/tdlib/td/tar.gz/1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d",
+      "bytes": 5962066,
+      "sha256": "e7d319970e62bfb48dbccc0a6b0d9a14361a0df04866332f5b6e1db1ca1a28c2",
+      "license": "BSL-1.0"
+    },
+    {
+      "name": "libsodium",
+      "revision": "1.0.22-RELEASE",
+      "filename": "libsodium-1.0.22.tar.gz",
+      "url": "https://github.com/jedisct1/libsodium/releases/download/1.0.22-RELEASE/libsodium-1.0.22.tar.gz",
+      "bytes": 2008529,
+      "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
+      "license": "ISC"
+    },
+    {
+      "name": "zstd",
+      "revision": "v1.6.0",
+      "filename": "zstd-1.6.0.tar.gz",
+      "url": "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz",
+      "bytes": 2564432,
+      "sha256": "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8",
+      "license": "BSD-3-Clause"
+    }
+  ],
+  "platforms": {
+    "android": ["tdlib", "libsodium", "zstd"],
+    "ios": ["tdlib", "libsodium", "zstd"],
+    "windows": ["tdlib", "libsodium", "zstd"]
+  }
+}

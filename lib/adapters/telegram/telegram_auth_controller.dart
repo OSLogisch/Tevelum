@@ -1,0 +1,645 @@
+import 'dart:async';
+import 'dart:convert';
+
+import '../platform/device_secret_store.dart';
+import 'tdlib_client.dart';
+import 'telegram_profile_store.dart';
+
+enum TelegramAuthStep {
+  offline,
+  opening,
+  phone,
+  code,
+  password,
+  extraVerification,
+  ready,
+  loggingOut,
+  closing,
+  failed,
+}
+
+enum TelegramConnection { unknown, offline, connecting, online }
+
+enum TelegramAuthProblem {
+  network,
+  unlockCancelled,
+  secretStore,
+  missingDatabaseKey,
+  invalidDatabaseKey,
+  profileInUse,
+  profileUnavailable,
+  sessionRevoked,
+  invalidPhone,
+  invalidCode,
+  expiredCode,
+  invalidPassword,
+  timeout,
+  logoutPending,
+  requestFailed,
+}
+
+enum TelegramCodeDelivery { telegram, sms, call, fragment, firebase, other }
+
+final class TelegramCodeInfo {
+  const TelegramCodeInfo(this.delivery, this.resendAt);
+
+  final TelegramCodeDelivery delivery;
+  final DateTime? resendAt;
+}
+
+final class TelegramAuthState {
+  const TelegramAuthState(
+    this.step, {
+    this.connection = TelegramConnection.unknown,
+    this.problem,
+    this.code,
+    this.accountId,
+    this.verificationStatus,
+  });
+
+  final TelegramAuthStep step;
+  final TelegramConnection connection;
+  final TelegramAuthProblem? problem;
+  final TelegramCodeInfo? code;
+  final int? accountId;
+  final TdlibAuthStep? verificationStatus;
+
+  bool get onlineReady =>
+      step == TelegramAuthStep.ready && connection == TelegramConnection.online;
+}
+
+typedef TelegramClientFactory = TdlibClient Function();
+
+/// Owns authorization and the local lease for one selected Telegram profile.
+/// It has no dependency on a TVL vault or its keys.
+final class TelegramAuthController {
+  TelegramAuthController({
+    required TelegramProfileStore profiles,
+    required TelegramClientFactory createClient,
+    required this.systemLanguageCode,
+    required this.deviceModel,
+    required this.appVersion,
+    DateTime Function()? now,
+  }) : _profiles = profiles,
+       _createClient = createClient,
+       _now = now ?? DateTime.now;
+
+  final TelegramProfileStore _profiles;
+  final TelegramClientFactory _createClient;
+  final DateTime Function() _now;
+  final String systemLanguageCode;
+  final String deviceModel;
+  final String appVersion;
+  final _states = StreamController<TelegramAuthState>.broadcast();
+  var _state = const TelegramAuthState(TelegramAuthStep.offline);
+  _AuthRun? _run;
+  bool _disposed = false;
+
+  TelegramAuthState get state => _state;
+  Stream<TelegramAuthState> get states => _states.stream;
+
+  /// Pass [offline] for explicit local-only startup. Even the factory and
+  /// protected profile store are untouched on that path.
+  Future<void> start(
+    String profileId, {
+    bool offline = false,
+    bool onlyAutoOpen = false,
+  }) {
+    if (_disposed) throw StateError('Telegram controller is disposed');
+    if (offline) return Future<void>.value();
+    final current = _run;
+    if (current != null) {
+      if (current.profileId != profileId) {
+        throw StateError('Another Telegram profile is active');
+      }
+      return current.opened.future;
+    }
+    final run = _AuthRun(profileId);
+    _run = run;
+    _publish(TelegramAuthStep.opening);
+    unawaited(_open(run, onlyAutoOpen: onlyAutoOpen));
+    return run.opened.future;
+  }
+
+  Future<void> _open(_AuthRun run, {required bool onlyAutoOpen}) async {
+    try {
+      if (onlyAutoOpen) {
+        final profile = await _profiles.getProfile(run.profileId);
+        if (profile?.autoOpen != true || run.stopping) {
+          _publish(TelegramAuthStep.offline);
+          return;
+        }
+      }
+      final session = await _profiles.openSession(run.profileId);
+      run.session = session;
+      run.pendingLogout = session.pendingLogout;
+      if (run.stopping) return;
+      final client = _createClient();
+      run.client = client;
+      run.updates = client.updates.listen((event) => _update(run, event));
+      run.authorization = client.authorizationStates.listen(
+        (event) => _authorization(run, event),
+        onDone: () {
+          if (_run == run && !run.stopping) {
+            unawaited(
+              _shutdown(
+                run,
+                TelegramAuthStep.failed,
+                problem: TelegramAuthProblem.requestFailed,
+              ),
+            );
+          }
+        },
+      );
+      await client.start();
+    } on TelegramProfileException catch (error) {
+      _publish(
+        TelegramAuthStep.failed,
+        problem: switch (error.code) {
+          TelegramProfileError.missingDatabaseKey =>
+            TelegramAuthProblem.missingDatabaseKey,
+          TelegramProfileError.sessionInUse => TelegramAuthProblem.profileInUse,
+          _ => TelegramAuthProblem.profileUnavailable,
+        },
+      );
+    } on DeviceSecretStoreException catch (error) {
+      _publish(
+        TelegramAuthStep.failed,
+        problem: error.code == DeviceSecretStoreError.unlockCancelled
+            ? TelegramAuthProblem.unlockCancelled
+            : TelegramAuthProblem.secretStore,
+      );
+    } on Exception {
+      _publish(
+        TelegramAuthStep.failed,
+        problem: TelegramAuthProblem.requestFailed,
+      );
+    } finally {
+      if (state.step == TelegramAuthStep.failed ||
+          state.step == TelegramAuthStep.offline) {
+        if (!run.stopping) {
+          unawaited(_shutdown(run, state.step, problem: state.problem));
+        }
+      }
+      run.opened.complete();
+    }
+  }
+
+  void _update(_AuthRun run, TdlibJson update) {
+    if (_run != run) return;
+    switch (update['@type']) {
+      case 'updateConnectionState':
+        final connection = _type(update['state']);
+        run.connection = switch (connection) {
+          'connectionStateWaitingForNetwork' => TelegramConnection.offline,
+          'connectionStateConnecting' ||
+          'connectionStateConnectingToProxy' ||
+          'connectionStateUpdating' => TelegramConnection.connecting,
+          'connectionStateReady' => TelegramConnection.online,
+          _ => TelegramConnection.unknown,
+        };
+        if (!run.stopping) {
+          _publish(
+            state.step,
+            problem: state.problem,
+            code: state.code,
+            accountId: state.accountId,
+            verificationStatus: state.verificationStatus,
+          );
+          if (run.pendingLogout &&
+              run.authorized &&
+              run.connection == TelegramConnection.online) {
+            unawaited(_requestLogout(run));
+          }
+        }
+    }
+  }
+
+  void _authorization(_AuthRun run, TdlibAuthState value) {
+    if (_run != run) return;
+    final step = value.step;
+    if (step == TdlibAuthStep.closed) {
+      final remove = run.sawLoggingOut && run.logoutSent;
+      if (remove) run.logoutConfirmed = true;
+      final problem = run.pendingLogout && !remove
+          ? TelegramAuthProblem.logoutPending
+          : (run.authorized || run.sawLoggingOut) && !run.stopping && !remove
+          ? TelegramAuthProblem.sessionRevoked
+          : null;
+      if (!run.stopping) {
+        unawaited(
+          _shutdown(
+            run,
+            problem == null
+                ? TelegramAuthStep.offline
+                : TelegramAuthStep.failed,
+            problem: problem,
+          ),
+        );
+      }
+      return;
+    }
+    if (step == TdlibAuthStep.loggingOut) {
+      run.sawLoggingOut = true;
+    }
+    if (run.stopping) return;
+    switch (step) {
+      case TdlibAuthStep.parameters:
+        if (!run.parametersSent) {
+          run.parametersSent = true;
+          unawaited(_setParameters(run));
+        }
+      case TdlibAuthStep.phoneNumber:
+        if (run.pendingLogout) {
+          _publish(
+            TelegramAuthStep.failed,
+            problem: TelegramAuthProblem.logoutPending,
+          );
+        } else if (run.authorized) {
+          _publish(
+            TelegramAuthStep.phone,
+            problem: TelegramAuthProblem.sessionRevoked,
+          );
+        } else {
+          _publish(TelegramAuthStep.phone);
+        }
+        run.authorized = false;
+      case TdlibAuthStep.code:
+        _publish(TelegramAuthStep.code, code: _readCodeInfo(value));
+      case TdlibAuthStep.password:
+        _publish(TelegramAuthStep.password);
+      case TdlibAuthStep.ready:
+        if (run.authorized) return;
+        run.authorized = true;
+        if (run.pendingLogout) {
+          _publish(TelegramAuthStep.loggingOut);
+          unawaited(_requestLogout(run));
+        } else {
+          unawaited(_identifyAccount(run));
+        }
+      case TdlibAuthStep.loggingOut:
+        _publish(
+          TelegramAuthStep.loggingOut,
+          problem: run.pendingLogout
+              ? null
+              : TelegramAuthProblem.sessionRevoked,
+        );
+      case TdlibAuthStep.closing:
+        _publish(TelegramAuthStep.closing);
+      case TdlibAuthStep.closed:
+        break;
+      case TdlibAuthStep.emailAddress:
+      case TdlibAuthStep.emailCode:
+      case TdlibAuthStep.registration:
+      case TdlibAuthStep.premiumPurchase:
+      case TdlibAuthStep.otherDevice:
+      case TdlibAuthStep.unsupported:
+        _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
+    }
+  }
+
+  Future<void> _setParameters(_AuthRun run) async {
+    await run.opened.future;
+    if (run.stopping) return;
+    final session = run.session!;
+    try {
+      await run.client!.request({
+        '@type': 'setTdlibParameters',
+        'use_test_dc': false,
+        'database_directory': session.databaseDirectory,
+        'files_directory': session.filesDirectory,
+        'database_encryption_key': base64Encode(session.databaseKey),
+        'use_file_database': true,
+        'use_chat_info_database': true,
+        'use_message_database': true,
+        'use_secret_chats': false,
+        'api_id': session.config.apiId,
+        'api_hash': session.config.apiHash,
+        'system_language_code': systemLanguageCode,
+        'device_model': deviceModel,
+        'application_version': appVersion,
+      });
+    } on TdlibRequestError catch (error) {
+      if (!run.stopping) {
+        unawaited(
+          _shutdown(run, TelegramAuthStep.failed, problem: _failure(error)),
+        );
+      }
+    } on Exception catch (error) {
+      if (!run.stopping) {
+        unawaited(
+          _shutdown(run, TelegramAuthStep.failed, problem: _failure(error)),
+        );
+      }
+    }
+  }
+
+  Future<void> _identifyAccount(_AuthRun run) async {
+    await run.opened.future;
+    if (!_canIdentify(run)) return;
+    try {
+      final me = await run.client!.request({'@type': 'getMe'});
+      if (!_canIdentify(run)) return;
+      final id = me['id'];
+      if (me['@type'] != 'user' || id is! int || id <= 0) {
+        _publish(
+          TelegramAuthStep.failed,
+          problem: TelegramAuthProblem.requestFailed,
+        );
+        return;
+      }
+      _publish(TelegramAuthStep.ready, accountId: id);
+    } on Exception catch (error) {
+      if (_canIdentify(run)) {
+        _publish(TelegramAuthStep.failed, problem: _failure(error));
+      }
+    }
+  }
+
+  bool _canIdentify(_AuthRun run) =>
+      !run.stopping &&
+      run.authorized &&
+      !run.pendingLogout &&
+      state.step != TelegramAuthStep.loggingOut &&
+      state.step != TelegramAuthStep.closing;
+
+  Future<void> submitPhone(String phone) => _submit(
+    TelegramAuthStep.phone,
+    {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
+    invalid: !RegExp(r'^\+[1-9]\d{1,14}$').hasMatch(phone)
+        ? TelegramAuthProblem.invalidPhone
+        : null,
+  );
+
+  Future<void> submitCode(String code) => _submit(TelegramAuthStep.code, {
+    '@type': 'checkAuthenticationCode',
+    'code': code,
+  });
+
+  Future<void> submitPassword(String password) => _submit(
+    TelegramAuthStep.password,
+    {'@type': 'checkAuthenticationPassword', 'password': password},
+  );
+
+  Future<void> resendCode() {
+    final resendAt = state.code?.resendAt;
+    if (resendAt == null || _now().isBefore(resendAt)) {
+      throw StateError('Telegram has not offered a code resend');
+    }
+    return _submit(TelegramAuthStep.code, {
+      '@type': 'resendAuthenticationCode',
+      'reason': {'@type': 'resendCodeReasonUserRequest'},
+    });
+  }
+
+  Future<void> _submit(
+    TelegramAuthStep step,
+    TdlibJson request, {
+    TelegramAuthProblem? invalid,
+  }) async {
+    final run = _run;
+    if (run == null ||
+        state.step != step ||
+        run.stopping ||
+        run.pendingLogout) {
+      throw StateError('Telegram is not waiting for this input');
+    }
+    if (run.inputPending) throw StateError('Telegram input is already pending');
+    final code = state.code;
+    if (invalid != null) {
+      _publish(step, problem: invalid, code: code);
+      return;
+    }
+    run.inputPending = true;
+    _publish(step, code: code);
+    try {
+      await run.client!.request(request);
+    } on Exception catch (error) {
+      if (!run.stopping && state.step == step) {
+        _publish(step, problem: _failure(error), code: code);
+      }
+    } finally {
+      run.inputPending = false;
+      request.clear();
+    }
+  }
+
+  Future<void> logout() async {
+    final run = _run;
+    final session = run?.session;
+    if (run == null || session == null || run.stopping) {
+      throw StateError('No active Telegram session');
+    }
+    if (!run.authorized) {
+      throw StateError('Telegram session is not authorized');
+    }
+    if (!run.pendingLogout) {
+      await (run.persistingLogout ??= _persistLogout(run, session));
+    }
+    if (run.stopping) return;
+    _publish(TelegramAuthStep.loggingOut);
+    if (await _requestLogout(run)) {
+      try {
+        await run.terminated.future.timeout(const Duration(seconds: 30));
+      } on TimeoutException {
+        if (!run.stopping) {
+          _publish(
+            TelegramAuthStep.loggingOut,
+            problem: TelegramAuthProblem.logoutPending,
+          );
+        }
+      }
+    }
+  }
+
+  Future<void> _persistLogout(_AuthRun run, TelegramSession session) async {
+    try {
+      await session.markLogoutPending();
+      run.pendingLogout = true;
+    } finally {
+      run.persistingLogout = null;
+    }
+  }
+
+  Future<bool> _requestLogout(_AuthRun run) async {
+    await run.opened.future;
+    if (run.stopping || !run.authorized) return run.logoutConfirmed;
+    if (run.logoutSent) return true;
+    if (run.connection == TelegramConnection.offline) {
+      _publish(
+        TelegramAuthStep.loggingOut,
+        problem: TelegramAuthProblem.network,
+      );
+      return false;
+    }
+    run.logoutSent = true;
+    try {
+      await run.client!.request({'@type': 'logOut'});
+      return true;
+    } on Exception catch (error) {
+      if (run.sawLoggingOut) return true;
+      run.logoutSent = false;
+      if (!run.stopping) {
+        _publish(TelegramAuthStep.loggingOut, problem: _failure(error));
+      }
+      return false;
+    }
+  }
+
+  Future<void> close() {
+    final run = _run;
+    return run == null
+        ? Future<void>.value()
+        : _shutdown(run, TelegramAuthStep.offline);
+  }
+
+  Future<void> removeLocalSession(
+    String profileId, {
+    bool forgetConfiguration = false,
+  }) async {
+    if (_run?.profileId == profileId) await close();
+    await _profiles.removeLocalSession(
+      profileId,
+      forgetConfiguration: forgetConfiguration,
+    );
+  }
+
+  Future<void> dispose() async {
+    _disposed = true;
+    await close();
+    await _states.close();
+  }
+
+  Future<void> _shutdown(
+    _AuthRun run,
+    TelegramAuthStep lastStep, {
+    TelegramAuthProblem? problem,
+  }) {
+    final closing = run.closing;
+    if (closing != null) return closing;
+    run.stopping = true;
+    _publish(TelegramAuthStep.closing);
+    return run.closing = _finishShutdown(run, lastStep, problem);
+  }
+
+  Future<void> _finishShutdown(
+    _AuthRun run,
+    TelegramAuthStep lastStep,
+    TelegramAuthProblem? problem,
+  ) async {
+    await run.opened.future;
+    try {
+      await run.client?.close();
+    } on Exception catch (error) {
+      // An unconfirmed native close cannot safely release the DB lease.
+      run.closing = null;
+      _publish(TelegramAuthStep.failed, problem: _failure(error));
+      return;
+    }
+    try {
+      await run.updates?.cancel();
+      await run.authorization?.cancel();
+      if (run.logoutConfirmed) await run.session?.removeLocalSession();
+    } on Exception {
+      lastStep = TelegramAuthStep.failed;
+      problem = TelegramAuthProblem.profileUnavailable;
+    } finally {
+      await run.session?.close();
+      _run = null;
+      _publish(lastStep, problem: problem);
+      run.terminated.complete();
+    }
+  }
+
+  void _publish(
+    TelegramAuthStep step, {
+    TelegramAuthProblem? problem,
+    TelegramCodeInfo? code,
+    int? accountId,
+    TdlibAuthStep? verificationStatus,
+  }) {
+    _state = TelegramAuthState(
+      step,
+      connection: _run?.connection ?? TelegramConnection.unknown,
+      problem: problem,
+      code: code,
+      accountId: accountId,
+      verificationStatus: verificationStatus,
+    );
+    if (!_states.isClosed) _states.add(_state);
+  }
+
+  TelegramCodeInfo _readCodeInfo(TdlibAuthState auth) {
+    final delivery = switch (auth.codeType) {
+      'authenticationCodeTypeTelegramMessage' => TelegramCodeDelivery.telegram,
+      'authenticationCodeTypeSms' ||
+      'authenticationCodeTypeSmsWord' ||
+      'authenticationCodeTypeSmsPhrase' => TelegramCodeDelivery.sms,
+      'authenticationCodeTypeCall' ||
+      'authenticationCodeTypeFlashCall' ||
+      'authenticationCodeTypeMissedCall' => TelegramCodeDelivery.call,
+      'authenticationCodeTypeFragment' => TelegramCodeDelivery.fragment,
+      'authenticationCodeTypeFirebaseAndroid' ||
+      'authenticationCodeTypeFirebaseIos' => TelegramCodeDelivery.firebase,
+      _ => TelegramCodeDelivery.other,
+    };
+    final delay = auth.resendDelay;
+    final resendAt =
+        auth.nextCodeType != null &&
+            delay != null &&
+            delay.inSeconds <= 0x7fffffff
+        ? _now().add(delay)
+        : null;
+    return TelegramCodeInfo(delivery, resendAt);
+  }
+
+  TelegramAuthProblem _failure(Object error) {
+    if (error is TimeoutException) return TelegramAuthProblem.timeout;
+    if (error is TdlibRequestError) {
+      final problem = switch (error.authProblem) {
+        TdlibAuthProblem.invalidPhoneNumber => TelegramAuthProblem.invalidPhone,
+        TdlibAuthProblem.invalidCode => TelegramAuthProblem.invalidCode,
+        TdlibAuthProblem.expiredCode => TelegramAuthProblem.expiredCode,
+        TdlibAuthProblem.invalidPassword => TelegramAuthProblem.invalidPassword,
+        TdlibAuthProblem.sessionRevoked => TelegramAuthProblem.sessionRevoked,
+        TdlibAuthProblem.databaseKeyRejected =>
+          TelegramAuthProblem.invalidDatabaseKey,
+        TdlibAuthProblem.databaseUnavailable =>
+          TelegramAuthProblem.profileUnavailable,
+        null => null,
+      };
+      if (problem != null) return problem;
+    }
+    return state.connection == TelegramConnection.offline
+        ? TelegramAuthProblem.network
+        : TelegramAuthProblem.requestFailed;
+  }
+
+  static String? _type(Object? value) {
+    final type = value is Map ? value['@type'] : null;
+    return type is String ? type : null;
+  }
+}
+
+final class _AuthRun {
+  _AuthRun(this.profileId);
+
+  final String profileId;
+  final opened = Completer<void>();
+  final terminated = Completer<void>();
+  TelegramSession? session;
+  TdlibClient? client;
+  StreamSubscription<TdlibJson>? updates;
+  StreamSubscription<TdlibAuthState>? authorization;
+  Future<void>? closing;
+  Future<void>? persistingLogout;
+  var connection = TelegramConnection.unknown;
+  bool stopping = false;
+  bool parametersSent = false;
+  bool inputPending = false;
+  bool authorized = false;
+  bool pendingLogout = false;
+  bool logoutSent = false;
+  bool sawLoggingOut = false;
+  bool logoutConfirmed = false;
+}
