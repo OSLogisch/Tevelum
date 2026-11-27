@@ -20,8 +20,11 @@ dart run tool/bench.dart 10240 3
 | Vor Pufferwiederverwendung | 10 GiB | Pseudozufällig | 74,25 s | 106,2 MiB |
 | Mit Pufferwiederverwendung | 1 GiB | Komprimierbar | 3,65 s | 14,0 MiB |
 | Mit Pufferwiederverwendung | 1 GiB | Pseudozufällig | 5,65 s | 8,0 MiB |
+| Mit Pufferwiederverwendung | 10 GiB | Komprimierbar | 40,52 s | 16,4 MiB |
+| Mit Pufferwiederverwendung | 10 GiB | Pseudozufällig | 57,58 s | 17,1 MiB |
 
 Die erste 10-GiB-Serie überschritt bei pseudozufälligen Quellen das
-64-MiB-Ziel. Die optimierte Wiederholungsmessung für 10 GiB läuft. Das RSS
-wird im Dart-Prozess in Intervallen erfasst. Die Geräte-, Temp-Speicher-,
+64-MiB-Ziel. Mit wiederverwendeten Puffern lag der größte gemessene Anstieg
+bei 17,1 MiB. Der Unterschied zwischen den Maxima bei 1 und 10 GiB lag pro
+Datenart unter 10 MiB. Diese Werte stammen aus Stichproben im Dart-Prozess. Die Geräte-, Temp-Speicher-,
 Energie- und 100-GB-Langtests stehen aus.

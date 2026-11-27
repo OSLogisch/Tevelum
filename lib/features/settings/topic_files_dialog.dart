@@ -1,0 +1,367 @@
+import 'dart:io';
+import 'dart:math';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+import '../../adapters/platform/document_sources.dart';
+import '../../adapters/platform/windows_disk_space.dart';
+import '../../services/local_vault.dart';
+import '../../services/provider_archive.dart';
+import '../../services/telegram_restore_jobs.dart';
+import '../../services/windows_verified_export.dart';
+import '../../services/storage_transport.dart';
+import '../../services/telegram_upload_jobs.dart';
+import '../../services/upload_coordinator.dart';
+import '../files/vault_password_dialog.dart';
+
+Future<void> showTopicFiles(
+  BuildContext context,
+  StorageTransport storage,
+  StorageTopic topic,
+  LocalVault? vault, {
+  required bool canSend,
+}) => showDialog<void>(
+  context: context,
+  builder: (_) => _TopicFilesDialog(
+    storage: storage,
+    topic: topic,
+    vault: vault,
+    canSend: canSend,
+  ),
+);
+
+class _TopicFilesDialog extends StatefulWidget {
+  const _TopicFilesDialog({
+    required this.storage,
+    required this.topic,
+    required this.vault,
+    required this.canSend,
+  });
+
+  final StorageTransport storage;
+  final StorageTopic topic;
+  final LocalVault? vault;
+  final bool canSend;
+
+  @override
+  State<_TopicFilesDialog> createState() => _TopicFilesState();
+}
+
+class _TopicFilesState extends State<_TopicFilesDialog> {
+  static final _manifestName = RegExp(r'^[0-9a-f]{32}\.tvlm$');
+  static const _cacheReserve = 16 * 1024 * 1024;
+
+  final _files = <StorageDocumentRef, StorageDocument>{};
+  int? _cursor;
+  ProviderArchiveArtifacts? _verified;
+  var _exporting = false;
+  String? _job;
+  String? _status;
+  var _busy = false;
+  var _finished = false;
+
+  bool get _canUpload =>
+      Platform.isWindows &&
+      widget.canSend &&
+      !widget.topic.isClosed &&
+      widget.vault != null;
+
+  bool get _canRestore =>
+      widget.vault != null &&
+      (Platform.isWindows || Platform.isIOS || Platform.isAndroid);
+
+  @override
+  void dispose() {
+    final verified = _verified;
+    if (verified != null && !_exporting) _discard(verified);
+    super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _run(_page);
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _status = null;
+    });
+    try {
+      await action();
+    } on StorageTransportException catch (error) {
+      if (mounted)
+        setState(
+          () => _status = switch (error.problem) {
+            StorageTransportProblem.rateLimited =>
+              'Telegram begrenzt die Übertragungen vorübergehend.',
+            StorageTransportProblem.forbidden =>
+              'Telegram hat die Aktion wegen fehlender Rechte abgewiesen.',
+            _ => 'Die Telegram-Aktion konnte nicht abgeschlossen werden.',
+          },
+        );
+    } on TvlException catch (error) {
+      if (mounted) {
+        setState(
+          () => _status = error.code == TvlErrorCode.authenticationFailed
+              ? 'Das Tresorpasswort ist falsch.'
+              : 'Die Datei konnte nicht vorbereitet werden.',
+        );
+      }
+    } on Object {
+      if (mounted)
+        setState(() => _status = 'Die Dateioperation ist fehlgeschlagen.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _page() async {
+    final page = await widget.storage.listDocuments(
+      widget.topic.ref,
+      cursor: _cursor,
+    );
+    if (!mounted) return;
+    setState(() {
+      for (final item in page.items) {
+        if (_manifestName.stringMatch(item.name) == item.name)
+          _files[item.ref] = item;
+      }
+      _finished = page.next == null || page.next == _cursor;
+      _cursor = page.next;
+    });
+  }
+
+  Future<void> _upload({
+    String? resume,
+    bool loadPending = false,
+  }) => _run(() async {
+    final vault = widget.vault;
+    if (!_canUpload || vault == null) return;
+    if (!await vault.exists()) {
+      if (mounted)
+        setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
+      return;
+    }
+    final newUpload = resume == null && !loadPending;
+    final selected = newUpload ? await openFile() : null;
+    if (!mounted || (newUpload && selected == null)) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final service = TelegramUploadJobs(vault, widget.storage);
+    final TelegramUploadResult result;
+    if (loadPending) {
+      final pending = await service.resumePending(
+        password: password,
+        topic: widget.topic.ref,
+      );
+      if (pending == null) {
+        if (mounted)
+          setState(() => _status = 'Für dieses Thema wartet kein Upload.');
+        return;
+      }
+      result = pending;
+      if (mounted) setState(() => _job = pending.fileId);
+    } else if (resume == null) {
+      final capacity = min(
+        TvlArchive.defaultFragmentBytes,
+        windowsAvailableBytes(await vault.directory()) - _cacheReserve,
+      );
+      if (capacity < 1024) {
+        if (mounted)
+          setState(
+            () => _status = 'Zu wenig Speicher für die Upload-Vorbereitung.',
+          );
+        return;
+      }
+      result = await service.start(
+        password: password,
+        source: selected!.path,
+        topic: widget.topic.ref,
+        effectiveFragmentBytes: capacity,
+        onCreated: (id) {
+          if (mounted) setState(() => _job = id);
+        },
+      );
+    } else {
+      result = await service.resume(
+        password: password,
+        topic: widget.topic.ref,
+        fileId: resume,
+      );
+    }
+    if (!mounted) return;
+    if (result.status == UploadResult.done) {
+      setState(() {
+        _job = null;
+        _files.clear();
+        _cursor = null;
+        _finished = false;
+      });
+      await _page();
+    }
+    if (mounted)
+      setState(
+        () => _status = switch (result.status) {
+          UploadResult.done =>
+            'Alle TVL-Dokumente wurden von Telegram bestätigt.',
+          UploadResult.waitingRetry =>
+            'Telegram verlangt eine Wartezeit. Der Upload bleibt gespeichert.',
+          UploadResult.needsSource =>
+            'Die ursprüngliche Quelldatei ist nicht mehr unverändert verfügbar.',
+          UploadResult.uncertain =>
+            'Die Sendebestätigung fehlt. Beim Fortsetzen wird der Status abgeglichen.',
+          UploadResult.conflict =>
+            'Ein widersprüchlicher TVL-Stand wurde gefunden.',
+          UploadResult.busy => 'Ein Upload ist bereits aktiv.',
+        },
+      );
+  });
+
+  Future<void> _restore(StorageDocument document) => _run(() async {
+    final vault = widget.vault;
+    if (!_canRestore || vault == null) return;
+    if (!await vault.exists()) {
+      if (mounted)
+        setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
+      return;
+    }
+    if (!mounted) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final service = TelegramRestoreJobs(
+      vault,
+      widget.storage,
+      availableBytes: Platform.isWindows
+          ? () async => windowsAvailableBytes(await getTemporaryDirectory())
+          : const NativeDocumentSources().availableCacheBytes,
+    );
+    final verified = await service.restore(
+      password: password,
+      manifestRef: document.ref,
+      isCancelled: () => !mounted,
+    );
+    if (!mounted) {
+      await _discard(verified);
+      return;
+    }
+    final previous = _verified;
+    setState(() {
+      _verified = verified;
+      _status =
+          '„${verified.manifest.name}“ ist verifiziert und bereit zum Export.';
+    });
+    if (previous != null) await _discard(previous);
+  });
+
+  Future<void> _export(ProviderArchiveArtifacts verified) => _run(() async {
+    _exporting = true;
+    try {
+      if (Platform.isWindows) {
+        final destination = await getDirectoryPath(
+          confirmButtonText: 'Zielordner auswählen',
+        );
+        if (!mounted || destination == null) return;
+        await exportVerifiedWindowsFile(
+          source: verified.files.single,
+          destination: destination,
+          name: verified.manifest.name,
+        );
+      } else if (!await const NativeDocumentSources().export(
+        verified.files.map((file) => file.path).toList(),
+      )) {
+        return;
+      }
+      if (mounted)
+        setState(() {
+          _verified = null;
+          _status = 'Wiederhergestellte Datei exportiert.';
+        });
+      await _discard(verified);
+    } finally {
+      _exporting = false;
+      if (!mounted) await _discard(verified);
+    }
+  });
+
+  static Future<void> _discard(ProviderArchiveArtifacts result) async {
+    try {
+      await result.directory.delete(recursive: true);
+    } on Object {
+      // The private cache can be reclaimed by the platform.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = MaterialLocalizations.of(context);
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        scrollable: true,
+        title: Text(widget.topic.name),
+        content: SizedBox(
+          width: 460,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_busy) const LinearProgressIndicator(),
+              if (_verified case final verified?)
+                FilledButton.icon(
+                  onPressed: _busy ? null : () => _export(verified),
+                  icon: const Icon(Icons.download_outlined),
+                  label: const Text('Wiederhergestellte Datei exportieren'),
+                ),
+              if (_status case final status?)
+                Semantics(liveRegion: true, child: Text(status)),
+              if (_canUpload)
+                FilledButton.icon(
+                  onPressed: _busy ? null : () => _upload(resume: _job),
+                  icon: const Icon(Icons.upload_outlined),
+                  label: Text(
+                    _job == null
+                        ? 'Datei verschlüsselt hochladen'
+                        : 'Upload fortsetzen',
+                  ),
+                ),
+              if (_canUpload && _job == null)
+                TextButton(
+                  onPressed: _busy ? null : () => _upload(loadPending: true),
+                  child: const Text('Gespeicherten Upload fortsetzen'),
+                ),
+              if (_files.isEmpty && _finished && !_busy)
+                const Text('Keine TVL-Dateien gefunden.'),
+              for (final document in _files.values)
+                ListTile(
+                  leading: const Icon(Icons.insert_drive_file_outlined),
+                  title: const Text('Verschlüsselte Datei'),
+                  onTap: _busy || !_canRestore
+                      ? null
+                      : () => _restore(document),
+                  subtitle: Text(
+                    localizations.formatMediumDate(document.sentAt.toLocal()),
+                  ),
+                ),
+              if (!_finished)
+                TextButton(
+                  onPressed: _busy ? null : () => _run(_page),
+                  child: const Text('Weitere Dateien laden'),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('Schließen'),
+          ),
+        ],
+      ),
+    );
+  }
+}

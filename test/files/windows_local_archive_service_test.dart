@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium_sumo.dart';
 import 'package:tevelum/services/local_archive_service.dart';
 import 'package:tevelum/services/windows_local_archive_service.dart';
+import 'package:tevelum/services/windows_verified_export.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 void main() {
@@ -77,6 +78,21 @@ void main() {
     expect(existing.readAsStringSync(), 'keep');
     expect(output.listSync(), hasLength(2));
   });
+
+  test(
+    'publishes a verified remote stage once without replacing a target',
+    () async {
+      Future<void> export() => exportVerifiedWindowsFile(
+        source: source,
+        destination: output.path,
+        name: 'recovered.bin',
+      );
+      await export();
+      expect(File('${output.path}\\recovered.bin').readAsBytesSync(), bytes);
+      await expectLater(export(), _error(TvlErrorCode.conflict));
+      expect(output.listSync(), hasLength(1));
+    },
+  );
 
   test('rejects a destination junction', () async {
     final junction = '${work.path}\\junction';

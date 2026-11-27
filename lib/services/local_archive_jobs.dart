@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -6,13 +7,17 @@ import 'package:tvl_core/tvl_core.dart';
 
 import 'local_archive_service.dart';
 import 'local_vault.dart';
+import 'windows_local_archive_service.dart';
 
 final class LocalArchiveJobs {
   const LocalArchiveJobs();
 
   static var _running = false;
 
-  static bool get supportsNativePaths => LocalArchiveService.isSupported;
+  static bool get supportsNativePaths =>
+      LocalArchiveService.isSupported ||
+      (const bool.fromEnvironment('TEVELUM_WINDOWS_FILE_PATHS_APPROVED') &&
+          WindowsLocalArchiveService.isSupported);
 
   Future<TvlManifest> encrypt({
     required String password,
@@ -46,7 +51,7 @@ final class LocalArchiveJobs {
   static Future<T> _withArchive<T>(
     String password,
     Uint8List wrapper,
-    Future<T> Function(LocalArchiveService service, SecureKey master) job,
+    Future<T> Function(LocalArchiveOperations service, SecureKey master) job,
   ) async {
     if (_running) {
       throw const TvlException(
@@ -67,7 +72,10 @@ final class LocalArchiveJobs {
         final archive = TvlArchive(sodium, codec);
         final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
         try {
-          return await job(LocalArchiveService(archive, sodium), master);
+          final service = Platform.isWindows
+              ? WindowsLocalArchiveService(archive, sodium)
+              : LocalArchiveService(archive, sodium);
+          return await job(service, master);
         } finally {
           master.dispose();
         }

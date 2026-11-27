@@ -190,7 +190,10 @@ class _WorkspaceState extends State<_Workspace> {
                   ],
                   _Section.transfers => [const Text('Keine Übertragungen')],
                   _Section.settings => [
-                    TelegramSettings(workspace: widget.telegram),
+                    TelegramSettings(
+                      workspace: widget.telegram,
+                      vault: widget.vault,
+                    ),
                   ],
                 },
               ],

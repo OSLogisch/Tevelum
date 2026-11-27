@@ -5,6 +5,7 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../services/storage_transport.dart';
 import '../../services/upload_coordinator.dart';
 
 enum UploadJournalError { conflict, corrupt, missingJob, unsupportedSchema }
@@ -86,6 +87,27 @@ final class SqliteUploadJournal implements UploadJournal {
         [_workspace, plan.fileId, _sealJob(plan, 1)],
       );
     });
+  }
+
+  String? pendingForTopic(StorageTopicRef topic) {
+    String? cursor;
+    while (true) {
+      final rows = _db.select(
+        'SELECT id FROM jobs WHERE workspace = ? '
+        '${cursor == null ? "" : "AND id > ? "}ORDER BY id LIMIT 50',
+        [_workspace, if (cursor != null) cursor],
+      );
+      for (final row in rows) {
+        final id = row['id'] as String;
+        final job = checkpoint(id);
+        if (job.plan.target == topic &&
+            job.nextOrdinal <= job.plan.manifestOrdinal) {
+          return id;
+        }
+        cursor = id;
+      }
+      if (rows.length < 50) return null;
+    }
   }
 
   @override

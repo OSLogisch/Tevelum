@@ -1,0 +1,229 @@
+@TestOn('linux')
+library;
+
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sodium/sodium.dart';
+import 'package:tevelum/services/provider_archive.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_restore.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+const _topic = (scope: (accountId: 3, chatId: -100123), topicId: 11);
+const _foreignTopic = (scope: (accountId: 7, chatId: -100123), topicId: 11);
+
+void main() {
+  late Sodium sodium;
+  late TvlArchive archive;
+  late SecureKey master;
+  late _Storage storage;
+  late Directory staging;
+  late Directory cache;
+  late List<StorageDocument> documents;
+  late Uint8List original;
+
+  setUpAll(() async {
+    final library = DynamicLibrary.open('libsodium.so.23');
+    sodium = await SodiumInit.init(() => library);
+    archive = TvlArchive(sodium, TvlCodec(sodium, library));
+  });
+
+  setUp(() async {
+    final root = await Directory.systemTemp.createTemp('tevelum-tg-download-');
+    addTearDown(() => root.delete(recursive: true));
+    staging = await Directory('${root.path}/staging').create();
+    cache = await Directory('${root.path}/cache').create();
+    storage = _Storage(cache);
+    master = sodium.secureRandom(32);
+    addTearDown(master.dispose);
+    original = Uint8List.fromList(List.generate(190, (index) => index));
+    documents = [];
+    var offset = 0;
+    await archive.encrypt(
+      masterKey: master,
+      name: 'fixture.bin',
+      size: original.length,
+      fragmentBytes: 150,
+      read: (limit) async {
+        final end = min<int>(original.length, offset + limit);
+        final result = Uint8List.sublistView(original, offset, end);
+        offset = end;
+        return result;
+      },
+      write: (name, bytes) async {
+        final data = await bytes.expand((chunk) => chunk).toList();
+        documents.add(
+          storage.add(10 + documents.length, name, Uint8List.fromList(data)),
+        );
+      },
+    );
+  });
+
+  TelegramRestore restore({int? availableBytes}) => TelegramRestore(
+    storage,
+    archive,
+    sodium,
+    staging,
+    availableBytes: availableBytes == null ? null : () async => availableBytes,
+  );
+
+  test(
+    'hashes bounded candidates before staging and releases each cache file',
+    () async {
+      final firstPart = documents.first;
+      final bad = Uint8List.fromList(storage.data[firstPart.ref]!);
+      bad[bad.length - 1] ^= 9;
+      storage.candidates[firstPart.name] = [
+        storage.add(5, firstPart.name, bad),
+        firstPart,
+      ];
+      final result = await restore().restore(
+        manifestRef: documents.last.ref,
+        masterKey: master,
+      );
+      expect(await result.files.single.readAsBytes(), original);
+      expect(storage.released.map((item) => item.messageId), [
+        documents.last.ref.messageId,
+        5,
+        ...documents
+            .take(documents.length - 1)
+            .map((item) => item.ref.messageId),
+      ]);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'corrupt late fragment never leaves a published plaintext file',
+    () async {
+      final lastPart = documents[documents.length - 2].ref;
+      final bytes = storage.data[lastPart]!;
+      bytes[bytes.length - 1] ^= 23;
+      await expectLater(
+        restore().restore(manifestRef: documents.last.ref, masterKey: master),
+        throwsA(
+          isA<TvlException>().having(
+            (error) => error.code,
+            'code',
+            TvlErrorCode.authenticationFailed,
+          ),
+        ),
+      );
+      expect(storage.released, contains(lastPart));
+      expect(await staging.list().isEmpty, isTrue);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test('rejects foreign-scope candidates and never downloads them', () async {
+    final firstPart = documents.first;
+    storage.candidates[firstPart.name] = [
+      storage.add(
+        5,
+        firstPart.name,
+        storage.data[firstPart.ref]!,
+        topic: _foreignTopic,
+      ),
+    ];
+    await expectLater(
+      restore().restore(manifestRef: documents.last.ref, masterKey: master),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(storage.released, [documents.last.ref]);
+    expect(await staging.list().isEmpty, isTrue);
+  });
+
+  test('checks cache headroom before starting any download', () async {
+    await expectLater(
+      restore(
+        availableBytes: 1,
+      ).restore(manifestRef: documents.last.ref, masterKey: master),
+      throwsA(isA<ProviderSpaceException>()),
+    );
+    expect(storage.released, isEmpty);
+    expect(await staging.list().isEmpty, isTrue);
+  });
+}
+
+final class _Storage implements StorageTransport {
+  _Storage(this.cache);
+
+  final Directory cache;
+  final records = <StorageDocumentRef, StorageDocument>{};
+  final data = <StorageDocumentRef, Uint8List>{};
+  final candidates = <String, List<StorageDocument>>{};
+  final released = <StorageDocumentRef>[];
+  StorageDocumentRef? _cached;
+
+  StorageDocument add(
+    int id,
+    String name,
+    Uint8List bytes, {
+    StorageTopicRef topic = _topic,
+  }) {
+    final ref = (topic: topic, messageId: id);
+    final document = StorageDocument(
+      ref: ref,
+      name: name,
+      size: bytes.length,
+      sentAt: DateTime.utc(2026),
+    );
+    records[ref] = document;
+    data[ref] = bytes;
+    return document;
+  }
+
+  @override
+  Future<StorageDocument> inspectDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) async =>
+      records[ref] ??
+      (throw const StorageTransportException(StorageTransportProblem.notFound));
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listDocuments(
+    StorageTopicRef topic, {
+    int? cursor,
+    String? fileName,
+    bool includeNonstandardNames = false,
+  }) async {
+    expect(topic, _topic);
+    final selected =
+        candidates[fileName] ??
+        records.values.where((document) => document.name == fileName).toList();
+    return StoragePage(selected, null);
+  }
+
+  @override
+  Future<File> downloadDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) async {
+    expect(_cached, isNull);
+    expect(ref.topic, _topic);
+    _cached = ref;
+    return File('${cache.path}/download').writeAsBytes(data[ref]!);
+  }
+
+  @override
+  Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {
+    expect(_cached, ref);
+    _cached = null;
+    released.add(ref);
+    await File('${cache.path}/download').delete();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}

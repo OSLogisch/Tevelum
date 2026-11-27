@@ -47,6 +47,39 @@ void main() {
       );
       expect(second, first);
       expect(storage.names, hasLength(2));
+      expect(
+        await jobs.resumePending(
+          password: 'synthetic passphrase',
+          topic: _topic,
+        ),
+        isNull,
+      );
+
+      storage.ambiguous = true;
+      final interrupted = await jobs.start(
+        password: 'synthetic passphrase',
+        source: source.path,
+        topic: _topic,
+        effectiveFragmentBytes: 1024,
+        onCreated: (id) => storage.id = id,
+      );
+      expect(interrupted.status, UploadResult.uncertain);
+      final reloaded = TelegramUploadJobs(vault, storage);
+      expect(
+        await reloaded.resumePending(
+          password: 'synthetic passphrase',
+          topic: (scope: _topic.scope, topicId: 4),
+        ),
+        isNull,
+      );
+      expect(
+        await reloaded.resumePending(
+          password: 'synthetic passphrase',
+          topic: _topic,
+        ),
+        interrupted,
+      );
+      expect(storage.names, hasLength(3));
     },
   );
 }
@@ -54,6 +87,7 @@ void main() {
 final class _Storage implements StorageTransport {
   final names = <String>[];
   String? id;
+  bool ambiguous = false;
 
   @override
   Future<StorageSendReceipt> sendDocument(
@@ -65,6 +99,11 @@ final class _Storage implements StorageTransport {
     final name = staged.uri.pathSegments.last;
     expect(name, startsWith(id!));
     names.add(name);
+    if (ambiguous) {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
     final document = StorageDocument(
       ref: (topic: topic, messageId: names.length << 20),
       name: name,
@@ -76,6 +115,17 @@ final class _Storage implements StorageTransport {
       Future.value(document),
       alreadyConfirmed: document,
     );
+  }
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listDocuments(
+    StorageTopicRef topic, {
+    int? cursor,
+    String? fileName,
+    bool includeNonstandardNames = false,
+  }) async {
+    expect(topic, _topic);
+    return const StoragePage([], null);
   }
 
   @override

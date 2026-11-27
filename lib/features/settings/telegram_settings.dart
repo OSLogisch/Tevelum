@@ -1,15 +1,17 @@
 import 'package:flutter/material.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import 'storage_group_dialog.dart';
 import 'storage_topics_dialog.dart';
 
 class TelegramSettings extends StatefulWidget {
-  const TelegramSettings({super.key, required this.workspace});
+  const TelegramSettings({super.key, required this.workspace, this.vault});
 
   final TelegramWorkspace? workspace;
+  final LocalVault? vault;
 
   @override
   State<TelegramSettings> createState() => _TelegramSettingsState();
@@ -170,7 +172,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                       : () {
                           final active = workspace.storage;
                           if (active != null)
-                            showStorageTopics(context, active, _scope!);
+                            showStorageTopics(
+                              context,
+                              active,
+                              _scope!,
+                              widget.vault,
+                            );
                         },
                   child: const Text('Themen der Speichergruppe'),
                 ),
