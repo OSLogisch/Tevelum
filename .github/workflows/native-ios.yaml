@@ -63,11 +63,29 @@ jobs:
             exit 1
           fi
           printf 'DEVELOPER_DIR=%s\n' "$selected" >> "$GITHUB_ENV"
-          test "$(cmake --version | sed -n '1p')" = "cmake version $CMAKE_VERSION"
-          if ! command -v gperf >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install gperf
+          cmake_label=$(cmake --version | sed -n '1p')
+          if [ "$cmake_label" != "cmake version $CMAKE_VERSION" ]; then
+            printf 'Expected CMake %s, found %s\n' "$CMAKE_VERSION" "$cmake_label" >&2
+            exit 1
           fi
-          test "$(gperf --version | sed -n '1p')" = "GNU gperf $GPERF_VERSION"
+          gperf_label=$(gperf --version 2>/dev/null | sed -n '1p' || true)
+          if [ "$gperf_label" != "GNU gperf $GPERF_VERSION" ] && [ "$GPERF_VERSION" = 3.3 ]; then
+            archive="$RUNNER_TEMP/gperf-3.3.tar.gz"
+            curl --fail --silent --show-error --location --retry 3 \
+              https://ftp.gnu.org/gnu/gperf/gperf-3.3.tar.gz --output "$archive"
+            printf '%s  %s\n' fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8 "$archive" \
+              | shasum -a 256 -c
+            tar -xzf "$archive" -C "$RUNNER_TEMP"
+            prefix="$RUNNER_TEMP/native-gperf"
+            (cd "$RUNNER_TEMP/gperf-3.3" && ./configure --prefix="$prefix" && make -j 3 && make install)
+            export PATH="$prefix/bin:$PATH"
+            printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
+            gperf_label=$(gperf --version | sed -n '1p')
+          fi
+          if [ "$gperf_label" != "GNU gperf $GPERF_VERSION" ]; then
+            printf 'Expected GNU gperf %s, found %s\n' "$GPERF_VERSION" "${gperf_label:-none}" >&2
+            exit 1
+          fi
       - name: Set up Flutter
         run: |
           git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
