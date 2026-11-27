@@ -16,17 +16,18 @@ final class LocalArchiveJobs {
 
   static bool get supportsNativePaths => LocalArchiveService.isSupported;
 
-  Future<void> encrypt({
+  Future<TvlManifest> encrypt({
     required String password,
     required Uint8List wrapper,
     required String source,
     required String destination,
   }) => _withArchive(password, wrapper, (service, master) async {
-    await service.encrypt(
+    final result = await service.encrypt(
       masterKey: master,
       sourcePath: source,
       destinationDirectory: destination,
     );
+    return result.manifest;
   });
 
   Future<void> recover({
@@ -44,10 +45,10 @@ final class LocalArchiveJobs {
     );
   });
 
-  static Future<void> _withArchive(
+  static Future<T> _withArchive<T>(
     String password,
     Uint8List wrapper,
-    Future<void> Function(LocalArchiveService service, SecureKey master) job,
+    Future<T> Function(LocalArchiveService service, SecureKey master) job,
   ) async {
     if (_running) {
       throw const TvlException(
@@ -57,13 +58,13 @@ final class LocalArchiveJobs {
     }
     _running = true;
     try {
-      await Isolate.run(() async {
+      return await Isolate.run(() async {
         final sodium = await LocalVault.openSodium();
         final root = File(Platform.resolvedExecutable).parent.path;
         final zstdLibrary = DynamicLibrary.open(
           Platform.isLinux
               ? 'libzstd.so.1'
-              : '$root${Platform.pathSeparator}libzstd.dll',
+              : '$root${Platform.pathSeparator}zstd.dll',
         );
         final codec = TvlCodec(
           sodium,
@@ -73,7 +74,7 @@ final class LocalArchiveJobs {
         final archive = TvlArchive(sodium, codec);
         final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
         try {
-          await job(LocalArchiveService(archive, sodium), master);
+          return await job(LocalArchiveService(archive, sodium), master);
         } finally {
           master.dispose();
         }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'format.dart';
+import 'strict_json.dart';
 
 enum TvlCompression { raw, zstd, mixed }
 
@@ -47,7 +48,7 @@ final class TvlManifest {
   final String contentHash;
 
   static void checkName(String name) {
-    if (!_validScalarText(name) || !_safeName(name)) throw _invalidManifest;
+    if (!isTvlScalarText(name) || !_safeName(name)) throw _invalidManifest;
   }
 
   /// Decodes only authenticated manifest bytes. A caller must still verify
@@ -73,7 +74,7 @@ final class TvlManifest {
     }
     final Object? decoded;
     try {
-      decoded = _ManifestJson(utf8.decode(bytes)).read();
+      decoded = decodeTvlJson(utf8.decode(bytes));
     } on FormatException {
       throw _invalidManifest;
     }
@@ -254,120 +255,3 @@ bool _safeName(String value) =>
     !value.endsWith('.') &&
     !_forbiddenNameChars.hasMatch(value) &&
     !_deviceName.hasMatch(value.split('.').first.trimRight().toUpperCase());
-
-bool _validScalarText(String value) {
-  for (var index = 0; index < value.length; index++) {
-    final unit = value.codeUnitAt(index);
-    if (unit < 0xd800 || unit > 0xdfff) continue;
-    if (unit > 0xdbff || ++index == value.length) return false;
-    final low = value.codeUnitAt(index);
-    if (low < 0xdc00 || low > 0xdfff) return false;
-  }
-  return true;
-}
-
-/// Uses the standard decoder for individual JSON tokens while checking all
-/// object keys before insertion. The recursive depth limit bounds stack use.
-final class _ManifestJson {
-  _ManifestJson(this.text);
-
-  final String text;
-  int offset = 0;
-
-  Object? read() {
-    final result = _value(0);
-    _space();
-    if (offset != text.length) throw _invalidManifest;
-    return result;
-  }
-
-  Object? _value(int depth) {
-    if (depth > 256) {
-      throw const TvlException(
-        TvlErrorCode.limitExceeded,
-        'JSON nesting limit',
-      );
-    }
-    _space();
-    if (offset >= text.length) throw _invalidManifest;
-    return switch (text.codeUnitAt(offset)) {
-      0x7b => _map(depth),
-      0x5b => _list(depth),
-      0x22 => _string(),
-      _ => _primitive(),
-    };
-  }
-
-  Map<String, Object?> _map(int depth) {
-    offset++;
-    final result = <String, Object?>{};
-    if (_take(0x7d)) return result;
-    do {
-      _space();
-      if (offset >= text.length || text.codeUnitAt(offset) != 0x22) {
-        throw _invalidManifest;
-      }
-      final key = _string();
-      if (result.containsKey(key) || !_take(0x3a)) throw _invalidManifest;
-      result[key] = _value(depth + 1);
-      if (_take(0x7d)) return result;
-    } while (_take(0x2c));
-    throw _invalidManifest;
-  }
-
-  List<Object?> _list(int depth) {
-    offset++;
-    final result = <Object?>[];
-    if (_take(0x5d)) return result;
-    do {
-      result.add(_value(depth + 1));
-      if (_take(0x5d)) return result;
-    } while (_take(0x2c));
-    throw _invalidManifest;
-  }
-
-  String _string() {
-    final start = offset++;
-    while (offset < text.length) {
-      final unit = text.codeUnitAt(offset++);
-      if (unit == 0x5c) {
-        offset++;
-      } else if (unit == 0x22) {
-        final value = jsonDecode(text.substring(start, offset)) as String;
-        if (!_validScalarText(value)) {
-          throw _invalidManifest;
-        }
-        return value;
-      }
-    }
-    throw _invalidManifest;
-  }
-
-  Object? _primitive() {
-    final start = offset;
-    while (offset < text.length) {
-      final unit = text.codeUnitAt(offset);
-      if (unit <= 0x20 || unit == 0x2c || unit == 0x7d || unit == 0x5d) break;
-      offset++;
-    }
-    if (start == offset) throw _invalidManifest;
-    final value = jsonDecode(text.substring(start, offset));
-    if (value is num && !value.isFinite) throw _invalidManifest;
-    return value;
-  }
-
-  bool _take(int unit) {
-    _space();
-    if (offset >= text.length || text.codeUnitAt(offset) != unit) return false;
-    offset++;
-    return true;
-  }
-
-  void _space() {
-    while (offset < text.length) {
-      final unit = text.codeUnitAt(offset);
-      if (unit != 0x20 && unit != 0x09 && unit != 0x0a && unit != 0x0d) break;
-      offset++;
-    }
-  }
-}

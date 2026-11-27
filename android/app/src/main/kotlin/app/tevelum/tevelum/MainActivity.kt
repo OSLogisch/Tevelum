@@ -1,6 +1,7 @@
 package app.tevelum.tevelum
 
 import android.content.Context
+import android.content.Intent
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
@@ -28,10 +29,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
+    private var documents: DocumentSources? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         val storage = PrivateStorage(applicationContext)
+        documents = DocumentSources(this, messenger)
         MethodChannel(
             messenger,
             "app.tevelum/private_storage",
@@ -39,6 +43,19 @@ class MainActivity : FlutterActivity() {
             messenger.makeBackgroundTaskQueue(),
         ).setMethodCallHandler(storage::handle)
     }
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        documents?.close()
+        documents = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    @Deprecated("Delegates to the Android SAF picker on FlutterActivity")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (documents?.onResult(requestCode, resultCode, data) != true) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
 }
 
 private class StorageFailure(val code: String) : Exception()

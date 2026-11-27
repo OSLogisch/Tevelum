@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import 'storage_group_dialog.dart';
 
 class TelegramSettings extends StatefulWidget {
   const TelegramSettings({super.key, required this.workspace});
@@ -20,6 +22,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   var _working = false;
   var _configured = false;
   String? _error;
+  StorageScope? _scope;
 
   @override
   void initState() {
@@ -89,6 +92,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     }
   }
 
+  Future<void> _selectGroup(TelegramWorkspace workspace) async {
+    final storage = workspace.storage;
+    if (storage == null) return;
+    final scope = await showStorageGroups(context, storage);
+    if (scope != null && mounted) setState(() => _scope = scope);
+  }
+
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
@@ -131,11 +141,20 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 step == TelegramAuthStep.closing ||
                 step == TelegramAuthStep.loggingOut)
               const LinearProgressIndicator()
-            else if (step == TelegramAuthStep.ready)
+            else if (step == TelegramAuthStep.ready) ...[
               Text(
                 'Konto ${state.accountId ?? ''} · ${state.onlineReady ? 'Online' : 'Offline'}',
-              )
-            else if (step == TelegramAuthStep.phone ||
+              ),
+              if (state.onlineReady)
+                OutlinedButton(
+                  onPressed: _working ? null : () => _selectGroup(workspace),
+                  child: Text(
+                    _scope?.accountId == state.accountId
+                        ? 'Andere Speichergruppe auswählen'
+                        : 'Speichergruppe auswählen',
+                  ),
+                ),
+            ] else if (step == TelegramAuthStep.phone ||
                 step == TelegramAuthStep.code ||
                 step == TelegramAuthStep.password) ...[
               TextField(

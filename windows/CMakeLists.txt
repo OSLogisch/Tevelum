@@ -106,3 +106,18 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# The native recipe stages the exact release-runtime DLL set separately.
+set(TEVELUM_NATIVE_BIN
+  "${CMAKE_CURRENT_SOURCE_DIR}/../build/native/windows-x64/bin")
+if(EXISTS "${TEVELUM_NATIVE_BIN}")
+  foreach(native_dll tdjson.dll libsodium.dll zstd.dll sqlite3.dll)
+    if(NOT EXISTS "${TEVELUM_NATIVE_BIN}/${native_dll}")
+      message(FATAL_ERROR "Incomplete Tevelum native bundle: ${native_dll}")
+    endif()
+    install(FILES "${TEVELUM_NATIVE_BIN}/${native_dll}"
+      DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+  endforeach()
+  install(DIRECTORY "${TEVELUM_NATIVE_BIN}/../licenses/"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/licenses" COMPONENT Runtime)
+endif()

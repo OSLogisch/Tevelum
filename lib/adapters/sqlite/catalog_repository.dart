@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:sodium/sodium.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 import 'package:unorm_dart/unorm_dart.dart' as unicode;
+
+import '../../services/backup_service.dart';
+import '../../services/backup_snapshot.dart';
 
 enum CatalogError {
   conflict,
@@ -58,7 +62,9 @@ final class CatalogRepository {
     this.workspace,
   );
 
-  static const _schemaVersion = 1;
+  static const _schemaVersion = 2;
+  // The AEAD row layout stays at v1 across additive SQLite migrations.
+  static const _rowSchemaVersion = 1;
   static const _keyCheckText = 'TVL1 catalog workspace';
   static final _idPattern = RegExp(r'^[0-9a-f]{32}$');
   static final _word = RegExp(r'[\p{L}\p{N}]+', unicode: true);
@@ -95,7 +101,7 @@ final class CatalogRepository {
         TvlLocalKey.search,
       );
       db = sqlite3.open(path);
-      _initialize(db);
+      _initialize(db, path);
       final repository = CatalogRepository._(
         db,
         sodium,
@@ -121,6 +127,157 @@ final class CatalogRepository {
     return rows.isEmpty ? 0 : rows.single['tree_revision'] as int;
   }
 
+  /// Reads all organization needed for a snapshot from one SQLite read view.
+  BackupTreeRevision readBackupTree({
+    required int accountId,
+    required String chat,
+  }) {
+    _validateBackupScope(accountId, chat);
+    return _transaction(_db, () {
+      final state = _db
+          .select(
+            '''
+        SELECT tree_revision, saved_revision, remote_id
+        FROM workspaces
+        LEFT JOIN backup_state ON backup_state.workspace = workspaces.id
+          AND account_id = ? AND chat = ?
+        WHERE workspaces.id = ?
+        ''',
+            [accountId, chat, workspace],
+          )
+          .single;
+      final folders = _db.select(
+        'SELECT id, parent, sort_order, name FROM folders '
+        'WHERE workspace = ? ORDER BY sort_order, id',
+        [workspace],
+      );
+      final topics = _db.select(
+        'SELECT id, parent, sort_order FROM topics '
+        'WHERE workspace = ? AND account_id = ? AND chat = ? '
+        'ORDER BY sort_order, id',
+        [workspace, accountId, chat],
+      );
+      return BackupTreeRevision(
+        revision: state['tree_revision'] as int,
+        savedRevision: state['saved_revision'] as int?,
+        remoteBaselineId: state['remote_id'] as String?,
+        folders: folders.map((row) {
+          final folder = _decode(CatalogItemKind.folder, row);
+          return BackupFolder(
+            id: folder.id,
+            parent: folder.parent,
+            name: folder.name,
+            order: folder.order,
+          );
+        }).toList(),
+        topics: topics
+            .map(
+              (row) => BackupTopic(
+                topic: row['id'] as String,
+                parent: row['parent'] as String?,
+                order: row['sort_order'] as int,
+              ),
+            )
+            .toList(),
+      );
+    }, write: false);
+  }
+
+  bool markBackupSavedIfCurrent(
+    int expectedRevision,
+    String snapshotId, {
+    required int accountId,
+    required String chat,
+  }) {
+    _validateBackupScope(accountId, chat);
+    _validateId(snapshotId);
+    return _write(() {
+      if (revision != expectedRevision) return false;
+      _setBackupBaseline(accountId, chat, expectedRevision, snapshotId);
+      return true;
+    });
+  }
+
+  bool restoreBackupIfCurrent(
+    int expectedRevision,
+    BackupSnapshot snapshot, {
+    required int accountId,
+    required String chat,
+  }) {
+    _validateBackupScope(accountId, chat);
+    if (snapshot.vault != workspace || snapshot.chat != chat) {
+      throw const CatalogException(CatalogError.conflict);
+    }
+    return _write(() {
+      if (revision != expectedRevision) return false;
+      // Intermediate folder rows need not be in parent order. Recheck all
+      // foreign keys at commit after retaining or reparenting local references.
+      _db.execute('PRAGMA defer_foreign_keys = ON');
+      _db.execute('DELETE FROM folders WHERE workspace = ?', [workspace]);
+      _db.execute('DELETE FROM search_terms WHERE workspace = ? AND kind = ?', [
+        workspace,
+        CatalogItemKind.folder.index,
+      ]);
+      for (final folder in snapshot.folders) {
+        _insertFolder(folder.id, folder.name, folder.parent, folder.order);
+      }
+      _db.execute(
+        'DELETE FROM topics WHERE workspace = ? AND account_id = ? AND chat = ?',
+        [workspace, accountId, chat],
+      );
+      final insert = _db.prepare(
+        'INSERT INTO topics (workspace, account_id, chat, id, parent, sort_order) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      try {
+        for (final topic in snapshot.topics) {
+          insert.execute([
+            workspace,
+            accountId,
+            chat,
+            topic.topic,
+            topic.parent,
+            topic.order,
+          ]);
+        }
+      } finally {
+        insert.dispose();
+      }
+      // Preserve local files and unrelated topic references. Reparent any
+      // reference to the root when its folder was removed.
+      for (final table in const ['files', 'topics']) {
+        _db.execute(
+          'UPDATE $table SET parent = NULL WHERE workspace = ? '
+          'AND parent IS NOT NULL AND parent NOT IN '
+          '(SELECT id FROM folders WHERE workspace = ?)',
+          [workspace, workspace],
+        );
+      }
+      _bumpRevision();
+      _setBackupBaseline(accountId, chat, revision, snapshot.id);
+      return true;
+    });
+  }
+
+  void _setBackupBaseline(int accountId, String chat, int saved, String id) {
+    _db.execute(
+      '''
+      INSERT INTO backup_state (workspace, account_id, chat, saved_revision, remote_id)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(workspace, account_id, chat) DO UPDATE SET
+        saved_revision = excluded.saved_revision, remote_id = excluded.remote_id
+      ''',
+      [workspace, accountId, chat, saved, id],
+    );
+  }
+
+  static void _validateBackupScope(int accountId, String chat) {
+    final id = int.tryParse(chat, radix: 10);
+    if (accountId <= 0 || id == null || id == 0 || id.toString() != chat) {
+      throw ArgumentError('Invalid backup scope');
+    }
+  }
+
   /// Creates a child of [parent], or a root folder when [parent] is null.
   void createFolder({
     required String id,
@@ -142,14 +299,18 @@ final class CatalogRepository {
       if (count >= _maxFolders || _parentDepth(parent) >= _maxDepth) {
         throw const CatalogException(CatalogError.limit);
       }
-      _db.execute(
-        'INSERT INTO folders (workspace, id, parent, sort_order, name) '
-        'VALUES (?, ?, ?, ?, ?)',
-        [workspace, id, parent, order, _encrypt('folders', 'name', id, name)],
-      );
-      _replaceTerms(CatalogItemKind.folder, id, name);
+      _insertFolder(id, name, parent, order);
       _bumpRevision();
     });
+  }
+
+  void _insertFolder(String id, String name, String? parent, int order) {
+    _db.execute(
+      'INSERT INTO folders (workspace, id, parent, sort_order, name) '
+      'VALUES (?, ?, ?, ?, ?)',
+      [workspace, id, parent, order, _encrypt('folders', 'name', id, name)],
+    );
+    _replaceTerms(CatalogItemKind.folder, id, name);
   }
 
   void renameFolder(String id, String name) {
@@ -210,8 +371,9 @@ final class CatalogRepository {
       final children = _db.select(
         'SELECT 1 FROM folders WHERE workspace = ? AND parent = ? '
         'UNION ALL SELECT 1 FROM files WHERE workspace = ? AND parent = ? '
+        'UNION ALL SELECT 1 FROM topics WHERE workspace = ? AND parent = ? '
         'LIMIT 1',
-        [workspace, id, workspace, id],
+        [workspace, id, workspace, id, workspace, id],
       );
       if (children.isNotEmpty) {
         throw const CatalogException(CatalogError.conflict);
@@ -452,7 +614,7 @@ final class CatalogRepository {
   Uint8List _associatedData(String table, String column, String? id) =>
       utf8.encode(
         jsonEncode([
-          _schemaVersion,
+          _rowSchemaVersion,
           table,
           column,
           [workspace, if (id != null) id],
@@ -552,13 +714,18 @@ final class CatalogRepository {
     );
   }
 
-  void _write(void Function() work) => _transaction(_db, work);
+  T _write<T>(T Function() work) => _transaction(_db, work);
 
-  static void _transaction(Database db, void Function() work) {
-    db.execute('BEGIN IMMEDIATE');
+  static T _transaction<T>(
+    Database db,
+    T Function() work, {
+    bool write = true,
+  }) {
+    db.execute(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try {
-      work();
+      final result = work();
       db.execute('COMMIT');
+      return result;
     } catch (_) {
       db.execute('ROLLBACK');
       rethrow;
@@ -612,13 +779,19 @@ final class CatalogRepository {
     }
   }
 
-  static void _initialize(Database db) {
+  static void _initialize(Database db, String path) {
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA busy_timeout = 1500');
     db.execute('PRAGMA trusted_schema = OFF');
     _transaction(db, () {
       final version = db.userVersion;
       if (version == _schemaVersion) return;
+      if (version == 1) {
+        _backupBeforeMigration(path);
+        db.execute(_backupSchema);
+        db.userVersion = _schemaVersion;
+        return;
+      }
       if (version != 0 ||
           db
               .select(
@@ -628,12 +801,71 @@ final class CatalogRepository {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
       db.execute(_schema);
+      db.execute(_backupSchema);
       db.userVersion = _schemaVersion;
     });
     db.execute('PRAGMA journal_mode = WAL');
     db.execute('PRAGMA synchronous = FULL');
     db.execute('PRAGMA wal_autocheckpoint = 256');
   }
+
+  static void _backupBeforeMigration(String path) {
+    // The caller holds a RESERVED lock, preventing another writer from
+    // changing the v1 source while the independent read connection copies it.
+    final location = File(path).absolute;
+    final folder = location.parent.createTempSync('.catalog-v1-');
+    final target = '${folder.path}${Platform.pathSeparator}catalog.sqlite3';
+    try {
+      final source = sqlite3.open(location.path, mode: OpenMode.readOnly);
+      try {
+        source.execute('VACUUM INTO ?', [target]);
+      } finally {
+        source.dispose();
+      }
+      final backup = File(target).openSync(mode: FileMode.append);
+      try {
+        backup.flushSync();
+      } finally {
+        backup.closeSync();
+      }
+      final verified = sqlite3.open(target, mode: OpenMode.readOnly);
+      try {
+        final check = verified.select('PRAGMA quick_check');
+        if (verified.userVersion != 1 ||
+            check.length != 1 ||
+            check.single.values.single != 'ok') {
+          throw const CatalogException(CatalogError.corrupt);
+        }
+      } finally {
+        verified.dispose();
+      }
+    } catch (_) {
+      folder.deleteSync(recursive: true);
+      rethrow;
+    }
+  }
+
+  static const _backupSchema = '''
+    CREATE TABLE backup_state (
+      workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      account_id INTEGER NOT NULL CHECK (account_id > 0),
+      chat TEXT NOT NULL,
+      saved_revision INTEGER NOT NULL CHECK (saved_revision >= 0),
+      remote_id TEXT NOT NULL,
+      PRIMARY KEY (workspace, account_id, chat)
+    ) WITHOUT ROWID;
+    CREATE TABLE topics (
+      workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      account_id INTEGER NOT NULL CHECK (account_id > 0),
+      chat TEXT NOT NULL,
+      id TEXT NOT NULL,
+      parent TEXT,
+      sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+      PRIMARY KEY (workspace, account_id, chat, id),
+      FOREIGN KEY (workspace, parent) REFERENCES folders(workspace, id)
+    ) WITHOUT ROWID;
+    CREATE INDEX topics_parent ON topics(workspace, parent);
+  ''';
 
   static const _schema = '''
     CREATE TABLE workspaces (

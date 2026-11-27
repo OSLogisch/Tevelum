@@ -27,11 +27,29 @@
       "bytes": 2564432,
       "sha256": "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8",
       "license": "BSD-3-Clause"
+    },
+    {
+      "name": "openssl",
+      "revision": "openssl-3.6.5",
+      "filename": "openssl-3.6.5.tar.gz",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-3.6.5/openssl-3.6.5.tar.gz",
+      "bytes": 55078161,
+      "sha256": "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "sqlite",
+      "revision": "b09c88c14082339b66c7b7158d609a771e64ca69",
+      "filename": "sqlite-version-3.53.4.tar.gz",
+      "url": "https://codeload.github.com/sqlite/sqlite/tar.gz/refs/tags/version-3.53.4",
+      "bytes": 13163206,
+      "sha256": "16bc1b2027ba2653e3d262e740376be23f67cad77865db814493267494326c3c",
+      "license": "blessing"
     }
   ],
   "platforms": {
-    "android": ["tdlib", "libsodium", "zstd"],
-    "ios": ["tdlib", "libsodium", "zstd"],
+    "android": ["tdlib", "libsodium", "zstd", "openssl", "sqlite"],
+    "ios": ["tdlib", "libsodium", "zstd", "openssl", "sqlite"],
     "windows": ["tdlib", "libsodium", "zstd"]
   }
 }

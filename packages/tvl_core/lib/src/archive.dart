@@ -38,7 +38,7 @@ final class TvlArchive {
     DateTime? uploaded,
   }) async {
     TvlManifest.checkName(name);
-    final capacity = _fragmentCapacity(fragmentBytes);
+    final capacity = fragmentCapacity(fragmentBytes);
     if (size < 0) throw ArgumentError.value(size, 'size');
     final count = size == 0 ? 1 : (size - 1) ~/ capacity + 1;
     if (count > TvlHeader.maxFragments) {
@@ -74,7 +74,7 @@ final class TvlArchive {
             shouldCompress: (bytes) =>
                 compressionEnabled ??= switch (compressionMode) {
                   TvlCompressionMode.off => false,
-                  TvlCompressionMode.auto => _shouldCompress(bytes),
+                  TvlCompressionMode.auto => shouldCompressAutomatically(bytes),
                   TvlCompressionMode.on => true,
                 },
           );
@@ -228,7 +228,8 @@ final class TvlArchive {
     }
   }
 
-  bool _shouldCompress(Uint8List bytes) {
+  /// TVL Auto mode uses one bounded sample and skips common compressed formats.
+  bool shouldCompressAutomatically(Uint8List bytes) {
     final compression = _codec.compression;
     if (compression == null ||
         _startsWith(bytes, const [0xff, 0xd8, 0xff]) ||
@@ -270,7 +271,8 @@ final class TvlArchive {
     }
   }
 
-  static int _fragmentCapacity(int limit) {
+  /// Maximum plain bytes that fit the container even when every record is raw.
+  static int fragmentCapacity(int limit) {
     if (limit <= TvlHeader.length + 26 || limit > TvlHeader.maxFragmentBytes) {
       throw ArgumentError.value(limit, 'fragmentBytes');
     }

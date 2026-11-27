@@ -1,1 +1,2 @@
 #include "Generated.xcconfig"
+#include? "../../build/native/ios-arm64/TevelumNative.xcconfig"
