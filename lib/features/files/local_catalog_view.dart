@@ -6,6 +6,7 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
+import 'change_vault_password_dialog.dart';
 import 'local_file_actions.dart';
 import 'vault_password_dialog.dart';
 
@@ -233,6 +234,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  Future<void> _changePassword() async {
+    if (await showChangeVaultPassword(context, widget.vault) && mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Tresorpasswort geändert.')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final catalog = _catalog;
@@ -252,9 +261,18 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             title: const Text('Lokaler Tresor'),
             subtitle: const Text('Gesperrt'),
             onTap: _busy ? null : _unlock,
+            trailing: IconButton(
+              tooltip: 'Tresorpasswort ändern',
+              icon: const Icon(Icons.password),
+              onPressed: _busy ? null : _changePassword,
+            ),
           ),
           LocalFileActions(vault: widget.vault),
         ] else ...[
+          TextButton(
+            onPressed: _busy ? null : _changePassword,
+            child: const Text('Tresorpasswort ändern'),
+          ),
           LocalFileActions(
             vault: widget.vault,
             onEncrypted: (manifest) => _register(manifest, parent),

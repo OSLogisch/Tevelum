@@ -8,6 +8,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
+import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
+import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -25,6 +29,7 @@ void main() {
   late _Transport transport;
 
   setUpAll(() async {
+    configureNativeSqlite();
     final library = DynamicLibrary.open('libsodium.so.23');
     sodium = await SodiumInit.init(() => library);
     codec = TvlCodec(sodium, library);
@@ -89,6 +94,135 @@ void main() {
     sodium,
     _topic,
     availableBytes: free == null ? null : () async => free,
+  );
+
+  SqliteRemoteCatalog openCache(
+    String path, {
+    StorageTopicRef topic = _topic,
+  }) => SqliteRemoteCatalog.open(
+    path: path,
+    sodium: sodium,
+    masterKey: master,
+    installationId: Uint8List(16),
+    workspace: 'f' * 32,
+    topic: topic,
+  );
+
+  test(
+    'caches encrypted distinct revisions across pages and reopens offline',
+    () async {
+      final a = transport.add(
+        9,
+        '$_id.tvlm',
+        await fixture(name: 'Private name.txt'),
+      );
+      final b = transport.add(
+        8,
+        '$_id.tvlm',
+        await fixture(name: 'Older name.txt'),
+      );
+      transport.pages[null] = StoragePage([a], 8);
+      transport.pages[8] = StoragePage([b], null);
+      final first = await index().scanPage(masterKey: master);
+      final second = await index().scanPage(
+        masterKey: master,
+        cursor: first.next,
+      );
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(first.items);
+      cache.putPage(second.items);
+      cache.putPage(first.items);
+      cache.close();
+
+      final file = await File(path).readAsBytes();
+      expect(latin1.decode(file), isNot(contains('Private name.txt')));
+      expect(latin1.decode(file), isNot(contains('Older name.txt')));
+      final reopen = openCache(path);
+      addTearDown(reopen.close);
+      final page = reopen.readPage(limit: 1);
+      expect(page.items.single.ref, b.ref);
+      expect(page.items.single.metadata.name, 'Older name.txt');
+      final tail = reopen.readPage(after: page.next, limit: 1);
+      expect(tail.items.single.ref, a.ref);
+      expect(tail.items.single.metadata.name, 'Private name.txt');
+      expect(
+        tail.items.single.fingerprint,
+        isNot(page.items.single.fingerprint),
+      );
+      expect(tail.next, isNull);
+
+      final foreign = openCache(path, topic: _foreign);
+      addTearDown(foreign.close);
+      expect(foreign.readPage().items, isEmpty);
+      expect(() => foreign.putPage(first.items), throwsArgumentError);
+    },
+  );
+
+  test(
+    'blocks stale scan resurrection after an exact confirmed deletion',
+    () async {
+      final a = transport.add(9, '$_id.tvlm', await fixture());
+      final b = transport.add(
+        8,
+        '$_id.tvlm',
+        await fixture(name: 'Unverified.txt'),
+      );
+      transport.data[b.ref]![TvlHeader.length + 8] ^= 1;
+      transport.pages[null] = StoragePage([a, b], null);
+      final page = await index().scanPage(masterKey: master);
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(page.items);
+      final revision = cache.readPage().items.single;
+      expect(revision.ref, a.ref);
+      expect(
+        cache.recordVerifiedDeletion(a.ref, expectedFingerprint: '0' * 64),
+        isFalse,
+      );
+      expect(
+        cache.recordVerifiedDeletion(
+          a.ref,
+          expectedFingerprint: revision.fingerprint,
+        ),
+        isTrue,
+      );
+      cache.close();
+
+      final reopen = openCache(path);
+      addTearDown(reopen.close);
+      reopen.putPage(page.items);
+      expect(reopen.readPage().items, isEmpty);
+    },
+  );
+
+  test(
+    'authenticates metadata against the exact remote message identity',
+    () async {
+      final original = transport.add(9, '$_id.tvlm', await fixture());
+      transport.pages[null] = StoragePage([original], null);
+      final page = await index().scanPage(masterKey: master);
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(page.items);
+      final raw = sqlite3.open(path);
+      try {
+        raw.execute('UPDATE remote_manifests SET message_id = 10');
+      } finally {
+        raw.dispose();
+      }
+      addTearDown(cache.close);
+      expect(
+        cache.readPage,
+        throwsA(
+          isA<CatalogException>().having(
+            (error) => error.code,
+            'code',
+            CatalogError.corrupt,
+          ),
+        ),
+      );
+    },
   );
 
   test(

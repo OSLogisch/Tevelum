@@ -138,6 +138,13 @@ void main() {
       final result = page.items.single;
       expect(result.status, RemoteManifestStatus.authenticated);
       expect(result.revisions.single.manifest.name, 'fixture.bin');
+      final cached = await createJobs().cachedPage(
+        password: _password,
+        topic: _topic,
+      );
+      expect(cached.items.single.metadata.name, 'fixture.bin');
+      expect(cached.items.single.ref, storage.manifest);
+
       expect(storage.released, [storage.manifest]);
       expect(await staging.list().isEmpty, isTrue);
       expect(await cache.list().isEmpty, isTrue);

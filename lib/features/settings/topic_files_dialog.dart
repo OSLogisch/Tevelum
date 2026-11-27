@@ -8,6 +8,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
+import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
@@ -58,6 +59,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   final _files = <StorageDocumentRef, StorageDocument>{};
   int? _cursor;
+  RemoteCatalogCursor? _cacheCursor;
+  bool _cacheEnd = false;
+  bool _showCache = false;
+  final _cached = <(String, String), CachedRemoteManifest>{};
   int? _manifestCursor;
   var _manifestEnd = false;
   final _logicalFiles = <String, RemoteManifestFile>{};
@@ -278,6 +283,28 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         : const NativeDocumentSources().availableCacheBytes,
   );
 
+  Future<void> _readCache() => _run(() async {
+    final vault = widget.vault;
+    if (vault == null || !await vault.exists() || !mounted) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final result = await _restoreWorker(vault).cachedPage(
+      password: password,
+      topic: widget.topic.ref,
+      after: _cacheCursor,
+      isCancelled: () => !mounted,
+    );
+    if (mounted)
+      setState(() {
+        for (final row in result.items) {
+          _cached[(row.objectId, row.fingerprint)] = row;
+        }
+        _cacheCursor = result.next;
+        _cacheEnd = result.next == null;
+        _showCache = true;
+      });
+  });
+
   Future<void> _inspectPage() => _run(() async {
     final vault = widget.vault;
     if (!_canRestore || vault == null) return;
@@ -433,6 +460,26 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Gespeicherten Upload fortsetzen',
                   ),
                 ),
+              if (_canRestore && !_cacheEnd)
+                TextButton(
+                  onPressed: _busy ? null : _readCache,
+                  child: Text(
+                    _showCache
+                        ? 'Weitere gespeicherte Namen laden'
+                        : 'Gespeicherte Namen öffnen',
+                  ),
+                ),
+              if (_showCache && _logicalFiles.isEmpty) ...[
+                if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
+                for (final row in _cached.values)
+                  ListTile(
+                    leading: const Icon(Icons.history),
+                    title: Text(row.metadata.name),
+                    subtitle: const Text(
+                      'Gespeichert · Telegram-Stand ungeprüft',
+                    ),
+                  ),
+              ],
               if (_canRestore && !_manifestEnd)
                 TextButton(
                   onPressed: _busy ? null : _inspectPage,

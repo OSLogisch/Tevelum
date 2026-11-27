@@ -1,0 +1,96 @@
+name: Native iOS and iPadOS unsigned package
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode_build:
+        description: Exact Xcode build identifier installed on the runner
+        required: true
+        type: string
+      iphoneos_sdk:
+        description: Exact iPhoneOS SDK version provided by that Xcode
+        required: true
+        type: string
+      cmake_version:
+        description: Exact CMake version available on the runner
+        required: true
+        type: string
+      gperf_version:
+        description: Exact GNU gperf version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native-ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
+      XCODE_BUILD: ${{ inputs.xcode_build }}
+      IPHONEOS_SDK: ${{ inputs.iphoneos_sdk }}
+      CMAKE_VERSION: ${{ inputs.cmake_version }}
+      GPERF_VERSION: ${{ inputs.gperf_version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Select the exact native toolchain
+        shell: bash
+        run: |
+          selected=''
+          for xcode in /Applications/Xcode*.app; do
+            developer_dir="$xcode/Contents/Developer"
+            if [ -d "$developer_dir" ] &&
+               DEVELOPER_DIR="$developer_dir" xcodebuild -version | grep -Fxq "Build version $XCODE_BUILD" &&
+               [ "$(DEVELOPER_DIR="$developer_dir" xcrun --sdk iphoneos --show-sdk-version)" = "$IPHONEOS_SDK" ]; then
+              selected="$developer_dir"
+              break
+            fi
+          done
+          if [ -z "$selected" ]; then
+            echo 'Requested Xcode build and iPhoneOS SDK are unavailable on this runner.' >&2
+            exit 1
+          fi
+          printf 'DEVELOPER_DIR=%s\n' "$selected" >> "$GITHUB_ENV"
+          test "$(cmake --version | sed -n '1p')" = "cmake version $CMAKE_VERSION"
+          if ! command -v gperf >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install gperf
+          fi
+          test "$(gperf --version | sed -n '1p')" = "GNU gperf $GPERF_VERSION"
+      - name: Set up Flutter
+        run: |
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Compile and verify native libraries
+        run: |
+          flutter pub get --enforce-lockfile
+          dart run tool/bootstrap_native.dart ios
+          python3 native/ios/build.py --verify-sources
+          python3 native/ios/build.py \
+            --xcode-build "$XCODE_BUILD" --iphoneos-sdk "$IPHONEOS_SDK" \
+            --cmake-version "$CMAKE_VERSION" --gperf-version "$GPERF_VERSION"
+          (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
+      - name: Build and verify the unsigned device app
+        run: |
+          flutter build ios --release --no-codesign --no-pub
+          app=build/ios/iphoneos/Runner.app
+          python3 native/ios/build.py --verify-app "$app"
+          package=build/tevelum-ios-arm64-unsigned
+          mkdir -p "$package"
+          ditto -c -k --keepParent "$app" "$package/Runner.app.zip"
+          cp build/native/ios-arm64/toolchain.json "$package/"
+          ditto build/native/ios-arm64/licenses "$package/licenses"
+          (cd "$package" && shasum -a 256 Runner.app.zip toolchain.json licenses/* > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tevelum-ios-arm64-unsigned
+          path: build/tevelum-ios-arm64-unsigned/
+          if-no-files-found: error
+          compression-level: 0

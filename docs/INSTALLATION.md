@@ -36,6 +36,21 @@ und eine eindeutige Bundle-ID auswählen und auf das angeschlossene Gerät
 installieren. Signierung, Keychain-Wiederöffnung und Dateien müssen auf
 iPhone und iPad separat geprüft werden.
 
+## Native Nachweise am Gerät
+
+Nach Paketierung der nativen Bibliotheken lassen sich die privaten
+Speicheroperationen und ein Offline-Codec-Roundtrip getrennt von der
+Telegram-Freigabe prüfen. `flutter devices` zeigt verfügbare Geräte.
+
+```bash
+flutter test integration_test/native_storage_test.dart -d <device-id>
+flutter test integration_test/native_codec_test.dart -d <device-id>
+```
+
+Die Tests verwenden kurzlebige synthetische Daten. Für Neustart,
+anderes Windows-Konto, gesperrte Mobilgeräte und Backup-Ausschluss gelten
+die separaten Abnahmeschritte im Masterplan.
+
 ## Telegram in privaten Installationen
 
 Der Masterplan verlangt eine dokumentierte Freigabe vor Live-Betrieb.

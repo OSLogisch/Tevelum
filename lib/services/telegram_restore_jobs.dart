@@ -3,8 +3,13 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/sqlite/native_sqlite.dart';
+import '../adapters/sqlite/remote_catalog.dart';
+import 'local_archive_inputs.dart';
+import 'local_catalog.dart';
 import 'local_vault.dart';
 import 'provider_archive.dart';
 import 'remote_manifest_index.dart';
@@ -27,11 +32,14 @@ typedef _Request = ({
 typedef _WorkerInput = ({
   SendPort events,
   String cachePath,
+  String rootPath,
   Uint8List wrapper,
   String password,
   StorageDocumentRef? manifest,
   StorageTopicRef topic,
   int? pageCursor,
+  bool readCache,
+  RemoteCatalogCursor? cacheCursor,
   bool checkSpace,
 });
 
@@ -85,11 +93,26 @@ final class TelegramRestoreJobs {
     isCancelled: isCancelled,
   );
 
+  Future<StoragePage<CachedRemoteManifest, RemoteCatalogCursor>> cachedPage({
+    required String password,
+    required StorageTopicRef topic,
+    RemoteCatalogCursor? after,
+    bool Function()? isCancelled,
+  }) => _run(
+    password: password,
+    topic: topic,
+    readCache: true,
+    cacheCursor: after,
+    isCancelled: isCancelled,
+  );
+
   Future<T> _run<T>({
     required String password,
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     int? pageCursor,
+    bool readCache = false,
+    RemoteCatalogCursor? cacheCursor,
     bool Function()? isCancelled,
   }) async {
     if (_running) {
@@ -101,17 +124,21 @@ final class TelegramRestoreJobs {
     final leases = <StorageDocumentRef>{};
     Isolate? worker;
     try {
-      final cache = await _temporaryDirectory();
+      final root = await _vault.directory();
+      final cache = readCache ? root : await _temporaryDirectory();
       final wrapper = await _vault.readWrapper();
       _checkCancellation(isCancelled);
       final _WorkerInput input = (
         events: events.sendPort,
         cachePath: cache.path,
+        rootPath: root.path,
         wrapper: wrapper,
         password: password,
         manifest: manifestRef,
         topic: topic,
         pageCursor: pageCursor,
+        readCache: readCache,
+        cacheCursor: cacheCursor,
         checkSpace: _availableBytes != null,
       );
       worker = await Isolate.spawn(
@@ -131,6 +158,10 @@ final class TelegramRestoreJobs {
             }
             return artifacts as T;
           case final StoragePage<RemoteManifestFile, int> page:
+            _checkCancellation(isCancelled);
+            return page as T;
+          case final StoragePage<CachedRemoteManifest, RemoteCatalogCursor>
+          page:
             _checkCancellation(isCancelled);
             return page as T;
           case final Exception error:
@@ -238,36 +269,52 @@ final class TelegramRestoreJobs {
   static Future<void> _execute(_WorkerInput input) async {
     try {
       final sodium = await LocalVault.openSodium();
-      final codec = TvlCodec(
-        sodium,
-        LocalVault.sodiumLibrary(),
-        compression: ZstdCodec(LocalVault.zstdLibrary()),
-      );
       final master = TvlVaultCrypto(
         sodium,
       ).unwrap(input.wrapper, input.password);
       final wire = _RestoreWire(input.events);
       final Object result;
       try {
-        final archive = TvlArchive(sodium, codec);
-        final available = input.checkSpace ? wire.availableBytes : null;
-        final manifest = input.manifest;
-        if (manifest == null) {
-          result = await RemoteManifestIndex(
-            wire,
-            archive,
-            sodium,
-            input.topic,
-            availableBytes: available,
-          ).scanPage(masterKey: master, cursor: input.pageCursor);
+        if (input.readCache) {
+          final catalog = await _openCatalog(input, sodium, master);
+          try {
+            result = catalog.readPage(after: input.cacheCursor);
+          } finally {
+            catalog.close();
+          }
         } else {
-          result = await TelegramRestore(
-            wire,
-            archive,
+          final codec = TvlCodec(
             sodium,
-            Directory(input.cachePath),
-            availableBytes: available,
-          ).restore(manifestRef: manifest, masterKey: master);
+            LocalVault.sodiumLibrary(),
+            compression: ZstdCodec(LocalVault.zstdLibrary()),
+          );
+          final archive = TvlArchive(sodium, codec);
+          final available = input.checkSpace ? wire.availableBytes : null;
+          final manifest = input.manifest;
+          if (manifest == null) {
+            final page = await RemoteManifestIndex(
+              wire,
+              archive,
+              sodium,
+              input.topic,
+              availableBytes: available,
+            ).scanPage(masterKey: master, cursor: input.pageCursor);
+            final catalog = await _openCatalog(input, sodium, master);
+            try {
+              catalog.putPage(page.items);
+            } finally {
+              catalog.close();
+            }
+            result = page;
+          } else {
+            result = await TelegramRestore(
+              wire,
+              archive,
+              sodium,
+              Directory(input.cachePath),
+              availableBytes: available,
+            ).restore(manifestRef: manifest, masterKey: master);
+          }
         }
       } finally {
         master.dispose();
@@ -284,6 +331,35 @@ final class TelegramRestoreJobs {
     } on Object {
       Isolate.exit(input.events, _workerFailure);
     }
+  }
+
+  static Future<SqliteRemoteCatalog> _openCatalog(
+    _WorkerInput input,
+    Sodium sodium,
+    SecureKey master,
+  ) async {
+    final root = Directory(input.rootPath);
+    final installationId = await LocalCatalog.installationId(
+      root,
+      sodium.randombytes.buf(16),
+    );
+    final digest = sodium.crypto.genericHash(
+      message: TvlKeyDomains.vault(),
+      key: master,
+      outLen: 32,
+    );
+    final workspace = LocalArchiveInputs.hex(
+      Uint8List.sublistView(digest, 0, 16),
+    );
+    configureNativeSqlite();
+    return SqliteRemoteCatalog.open(
+      path: '${root.path}${Platform.pathSeparator}remote-catalog.sqlite3',
+      sodium: sodium,
+      masterKey: master,
+      installationId: installationId,
+      workspace: workspace,
+      topic: input.topic,
+    );
   }
 
   static void _checkCancellation(bool Function()? cancelled) {
