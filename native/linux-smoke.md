@@ -20,6 +20,8 @@ import tarfile
 
 lock = json.loads(Path("native/sources.lock.json").read_text())
 for source in lock["sources"]:
+    if source["name"] not in lock["platforms"]["windows"]:
+        continue
     archive = Path("build/native/archives") / source["sha256"] / source["filename"]
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(sys.argv[1], filter="data")

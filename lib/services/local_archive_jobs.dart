@@ -1,5 +1,3 @@
-import 'dart:ffi';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -60,12 +58,7 @@ final class LocalArchiveJobs {
     try {
       return await Isolate.run(() async {
         final sodium = await LocalVault.openSodium();
-        final root = File(Platform.resolvedExecutable).parent.path;
-        final zstdLibrary = DynamicLibrary.open(
-          Platform.isLinux
-              ? 'libzstd.so.1'
-              : '$root${Platform.pathSeparator}zstd.dll',
-        );
+        final zstdLibrary = LocalVault.zstdLibrary();
         final codec = TvlCodec(
           sodium,
           LocalVault.sodiumLibrary(),

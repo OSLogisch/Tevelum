@@ -1,12 +1,11 @@
 import 'dart:async';
-import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:sqlite3/open.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/catalog_repository.dart';
 import 'local_vault.dart';
 
@@ -131,23 +130,7 @@ final class LocalCatalog {
           Directory(root),
           sodium.randombytes.buf(16),
         );
-        if (Platform.isWindows) {
-          final bundle = File(Platform.resolvedExecutable).parent.path;
-          open.overrideFor(
-            OperatingSystem.windows,
-            () => DynamicLibrary.open('$bundle\\sqlite3.dll'),
-          );
-        } else if (Platform.isLinux) {
-          open.overrideFor(
-            OperatingSystem.linux,
-            () => DynamicLibrary.open('libsqlite3.so.0'),
-          );
-        } else if (Platform.isAndroid) {
-          open.overrideFor(
-            OperatingSystem.android,
-            () => DynamicLibrary.open('libsqlite3.so'),
-          );
-        }
+        configureNativeSqlite();
         repository = CatalogRepository.open(
           path: _path(root, 'catalog.sqlite3'),
           sodium: sodium,

@@ -6,6 +6,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let privateStorage = PrivateStorage()
+  private let documentSources = DocumentSources()
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
@@ -14,6 +15,11 @@ import UIKit
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler(privateStorage.handle)
+    let documentChannel = FlutterMethodChannel(
+      name: "app.tevelum/document_sources",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    documentChannel.setMethodCallHandler(documentSources.handle)
   }
 }
 
