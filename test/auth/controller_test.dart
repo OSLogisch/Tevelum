@@ -7,6 +7,8 @@ import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_workspace.dart';
 
 class _Secrets implements DeviceSecretStore {
   final records = <DeviceSecretId, Uint8List>{};
@@ -162,6 +164,66 @@ void main() {
   });
 
   tearDown(() => auth.dispose());
+
+  test(
+    'retains the explicitly bound backup topic in the selected scope',
+    () async {
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      );
+      addTearDown(workspace.auth.dispose);
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.connection('Ready');
+      final ready = workspace.auth.states.firstWhere(
+        (state) => state.onlineReady,
+      );
+      wire.auth('Ready');
+      await ready.timeout(const Duration(seconds: 2));
+
+      const groupPointer = DeviceSecretId(
+        DeviceSecretNamespace.telegramProfile,
+        'ffffffffffffffffffffffffffffffff',
+      );
+      Future<void> selectChat(int chatId) async {
+        final bytes = ByteData(16)
+          ..setInt64(0, 42, Endian.little)
+          ..setInt64(8, chatId, Endian.little);
+        await fixture.secrets.write(
+          groupPointer,
+          bytes.buffer.asUint8List(),
+          access: DeviceSecretAccess.deviceBound,
+        );
+      }
+
+      const topic = (scope: (accountId: 42, chatId: -12), topicId: 7);
+      await selectChat(-12);
+      await workspace.bindBackupTopic(topic);
+      await workspace.bindBackupTopic(topic);
+      await expectLater(
+        workspace.bindBackupTopic((scope: topic.scope, topicId: 8)),
+        throwsA(isA<StorageTransportException>()),
+      );
+      await workspace.auth.close();
+      final restarted = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+      );
+      addTearDown(restarted.auth.dispose);
+      expect(await restarted.readBackupTopic(), topic);
+      await selectChat(-15);
+      expect(await restarted.readBackupTopic(), isNull);
+    },
+  );
 
   test(
     'explicit offline startup skips an auto-open profile entirely',

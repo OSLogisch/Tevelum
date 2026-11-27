@@ -16,6 +16,7 @@ import '../../services/telegram_restore_jobs.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_upload_jobs.dart';
+import '../../services/transfer_activity.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
 import 'backup_dialog.dart';
@@ -26,6 +27,9 @@ Future<void> showTopicFiles(
   StorageTopic topic,
   LocalVault? vault, {
   required bool canSend,
+  required bool backupBound,
+  required bool canBindBackup,
+  required Future<void> Function(StorageTopicRef) bindBackup,
 }) => showDialog<void>(
   context: context,
   builder: (_) => _TopicFilesDialog(
@@ -33,6 +37,9 @@ Future<void> showTopicFiles(
     topic: topic,
     vault: vault,
     canSend: canSend,
+    backupBound: backupBound,
+    canBindBackup: canBindBackup,
+    bindBackup: bindBackup,
   ),
 );
 
@@ -42,12 +49,18 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.topic,
     required this.vault,
     required this.canSend,
+    required this.backupBound,
+    required this.canBindBackup,
+    required this.bindBackup,
   });
 
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault? vault;
   final bool canSend;
+  final bool backupBound;
+  final bool canBindBackup;
+  final Future<void> Function(StorageTopicRef) bindBackup;
 
   @override
   State<_TopicFilesDialog> createState() => _TopicFilesState();
@@ -114,15 +127,21 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               'Telegram begrenzt die Übertragungen vorübergehend.',
             StorageTransportProblem.forbidden =>
               'Telegram hat die Aktion wegen fehlender Rechte abgewiesen.',
+            StorageTransportProblem.outcomeUnknown =>
+              'Der Telegram-Stand ist unklar. Lade die Manifeste erneut.',
             _ => 'Die Telegram-Aktion konnte nicht abgeschlossen werden.',
           },
         );
     } on TvlException catch (error) {
       if (mounted) {
         setState(
-          () => _status = error.code == TvlErrorCode.authenticationFailed
-              ? 'Das Tresorpasswort ist falsch.'
-              : 'Die Datei konnte nicht vorbereitet werden.',
+          () => _status = switch (error.code) {
+            TvlErrorCode.authenticationFailed =>
+              'Das Tresorpasswort ist falsch oder das Manifest ist beschädigt.',
+            TvlErrorCode.conflict =>
+              'Der Telegram-Stand hat sich geändert. Lade die Manifeste erneut.',
+            _ => 'Die Datei konnte nicht vorbereitet werden.',
+          },
         );
       }
     } on Object {
@@ -339,6 +358,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       });
   });
 
+  void _refreshManifests() {
+    setState(() {
+      _logicalFiles.clear();
+      _manifestCursor = null;
+      _manifestEnd = false;
+    });
+    _inspectPage();
+  }
+
   Future<void> _restore(StorageDocument document) => _run(() async {
     final vault = widget.vault;
     if (!_canRestore || vault == null) return;
@@ -369,6 +397,100 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (previous != null) await _discard(previous);
   });
 
+  Future<void> _changeManifest(
+    RemoteManifestRevision revision, {
+    required bool remove,
+  }) async {
+    final vault = widget.vault;
+    if (!_canRestore || vault == null || _busy) return;
+    final name = revision.manifest.name;
+    final form = GlobalKey<FormState>();
+    String value = name;
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(remove ? '„$name“ löschen' : 'Datei umbenennen'),
+        content: remove
+            ? const Text(
+                'Das ausgewählte Manifest wird in Telegram gelöscht. '
+                'Die verschlüsselten Fragmente bleiben vorerst vorhanden.',
+              )
+            : Form(
+                key: form,
+                child: TextFormField(
+                  initialValue: value,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: 'Dateiname'),
+                  onChanged: (text) => value = text,
+                  validator: (text) {
+                    try {
+                      TvlManifest.checkName(text ?? '');
+                      return null;
+                    } on TvlException {
+                      return 'Gib einen gültigen Dateinamen ein.';
+                    }
+                  },
+                ),
+              ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (remove || form.currentState!.validate()) {
+                Navigator.pop(dialog, value);
+              }
+            },
+            child: Text(remove ? 'Manifest löschen' : 'Speichern'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || selected == null) return;
+    if (!remove && selected == revision.manifest.name) return;
+    await _run(() async {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null) return;
+      final jobs = _restoreWorker(vault);
+      final String status;
+      if (remove) {
+        final result = await jobs.deleteManifest(
+          password: password,
+          revision: revision,
+          confirmed: true,
+          isCancelled: () => !mounted,
+        );
+        status =
+            'Manifest gelöscht. Die ${result.retainedFragments} referenzierten Fragmente wurden nicht gelöscht.';
+      } else {
+        await jobs.renameManifest(
+          password: password,
+          revision: revision,
+          name: selected,
+          isCancelled: () => !mounted,
+        );
+        status = 'Datei umbenannt und Manifest verifiziert.';
+      }
+      if (mounted) {
+        setState(() {
+          _logicalFiles.clear();
+          _files.clear();
+          _cached.clear();
+          _showCache = false;
+          _cacheCursor = null;
+          _cacheEnd = false;
+          _manifestCursor = null;
+          _manifestEnd = false;
+          _cursor = null;
+          _finished = false;
+          _status = status;
+        });
+      }
+    });
+  }
+
   Future<void> _export(ProviderArchiveArtifacts verified) => _run(() async {
     _exporting = true;
     try {
@@ -387,6 +509,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       )) {
         return;
       }
+      TransferActivity.instance.finishExport(
+        verified.directory,
+        exported: true,
+      );
       if (mounted)
         setState(() {
           _verified = null;
@@ -400,6 +526,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   });
 
   static Future<void> _discard(ProviderArchiveArtifacts result) async {
+    TransferActivity.instance.finishExport(result.directory, exported: false);
     try {
       await result.directory.delete(recursive: true);
     } on Object {
@@ -429,7 +556,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
-              if (widget.topic.name == '_backend' && widget.vault != null)
+              if ((widget.canBindBackup || widget.backupBound) &&
+                  widget.vault != null)
                 OutlinedButton(
                   onPressed: _busy
                       ? null
@@ -438,6 +566,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                           widget.storage,
                           widget.topic,
                           widget.vault!,
+                          alreadyBound: widget.backupBound,
+                          bind: () => widget.bindBackup(widget.topic.ref),
                         ),
                   child: const Text('Ordner-Backups öffnen'),
                 ),
@@ -489,6 +619,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Weitere Originalnamen entschlüsseln',
                   ),
                 ),
+              if (_canRestore && (_logicalFiles.isNotEmpty || _manifestEnd))
+                TextButton(
+                  onPressed: _busy ? null : _refreshManifests,
+                  child: const Text('Manifeste neu laden'),
+                ),
               if (_logicalFiles.isNotEmpty)
                 for (final row in _logicalFiles.values)
                   if (row.revisions.isEmpty)
@@ -511,6 +646,24 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                               : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
                         ),
                         onTap: _busy ? null : () => _restore(revision.document),
+                        trailing: _canRestore
+                            ? PopupMenuButton<bool>(
+                                enabled: !_busy && !widget.topic.isClosed,
+                                tooltip: 'Dateiaktionen',
+                                onSelected: (remove) =>
+                                    _changeManifest(revision, remove: remove),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: false,
+                                    child: Text('Umbenennen'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: true,
+                                    child: Text('Manifest löschen'),
+                                  ),
+                                ],
+                              )
+                            : null,
                       ),
               if (_logicalFiles.isEmpty &&
                   _files.isEmpty &&

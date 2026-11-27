@@ -217,7 +217,11 @@ def build_native(args, work, result, sources, sdk, versions):
         f"-DOPENSSL_LIBRARIES={crypto};{ssl}",
         "-DZLIB_FOUND=ON", f"-DZLIB_LIBRARIES={sdk / 'usr/lib/libz.tbd'}",
         f"-DZLIB_INCLUDE_DIR={sdk / 'usr/include'}",
-        "-DTDUTILS_USE_EXTERNAL_DEPENDENCIES=OFF",
+        # TDLib's full target requires external dependencies enabled. OpenSSL
+        # and zlib are supplied explicitly above. Keep optional host libraries
+        # out of the device archive.
+        "-DTDUTILS_USE_EXTERNAL_DEPENDENCIES=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Crc32c=ON", "-DTD_WITH_ABSEIL=OFF",
         "-DTD_INSTALL_SHARED_LIBRARIES=OFF",
         f"-DGPERF_EXECUTABLE={gperf_path}",
         f"-DTD_GIT_COMMIT_HASH={sources['tdlib'][0]['revision']}", env=env,

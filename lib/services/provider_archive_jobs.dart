@@ -9,6 +9,7 @@ import 'package:tvl_core/tvl_core.dart';
 import '../adapters/platform/document_sources.dart';
 import 'local_vault.dart';
 import 'provider_archive.dart';
+import 'transfer_activity.dart';
 
 /// Keeps mobile platform reads and cryptography off the Flutter UI isolate.
 /// The caller owns all leases and explicitly exports any verified result.
@@ -23,6 +24,7 @@ final class ProviderArchiveJobs {
     required DocumentSource source,
     required int fragmentBytes,
   }) => _run(
+    TransferKind.localEncryption,
     password,
     (service, master) =>
         service.encrypt(master, source, fragmentBytes: fragmentBytes),
@@ -33,11 +35,13 @@ final class ProviderArchiveJobs {
     required DocumentSource manifest,
     required List<DocumentSource> fragments,
   }) => _run(
+    TransferKind.localRestore,
     password,
     (service, master) => service.restore(master, manifest, fragments),
   );
 
   Future<ProviderArchiveArtifacts> _run(
+    TransferKind kind,
     String password,
     Future<ProviderArchiveArtifacts> Function(ProviderArchive, SecureKey) job,
   ) async {
@@ -55,10 +59,18 @@ final class ProviderArchiveJobs {
       );
     }
     _active = true;
+    final activity = TransferActivity.instance;
+    final id = activity.begin(kind);
     try {
       final cache = await getTemporaryDirectory();
       final wrapper = await _vault.readWrapper();
-      return await _worker(token, cache.path, wrapper, password, job);
+      activity.report(id, TransferPhase.transferring);
+      final result = await _worker(token, cache.path, wrapper, password, job);
+      activity.readyForExport(result.directory, id, result.manifest.size);
+      return result;
+    } catch (_) {
+      activity.report(id, TransferPhase.failed);
+      rethrow;
     } finally {
       _active = false;
     }

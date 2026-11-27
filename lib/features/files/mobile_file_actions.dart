@@ -7,6 +7,7 @@ import '../../adapters/platform/document_sources.dart';
 import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
 import '../../services/provider_archive_jobs.dart';
+import '../../services/transfer_activity.dart';
 import 'vault_password_dialog.dart';
 
 typedef _PendingExport = ({
@@ -95,6 +96,10 @@ class _MobileFileActionsState extends State<MobileFileActions> {
         pending.artifacts.files.map((file) => file.path).toList(),
       );
       if (!exported) return;
+      TransferActivity.instance.finishExport(
+        pending.artifacts.directory,
+        exported: true,
+      );
       if (mounted) {
         setState(() {
           _pending = null;
@@ -155,6 +160,7 @@ class _MobileFileActionsState extends State<MobileFileActions> {
   }
 
   static Future<void> _delete(ProviderArchiveArtifacts result) async {
+    TransferActivity.instance.finishExport(result.directory, exported: false);
     try {
       await result.directory.delete(recursive: true);
     } on Object {

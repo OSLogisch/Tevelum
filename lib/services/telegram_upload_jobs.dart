@@ -12,6 +12,7 @@ import '../adapters/telegram/tdlib_upload_wire.dart';
 import 'local_archive_inputs.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
+import 'transfer_activity.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
 
@@ -108,6 +109,11 @@ final class TelegramUploadJobs {
     if (_running)
       throw const TvlException(TvlErrorCode.conflict, 'Upload active');
     _running = true;
+    final activity = TransferActivity.instance;
+    final transfer = activity.begin(TransferKind.telegramUpload);
+    var bytesConfirmed = 0;
+    int? totalBytes;
+    var lastCounted = 0;
     final events = ReceivePort();
     Isolate? worker;
     try {
@@ -146,11 +152,32 @@ final class TelegramUploadJobs {
           case final _WireRequest request:
             final (reply, sending, plan, part) = request;
             try {
-              reply.send(
-                await (sending
-                    ? wire.send(plan, part)
-                    : wire.reconcile(plan, part)),
+              totalBytes = plan.sourceBytes;
+              activity.report(
+                transfer,
+                TransferPhase.transferring,
+                bytes: bytesConfirmed,
+                totalBytes: totalBytes,
               );
+              final evidence = await (sending
+                  ? wire.send(plan, part)
+                  : wire.reconcile(plan, part));
+              if (evidence is UploadConfirmed &&
+                  evidence.ref.topic == plan.target &&
+                  evidence.ref.messageId > 0 &&
+                  evidence.containerHash == part.artifact.containerHash &&
+                  part.ordinal != plan.manifestOrdinal &&
+                  part.ordinal > lastCounted) {
+                lastCounted = part.ordinal;
+                bytesConfirmed += part.artifact.plaintextBytes;
+                activity.report(
+                  transfer,
+                  TransferPhase.transferring,
+                  bytes: bytesConfirmed,
+                  totalBytes: totalBytes,
+                );
+              }
+              reply.send(evidence);
             } on StorageTransportException catch (error) {
               reply.send(error);
             } on Object {
@@ -161,8 +188,20 @@ final class TelegramUploadJobs {
               );
             }
           case final TelegramUploadResult result:
+            final phase = switch (result.status) {
+              UploadResult.done => TransferPhase.done,
+              UploadResult.conflict => TransferPhase.failed,
+              _ => TransferPhase.waiting,
+            };
+            activity.report(
+              transfer,
+              phase,
+              bytes: phase == TransferPhase.done ? totalBytes : bytesConfirmed,
+              totalBytes: totalBytes,
+            );
             return result;
           case _Signal.noPending:
+            activity.report(transfer, TransferPhase.cancelled);
             return null;
           case final String id:
             onCreated?.call(id);
@@ -176,6 +215,9 @@ final class TelegramUploadJobs {
         }
       }
       throw const TvlException(TvlErrorCode.ioFailure, 'Upload worker stopped');
+    } catch (_) {
+      activity.report(transfer, TransferPhase.failed);
+      rethrow;
     } finally {
       events.close();
       worker?.kill();
