@@ -40,6 +40,7 @@ final class TvlCodec {
     int fragmentNumber = 0,
     int? plaintextLimit,
     void Function(TvlRecordCodec)? onRecord,
+    bool Function(Uint8List firstRecord)? shouldCompress,
   }) async* {
     final identity = TvlHeader(
       kind: kind,
@@ -66,6 +67,7 @@ final class TvlCodec {
       );
       yield header.encode();
       var index = 0;
+      var compress = false;
       do {
         final bytes = await input.read(
           min(TvlRecords.maxPlaintextBytes, remaining + 1),
@@ -86,7 +88,10 @@ final class TvlCodec {
           );
         }
 
-        final compressed = kind == TvlKind.fragment && bytes.isNotEmpty
+        if (index == 0 && kind == TvlKind.fragment && bytes.isNotEmpty) {
+          compress = shouldCompress?.call(bytes) ?? true;
+        }
+        final compressed = compress
             ? compression?.compressIfSmaller(bytes)
             : null;
         final useCompression =
