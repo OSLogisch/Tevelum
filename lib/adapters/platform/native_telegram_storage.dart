@@ -1,9 +1,19 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 
 import '../telegram/telegram_profile_store.dart';
 import 'device_secret_store.dart';
 
 const _channel = MethodChannel('app.tevelum/private_storage');
+
+Future<Directory> nativeBackupDirectory() async {
+  final path = await _invokeDirectory<String>('backupDirectory', const {});
+  if (path == null || path.isEmpty || !Directory(path).isAbsolute) {
+    throw const DeviceSecretStoreException(DeviceSecretStoreError.unavailable);
+  }
+  return Directory(path);
+}
 
 final class NativeDeviceSecretStore implements DeviceSecretStore {
   const NativeDeviceSecretStore();

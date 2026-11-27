@@ -66,6 +66,10 @@ private final class PrivateStorage {
     case "secretDelete":
       try deleteSecret(recordID(arguments))
       return nil
+    case "backupDirectory":
+      let directory = try storageRoot().appendingPathComponent("backups", isDirectory: true)
+      try ensureDirectory(directory)
+      return directory.path
     case "sessionAcquire":
       guard let profileID = arguments["profileId"] as? String,
             validHexID(profileID)

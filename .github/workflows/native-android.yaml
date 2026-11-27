@@ -1,0 +1,83 @@
+name: Native Android release packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS_VERSION: 36.0.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Flutter
+        run: |
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Install native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gperf tcl libssl-dev zlib1g-dev
+          sdkmanager "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" 'platforms;android-36'
+      - name: Bootstrap and compile native libraries
+        run: |
+          flutter pub get --enforce-lockfile
+          dart run tool/bootstrap_native.dart android
+          python3 native/android/build.py --ndk "$ANDROID_HOME/ndk/$NDK_VERSION" \
+            --abi arm64-v8a --abi x86_64
+      - name: Build unsigned per-ABI release APKs
+        run: |
+          flutter build apk --release --split-per-abi --no-pub \
+            --target-platform android-arm64,android-x64
+      - name: Verify APK contents and 16 KiB ZIP alignment
+        run: |
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          for abi in arm64-v8a x86_64; do
+            apk="build/app/outputs/flutter-apk/app-$abi-release.apk"
+            "$tools/zipalign" -c -P 16 -v 4 "$apk"
+            if "$tools/apksigner" verify "$apk"; then
+              echo "Expected unsigned APK: $abi" >&2
+              exit 1
+            fi
+            python3 - "$apk" "$abi" <<'PY'
+          import hashlib
+          from pathlib import Path
+          import sys
+          import zipfile
+
+          apk, abi = sys.argv[1:]
+          names = ("libtdjson.so", "libsodium.so", "libzstd.so", "libsqlite3.so")
+          staged = Path("build/native/android/jniLibs") / abi
+          with zipfile.ZipFile(apk) as archive:
+              entries = archive.namelist()
+              for name in names:
+                  entry = f"lib/{abi}/{name}"
+                  if entries.count(entry) != 1:
+                      raise SystemExit(f"Expected one native entry: {entry}")
+                  with archive.open(entry) as packaged, (staged / name).open("rb") as original:
+                      if hashlib.file_digest(packaged, "sha256").digest() != hashlib.file_digest(original, "sha256").digest():
+                          raise SystemExit(f"Native package hash mismatch: {entry}")
+              unexpected = [name for name in entries if name.startswith("lib/") and not name.startswith(f"lib/{abi}/")]
+              if unexpected:
+                  raise SystemExit(f"Unexpected native ABI entries: {unexpected}")
+          PY
+            sha256sum "$apk" >> build/app/outputs/flutter-apk/SHA256SUMS
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tevelum-android-unsigned-release
+          path: |
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-x86_64-release.apk
+            build/app/outputs/flutter-apk/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0

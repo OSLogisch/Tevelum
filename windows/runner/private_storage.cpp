@@ -505,6 +505,12 @@ class PrivateStorage::Impl {
         RemoveSecret(path, id);
         result.Success();
       }
+    } else if (method == "backupDirectory") {
+      const auto path = Root() / L"backups";
+      const auto directory = CreateDirectoryChecked(path);
+      const auto encoded = Utf8FromUtf16(path.c_str());
+      if (encoded.empty()) Unavailable();
+      result.Success(Value(encoded));
     } else if (method == "sessionAcquire") {
       const auto& profile = Argument<std::string>(call, "profileId");
       if (!IsId(profile)) Denied();

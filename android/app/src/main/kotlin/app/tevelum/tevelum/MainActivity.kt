@@ -77,6 +77,7 @@ private class PrivateStorage(private val context: Context) {
                     }
                 }
                 "secretDelete" -> deleteSecret(recordId(call))
+                "backupDirectory" -> directory(File(storageRoot(), "backups")).path
                 "sessionAcquire" -> acquireSession(profileId(call))
                 "sessionHasData" -> lease(call).hasData()
                 "sessionPrepare" -> lease(call).prepare()

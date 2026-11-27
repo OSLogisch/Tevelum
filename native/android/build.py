@@ -111,7 +111,11 @@ def build_tdlib(source, revision, openssl, work, ndk, abi, jobs):
     build_dir = work / "tdlib"
     cmake_android(
         source, build_dir, ndk, abi,
-        f"-DOPENSSL_ROOT_DIR={openssl}", "-DOPENSSL_USE_STATIC_LIBS=ON",
+        "-DOPENSSL_FOUND=ON",
+        f"-DOPENSSL_INCLUDE_DIR={openssl / 'include'}",
+        f"-DOPENSSL_CRYPTO_LIBRARY={openssl / 'lib/libcrypto.a'}",
+        f"-DOPENSSL_SSL_LIBRARY={openssl / 'lib/libssl.a'}",
+        f"-DOPENSSL_LIBRARIES={openssl / 'lib/libssl.a'};{openssl / 'lib/libcrypto.a'}",
         "-DANDROID_STL=c++_static", "-DTD_INSTALL_STATIC_LIBRARIES=OFF",
         f"-DTD_GIT_COMMIT_HASH={revision}",
     )
