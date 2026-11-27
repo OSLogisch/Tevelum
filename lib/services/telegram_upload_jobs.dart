@@ -14,6 +14,8 @@ import 'storage_transport.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
 
+enum _Signal { noPending }
+
 typedef _WireRequest = (SendPort, bool, UploadPlan, UploadPart);
 
 typedef _WorkerInput = ({
@@ -25,6 +27,7 @@ typedef _WorkerInput = ({
   String? fileId,
   String? source,
   int fragmentBytes,
+  bool resumePending,
 });
 
 typedef TelegramUploadResult = ({String fileId, UploadResult status});
@@ -44,26 +47,32 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
-  }) => _run(
+  }) async => (await _run(
     password: password,
     topic: topic,
     source: source,
     fragmentBytes: effectiveFragmentBytes,
     onCreated: onCreated,
-  );
+  ))!;
 
   Future<TelegramUploadResult> resume({
     required String password,
     required StorageTopicRef topic,
     required String fileId,
-  }) => _run(password: password, topic: topic, fileId: fileId);
+  }) async => (await _run(password: password, topic: topic, fileId: fileId))!;
 
-  Future<TelegramUploadResult> _run({
+  Future<TelegramUploadResult?> resumePending({
+    required String password,
+    required StorageTopicRef topic,
+  }) => _run(password: password, topic: topic, resumePending: true);
+
+  Future<TelegramUploadResult?> _run({
     required String password,
     required StorageTopicRef topic,
     String? source,
     String? fileId,
     int fragmentBytes = 0,
+    bool resumePending = false,
     void Function(String)? onCreated,
   }) async {
     if (_running)
@@ -82,6 +91,7 @@ final class TelegramUploadJobs {
         fileId: fileId,
         source: source,
         fragmentBytes: fragmentBytes,
+        resumePending: resumePending,
       );
       final wire = TdlibUploadWire(_storage);
       worker = await Isolate.spawn(
@@ -111,6 +121,8 @@ final class TelegramUploadJobs {
             }
           case final TelegramUploadResult result:
             return result;
+          case _Signal.noPending:
+            return null;
           case final String id:
             onCreated?.call(id);
           case final Exception error:
@@ -133,7 +145,7 @@ final class TelegramUploadJobs {
   static Future<void> _execute(_WorkerInput input) async {
     try {
       final result = await _process(input);
-      input.events.send(result);
+      input.events.send(result ?? _Signal.noPending);
     } on TvlException catch (error) {
       input.events.send(error);
     } on StorageTransportException catch (error) {
@@ -145,7 +157,7 @@ final class TelegramUploadJobs {
     }
   }
 
-  static Future<TelegramUploadResult> _process(_WorkerInput input) async {
+  static Future<TelegramUploadResult?> _process(_WorkerInput input) async {
     final sodium = await LocalVault.openSodium();
     final library = LocalVault.sodiumLibrary();
     final zstd = LocalVault.zstdLibrary();
@@ -196,6 +208,11 @@ final class TelegramUploadJobs {
           );
           try {
             var id = input.fileId;
+            if (input.resumePending) {
+              id = journal.pendingForTopic(input.topic);
+              if (id == null) return null;
+              input.events.send(id);
+            }
             if (id == null) {
               final plan = await staging.createPlan(
                 sourcePath: input.source!,

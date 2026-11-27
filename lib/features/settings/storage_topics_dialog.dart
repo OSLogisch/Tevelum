@@ -1,21 +1,30 @@
 import 'package:flutter/material.dart';
 
+import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
+import 'topic_files_dialog.dart';
 
 Future<void> showStorageTopics(
   BuildContext context,
   StorageTransport storage,
   StorageScope group,
+  LocalVault? vault,
 ) => showDialog<void>(
   context: context,
-  builder: (_) => _StorageTopicsDialog(storage: storage, group: group),
+  builder: (_) =>
+      _StorageTopicsDialog(storage: storage, group: group, vault: vault),
 );
 
 class _StorageTopicsDialog extends StatefulWidget {
-  const _StorageTopicsDialog({required this.storage, required this.group});
+  const _StorageTopicsDialog({
+    required this.storage,
+    required this.group,
+    required this.vault,
+  });
 
   final StorageTransport storage;
   final StorageScope group;
+  final LocalVault? vault;
 
   @override
   State<_StorageTopicsDialog> createState() => _StorageTopicsState();
@@ -167,6 +176,17 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
           for (final topic in _topics.values)
             ListTile(
               title: Text(topic.name),
+              onTap: _loading
+                  ? null
+                  : () {
+                      showTopicFiles(
+                        context,
+                        widget.storage,
+                        topic,
+                        widget.vault,
+                        canSend: _group?.canSendDocuments == true,
+                      );
+                    },
               subtitle: topic.isClosed ? const Text('Geschlossen') : null,
               trailing: _group?.canManageTopics == true || topic.isOwned
                   ? PopupMenuButton<String>(

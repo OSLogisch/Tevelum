@@ -126,7 +126,7 @@ final class LocalCatalog {
               )
               .take(16),
         );
-        final installation = await _installationId(
+        final installation = await installationId(
           Directory(root),
           sodium.randombytes.buf(16),
         );
@@ -226,7 +226,7 @@ final class LocalCatalog {
     }
   }
 
-  static Future<Uint8List> _installationId(
+  static Future<Uint8List> installationId(
     Directory root,
     Uint8List fresh,
   ) async {
