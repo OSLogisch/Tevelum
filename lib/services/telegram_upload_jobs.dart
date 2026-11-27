@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -19,6 +20,7 @@ import 'upload_coordinator.dart';
 enum _Signal { noPending, checkPause }
 
 typedef _WireRequest = (SendPort, bool, UploadPlan, UploadPart);
+typedef _Progress = ({int confirmed, int total});
 
 typedef _WorkerInput = ({
   SendPort events,
@@ -119,7 +121,7 @@ final class TelegramUploadJobs {
     final transfer = activity.begin(TransferKind.telegramUpload);
     var bytesConfirmed = 0;
     int? totalBytes;
-    var lastCounted = 0;
+    var phase = TransferPhase.preparing;
     final events = ReceivePort();
     Isolate? worker;
     try {
@@ -157,34 +159,28 @@ final class TelegramUploadJobs {
         switch (event) {
           case (_Signal.checkPause, final SendPort reply):
             reply.send(_pauseRequested);
+          case final _Progress progress:
+            bytesConfirmed = progress.confirmed;
+            totalBytes = progress.total;
+            activity.report(
+              transfer,
+              phase,
+              bytes: bytesConfirmed,
+              totalBytes: totalBytes,
+            );
           case final _WireRequest request:
             final (reply, sending, plan, part) = request;
             try {
-              totalBytes = plan.sourceBytes;
+              phase = TransferPhase.transferring;
               activity.report(
                 transfer,
-                TransferPhase.transferring,
+                phase,
                 bytes: bytesConfirmed,
                 totalBytes: totalBytes,
               );
               final evidence = await (sending
                   ? wire.send(plan, part)
                   : wire.reconcile(plan, part));
-              if (evidence is UploadConfirmed &&
-                  evidence.ref.topic == plan.target &&
-                  evidence.ref.messageId > 0 &&
-                  evidence.containerHash == part.artifact.containerHash &&
-                  part.ordinal != plan.manifestOrdinal &&
-                  part.ordinal > lastCounted) {
-                lastCounted = part.ordinal;
-                bytesConfirmed += part.artifact.plaintextBytes;
-                activity.report(
-                  transfer,
-                  TransferPhase.transferring,
-                  bytes: bytesConfirmed,
-                  totalBytes: totalBytes,
-                );
-              }
               reply.send(evidence);
             } on StorageTransportException catch (error) {
               reply.send(error);
@@ -199,6 +195,7 @@ final class TelegramUploadJobs {
             final phase = switch (result.status) {
               UploadResult.done => TransferPhase.done,
               UploadResult.paused => TransferPhase.paused,
+              UploadResult.needsSource => TransferPhase.needsSource,
               UploadResult.conflict => TransferPhase.failed,
               _ => TransferPhase.waiting,
             };
@@ -336,6 +333,20 @@ final class TelegramUploadJobs {
               status: await coordinator.resume(
                 id,
                 shouldPause: () => _shouldPause(input.events),
+                onCheckpoint: (checkpoint) {
+                  final plan = checkpoint.plan;
+                  final capacity = TvlArchive.fragmentCapacity(
+                    plan.fragmentBytes,
+                  );
+                  final _Progress progress = (
+                    confirmed: min(
+                      plan.sourceBytes,
+                      (checkpoint.nextOrdinal - 1) * capacity,
+                    ),
+                    total: plan.sourceBytes,
+                  );
+                  input.events.send(progress);
+                },
               ),
             );
           } finally {

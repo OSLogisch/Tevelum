@@ -16,6 +16,7 @@ enum TransferPhase {
   done,
   paused,
   waiting,
+  needsSource,
   failed,
   cancelled,
 }
@@ -27,6 +28,7 @@ final class TransferEntry {
     required this.phase,
     this.bytes = 0,
     this.totalBytes,
+    this.bytesPerSecond,
   });
 
   final int id;
@@ -34,7 +36,10 @@ final class TransferEntry {
   final TransferPhase phase;
   final int bytes;
   final int? totalBytes;
+  final double? bytesPerSecond;
 }
+
+typedef _RateStart = ({int at, int bytes, int increments});
 
 /// In-process UI activity. Durable transfer state is owned by the job ledger.
 final class TransferActivity {
@@ -46,6 +51,7 @@ final class TransferActivity {
   int _counter = 0;
   final _clock = Stopwatch()..start();
   final _lastReport = <int, int>{};
+  final _rateStarts = <int, _RateStart>{};
   final _exports = Expando<int>();
   final _pending = <int, ({Timer timer, TransferEntry update})>{};
   static const _intervalMs = 250;
@@ -57,6 +63,7 @@ final class TransferActivity {
     final entries = _entries.value;
     for (final removed in entries.skip(29)) {
       _lastReport.remove(removed.id);
+      _rateStarts.remove(removed.id);
       _pending.remove(removed.id)?.timer.cancel();
     }
     _entries.value = [
@@ -82,14 +89,22 @@ final class TransferActivity {
     final current = _entries.value.where((entry) => entry.id == id).firstOrNull;
     if (current == null) return;
     final previous = _pending[id]?.update ?? current;
+    final confirmedBytes = bytes ?? previous.bytes;
+    final now = _clock.elapsedMilliseconds;
     final update = TransferEntry(
       id: id,
       kind: current.kind,
       phase: phase,
-      bytes: bytes ?? previous.bytes,
+      bytes: confirmedBytes,
       totalBytes: totalBytes ?? previous.totalBytes,
+      bytesPerSecond: _confirmedRate(
+        id,
+        phase,
+        now,
+        previous.bytes,
+        confirmedBytes,
+      ),
     );
-    final now = _clock.elapsedMilliseconds;
     final last = _lastReport[id];
     if (phase == TransferPhase.transferring &&
         last != null &&
@@ -106,6 +121,32 @@ final class TransferActivity {
     _pending.remove(id)?.timer.cancel();
     _publish(update);
     if (phase != TransferPhase.transferring) _lastReport.remove(id);
+  }
+
+  double? _confirmedRate(
+    int id,
+    TransferPhase phase,
+    int now,
+    int previous,
+    int current,
+  ) {
+    if (phase != TransferPhase.transferring) {
+      _rateStarts.remove(id);
+      return null;
+    }
+    var start = _rateStarts[id] ?? (at: now, bytes: current, increments: 0);
+    if (_rateStarts.containsKey(id) && current > previous) {
+      start = (
+        at: start.at,
+        bytes: start.bytes,
+        increments: start.increments + 1,
+      );
+    }
+    _rateStarts[id] = start;
+    final elapsed = now - start.at;
+    if (start.increments < 2 || elapsed < 3000 || current <= start.bytes)
+      return null;
+    return (current - start.bytes) * 1000 / elapsed;
   }
 
   void _publish(TransferEntry update) {

@@ -1,4 +1,6 @@
-# TVL-Codec-Messungen
+# Benchmarks
+
+## TVL-Codec
 
 Die Linux-x64-Messungen liefen im Codex-Executor mit drei virtuellen CPUs
 auf AMD EPYC 9V74, Linux 6.18.57, Dart 3.11.4, libsodium 1.0.22 und Zstd
@@ -31,3 +33,47 @@ Datenart unter 10 MiB. Diese Werte stammen aus Stichproben im Dart-Prozess. Ein 
 beobachteten RSS-Anstieg von 23,8 MiB. Die ausgegebenen TVL-Container
 umfassten zusammen 7.353.431 Bytes. Geräte-, Temp-Speicher- und Energie-
 Messungen sowie ein Langtest mit realem Dateianbieter stehen aus.
+
+## Erste Seite des lokalen Katalogs
+
+Der Benchmark läuft unter Linux mit `libsqlite3.so.0` und `libsodium.so.23`.
+
+```bash
+flutter pub get
+flutter test tool/bench_catalog_test.dart --reporter expanded
+```
+
+Der Benchmark legt über den produktiven Katalog-Worker 10.000 synthetische
+Einträge im Wurzelordner an (10 Ordner und 9.990 Dateien). Er verwendet
+einen temporären Tresor mit verschlüsselten SQLite-Metadaten und prüft die
+Eintragszahlen nach der Messung. Für die erste Seite führt er dieselben
+zwei Abfragen wie die Dateiansicht aus und prüft die entschlüsselten
+Ergebnisse (10 Ordner und 50 Dateien).
+
+Jeder der drei Durchläufe startet einen neuen Worker mit eigener
+SQLite-Verbindung. Er misst die Tresorentsperrung einschließlich KDF
+separat, dann die erste Seitenabfrage und zehn Wiederholungen mit
+derselben Verbindung. Die Seitenzeit umfasst die Abfragen, die
+Entschlüsselung und den Isolate-Nachrichtenaustausch. Aufbau der
+Testdaten, Flutter-Rendering und Scrollen liegen außerhalb der
+Zeitmessung. Der Dateisystemcache des Betriebssystems bleibt zwischen
+den Durchläufen bestehen.
+
+Gemessen im Codex-Executor mit drei vCPUs auf AMD EPYC 9V74, Debian
+GNU/Linux 13.7, Linux 6.18.57, ABI linux_x64, Flutter 3.41.6 im Testmodus,
+Dart 3.11.4, SQLite 3.46.1 und libsodium 1.0.18. Auf dem temporären
+Dateisystem waren etwa 28 GiB frei. Für die leeren synthetischen Dateien
+galt beim Aufbau das Standard-Fragmentlimit von 1.900.000.000 Byte,
+während der Katalogmessung wurden keine TVL-Fragmente gelesen.
+
+| Durchlauf | Tresorentsperrung | Erste Seite | Wiederholte Seite, Median aus 10 Messungen |
+| ---: | ---: | ---: | ---: |
+| 1 | 95,64 ms | 5,16 ms | 3,69 ms |
+| 2 | 85,67 ms | 4,66 ms | 4,47 ms |
+| 3 | 83,76 ms | 3,67 ms | 3,88 ms |
+
+Die SQLite-Datei belegte 39.120.896 Byte. Über alle 30 Wiederholungen
+lag der Median bei 4,08 ms, bei einer Spanne von 3,12 bis 16,55 ms.
+Die erste Abfrage lag in allen drei Linux-Durchläufen unter 300 ms. Die
+Messung auf einem Zielgerät einschließlich Darstellung und Scrollen
+steht noch aus.

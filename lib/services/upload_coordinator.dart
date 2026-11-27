@@ -178,11 +178,12 @@ final class UploadCoordinator {
   Future<UploadResult> resume(
     String fileId, {
     Future<bool> Function()? shouldPause,
+    void Function(UploadCheckpoint)? onCheckpoint,
   }) async {
     if (_running) return UploadResult.busy;
     _running = true;
     try {
-      return await _resume(fileId, shouldPause);
+      return await _resume(fileId, shouldPause, onCheckpoint);
     } finally {
       _running = false;
     }
@@ -191,10 +192,12 @@ final class UploadCoordinator {
   Future<UploadResult> _resume(
     String fileId,
     Future<bool> Function()? shouldPause,
+    void Function(UploadCheckpoint)? onCheckpoint,
   ) async {
     var verifiedSource = false;
     while (true) {
       final checkpoint = _journal.checkpoint(fileId);
+      onCheckpoint?.call(checkpoint);
       final plan = checkpoint.plan;
       final ordinal = checkpoint.nextOrdinal;
       if (ordinal > plan.manifestOrdinal) return UploadResult.done;

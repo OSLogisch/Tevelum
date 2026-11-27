@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -12,6 +13,7 @@ import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
+import '../../services/remote_manifest_updates.dart';
 import '../../services/telegram_restore_jobs.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
@@ -19,6 +21,7 @@ import '../../services/telegram_upload_jobs.dart';
 import '../../services/transfer_activity.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
+import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
 
 Future<void> showTopicFiles(
@@ -27,6 +30,7 @@ Future<void> showTopicFiles(
   StorageTopic topic,
   LocalVault? vault, {
   required bool canSend,
+  required Stream<bool> connectivity,
   required bool backupBound,
   required bool canBindBackup,
   required Future<void> Function(StorageTopicRef) bindBackup,
@@ -37,6 +41,7 @@ Future<void> showTopicFiles(
     topic: topic,
     vault: vault,
     canSend: canSend,
+    connectivity: connectivity,
     backupBound: backupBound,
     canBindBackup: canBindBackup,
     bindBackup: bindBackup,
@@ -49,6 +54,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.topic,
     required this.vault,
     required this.canSend,
+    required this.connectivity,
     required this.backupBound,
     required this.canBindBackup,
     required this.bindBackup,
@@ -58,6 +64,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final StorageTopic topic;
   final LocalVault? vault;
   final bool canSend;
+  final Stream<bool> connectivity;
   final bool backupBound;
   final bool canBindBackup;
   final Future<void> Function(StorageTopicRef) bindBackup;
@@ -79,6 +86,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   int? _manifestCursor;
   var _manifestEnd = false;
   final _logicalFiles = <String, RemoteManifestFile>{};
+  final _indexedMessages = <int>{};
+  final _invalidated = <int>{};
+  late final RemoteManifestUpdates _updates;
+  late final StreamSubscription<bool> _connection;
+  var _changeSequence = 0;
+  var _recheckAll = false;
+  var _online = true;
   ProviderArchiveArtifacts? _verified;
   var _exporting = false;
   String? _job;
@@ -94,6 +108,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   bool get _canUpload =>
       (Platform.isWindows || _mobile) &&
+      _online &&
       widget.canSend &&
       !widget.topic.isClosed &&
       widget.vault != null;
@@ -104,6 +119,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   @override
   void dispose() {
+    unawaited(_updates.dispose());
+    unawaited(_connection.cancel());
     final verified = _verified;
     if (verified != null && !_exporting) _discard(verified);
     super.dispose();
@@ -112,7 +129,40 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   @override
   void initState() {
     super.initState();
+    _updates = RemoteManifestUpdates(
+      widget.storage,
+      widget.topic.ref,
+      isVisible: _hasVisibleMessage,
+      onInvalidated: _receiveChanges,
+    );
+    _connection = widget.connectivity.listen(_setOnline);
     _run(_page);
+  }
+
+  bool _hasVisibleMessage(int id) =>
+      _files.containsKey((topic: widget.topic.ref, messageId: id)) ||
+      _indexedMessages.contains(id);
+
+  void _setOnline(bool online) {
+    if (!mounted || _online == online) return;
+    setState(() {
+      _online = online;
+      _changeSequence++;
+      _recheckAll = true;
+      _invalidated.clear();
+    });
+  }
+
+  void _receiveChanges(RemoteManifestInvalidation update) {
+    if (!mounted) return;
+    setState(() {
+      _changeSequence++;
+      if (!_recheckAll) _invalidated.addAll(update.messageIds);
+      if (update.reloadRequired || _invalidated.length > 64) {
+        _recheckAll = true;
+        _invalidated.clear();
+      }
+    });
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -268,6 +318,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _job = null;
         _files.clear();
         _logicalFiles.clear();
+        _indexedMessages.clear();
         _manifestCursor = null;
         _manifestEnd = false;
         _cursor = null;
@@ -341,9 +392,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       });
   });
 
-  Future<void> _inspectPage() => _run(() async {
+  Future<void> _inspectPage({bool refresh = false}) => _run(() async {
     final vault = widget.vault;
-    if (!_canRestore || vault == null) return;
+    if (!_canRestore || !_online || vault == null) return;
     if (!await vault.exists()) {
       if (mounted)
         setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
@@ -352,15 +403,31 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (!mounted) return;
     final password = await showLocalVaultPassword(context);
     if (!mounted || password == null) return;
+    final requestedAt = _changeSequence;
     final page = await _restoreWorker(vault).inspectPage(
       password: password,
       topic: widget.topic.ref,
-      cursor: _manifestCursor,
+      cursor: refresh ? null : _manifestCursor,
       isCancelled: () => !mounted,
     );
     if (mounted)
       setState(() {
+        if (refresh) {
+          _logicalFiles.clear();
+          _indexedMessages.clear();
+          _files.clear();
+          _cursor = null;
+          _finished = false;
+          if (_changeSequence == requestedAt) {
+            _invalidated.clear();
+            _recheckAll = false;
+          }
+        }
         for (final row in page.items) {
+          _indexedMessages.add(row.latestCandidate.ref.messageId);
+          for (final revision in row.revisions) {
+            _indexedMessages.add(revision.document.ref.messageId);
+          }
           _logicalFiles.update(
             row.objectId,
             (older) => older.merge(row),
@@ -375,18 +442,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       });
   });
 
-  void _refreshManifests() {
-    setState(() {
-      _logicalFiles.clear();
-      _manifestCursor = null;
-      _manifestEnd = false;
-    });
-    _inspectPage();
-  }
-
   Future<void> _restore(StorageDocument document) => _run(() async {
     final vault = widget.vault;
-    if (!_canRestore || vault == null) return;
+    if (!_canRestore || !_online || vault == null) return;
     if (!await vault.exists()) {
       if (mounted)
         setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
@@ -431,7 +489,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     required bool remove,
   }) async {
     final vault = widget.vault;
-    if (!_canRestore || vault == null || _busy) return;
+    if (!_canRestore || !_online || vault == null || _busy) return;
     final name = revision.manifest.name;
     final form = GlobalKey<FormState>();
     String value = name;
@@ -505,6 +563,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       if (mounted) {
         setState(() {
           _logicalFiles.clear();
+          _indexedMessages.clear();
           _files.clear();
           _cached.clear();
           _showCache = false;
@@ -585,6 +644,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
+              if (!_online)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text(
+                    'Telegram ist offline. Gespeicherte Namen sind verfügbar.',
+                  ),
+                )
+              else if (_recheckAll || _invalidated.isNotEmpty)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text('Telegram-Stand erneut prüfen.'),
+                ),
               if (_restoreInProgress)
                 TextButton.icon(
                   onPressed: _restoreCancelled
@@ -600,7 +671,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if ((widget.canBindBackup || widget.backupBound) &&
                   widget.vault != null)
                 OutlinedButton(
-                  onPressed: _busy
+                  onPressed: _busy || !_online
                       ? null
                       : () => showTopicBackups(
                           context,
@@ -622,6 +693,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Upload fortsetzen',
                   ),
                 ),
+              if (_uploadInProgress)
+                const TransferList(activeKind: TransferKind.telegramUpload),
               if (_uploadInProgress)
                 TextButton.icon(
                   onPressed: _pauseRequested
@@ -655,7 +728,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Gespeicherte Namen öffnen',
                   ),
                 ),
-              if (_showCache && _logicalFiles.isEmpty) ...[
+              if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
                 if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
                 for (final row in _cached.values)
                   ListTile(
@@ -666,7 +739,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     ),
                   ),
               ],
-              if (_canRestore && !_manifestEnd)
+              if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
                   onPressed: _busy ? null : _inspectPage,
                   child: Text(
@@ -675,12 +748,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Weitere Originalnamen entschlüsseln',
                   ),
                 ),
-              if (_canRestore && (_logicalFiles.isNotEmpty || _manifestEnd))
+              if (_canRestore &&
+                  _online &&
+                  (_logicalFiles.isNotEmpty ||
+                      _manifestEnd ||
+                      _recheckAll ||
+                      _invalidated.isNotEmpty))
                 TextButton(
-                  onPressed: _busy ? null : _refreshManifests,
+                  onPressed: _busy ? null : () => _inspectPage(refresh: true),
                   child: const Text('Manifeste neu laden'),
                 ),
-              if (_logicalFiles.isNotEmpty)
+              if (_logicalFiles.isNotEmpty && (_online || !_showCache))
                 for (final row in _logicalFiles.values)
                   if (row.revisions.isEmpty)
                     ListTile(
@@ -697,14 +775,22 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         leading: const Icon(Icons.insert_drive_file_outlined),
                         title: Text(revision.manifest.name),
                         subtitle: Text(
-                          row.status == RemoteManifestStatus.conflict
+                          _recheckAll ||
+                                  _invalidated.contains(
+                                    revision.document.ref.messageId,
+                                  )
+                              ? 'Neuprüfung erforderlich'
+                              : row.status == RemoteManifestStatus.conflict
                               ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
                               : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
                         ),
-                        onTap: _busy ? null : () => _restore(revision.document),
+                        onTap: _busy || !_online
+                            ? null
+                            : () => _restore(revision.document),
                         trailing: _canRestore
                             ? PopupMenuButton<bool>(
-                                enabled: !_busy && !widget.topic.isClosed,
+                                enabled:
+                                    !_busy && _online && !widget.topic.isClosed,
                                 tooltip: 'Dateiaktionen',
                                 onSelected: (remove) =>
                                     _changeManifest(revision, remove: remove),
@@ -731,14 +817,14 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ListTile(
                     leading: const Icon(Icons.insert_drive_file_outlined),
                     title: const Text('Verschlüsselte Datei'),
-                    onTap: _busy || !_canRestore
+                    onTap: _busy || !_online || !_canRestore
                         ? null
                         : () => _restore(document),
                     subtitle: Text(
                       localizations.formatMediumDate(document.sentAt.toLocal()),
                     ),
                   ),
-              if (!_finished && _logicalFiles.isEmpty)
+              if (_online && !_finished && _logicalFiles.isEmpty)
                 TextButton(
                   onPressed: _busy ? null : () => _run(_page),
                   child: const Text('Weitere Dateien laden'),

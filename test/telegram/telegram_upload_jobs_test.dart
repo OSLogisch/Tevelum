@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_upload_jobs.dart';
+import 'package:tevelum/services/transfer_activity.dart';
 import 'package:tevelum/services/upload_coordinator.dart';
 
 const _topic = (scope: (accountId: 7, chatId: -100123), topicId: 3);
@@ -48,9 +49,17 @@ void main() {
       final paused = await upload;
 
       expect(paused.status, UploadResult.paused);
+      final activity = TransferActivity.instance;
+      expect(activity.entries.value.first.bytes, 3);
+      expect(activity.entries.value.first.phase, TransferPhase.paused);
       expect(storage.names, ['${paused.fileId}_000001.tvlf']);
       expect(await storage.staged!.exists(), isFalse);
-      storage.delayConfirmation = null;
+      storage.delayConfirmation = (document) async {
+        final progress = activity.entries.value.first;
+        expect(progress.bytes, 3);
+        expect(progress.totalBytes, 3);
+        return document;
+      };
       final resumed = await TelegramUploadJobs(
         vault,
         storage,
