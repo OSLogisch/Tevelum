@@ -30,7 +30,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build gperf tcl libssl-dev zlib1g-dev
-          sdkmanager "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" 'platforms;android-36'
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" 'platforms;android-36'
       - name: Bootstrap and compile native libraries
         run: |
           flutter pub get --enforce-lockfile
