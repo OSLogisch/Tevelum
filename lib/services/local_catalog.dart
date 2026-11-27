@@ -1,0 +1,285 @@
+import 'dart:async';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:sqlite3/open.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+import '../adapters/sqlite/catalog_repository.dart';
+import 'local_vault.dart';
+
+enum _Action { children, search, create, rename, move, delete, putFile, close }
+
+typedef _Request = ({
+  _Action action,
+  Map<String, Object?> data,
+  SendPort reply,
+});
+
+/// Owns the single catalog worker for an unlocked local workspace.
+final class LocalCatalog {
+  LocalCatalog._(this._port);
+
+  final SendPort _port;
+  bool _closed = false;
+
+  static Future<LocalCatalog> unlock(LocalVault vault, String password) async {
+    final root = await vault.directory();
+    final wrapper = await vault.readWrapper();
+    final receive = ReceivePort();
+    final isolate = await Isolate.spawn(
+      _worker,
+      (root.path, wrapper, password, receive.sendPort),
+      onError: receive.sendPort,
+      onExit: receive.sendPort,
+    );
+    try {
+      final response = await receive.first.timeout(const Duration(seconds: 30));
+      if (response is SendPort) return LocalCatalog._(response);
+      isolate.kill();
+      if (response is TvlException) throw response;
+      if (response is CatalogException) throw response;
+      throw const TvlException(TvlErrorCode.ioFailure, 'Catalog unavailable');
+    } on TimeoutException {
+      isolate.kill();
+      rethrow;
+    } finally {
+      receive.close();
+    }
+  }
+
+  Future<List<CatalogItem>> children(
+    CatalogItemKind kind, {
+    String? parent,
+    CatalogCursor? after,
+  }) => _request(_Action.children, {
+    'kind': kind,
+    'parent': parent,
+    'after': after,
+  });
+
+  Future<List<CatalogItem>> search(String text, {CatalogSearchCursor? after}) =>
+      _request(_Action.search, {'text': text, 'after': after});
+
+  Future<void> createFolder(String name, {String? parent}) =>
+      _request(_Action.create, {'name': name, 'parent': parent});
+
+  Future<void> renameFolder(String id, String name) =>
+      _request(_Action.rename, {'id': id, 'name': name});
+
+  Future<void> moveFolder(String id, {String? parent, required int order}) =>
+      _request(_Action.move, {'id': id, 'parent': parent, 'order': order});
+
+  Future<void> deleteFolder(String id) => _request(_Action.delete, {'id': id});
+
+  Future<void> putFile(TvlManifest manifest, {String? parent}) =>
+      _request(_Action.putFile, {
+        'id': manifest.objectId,
+        'name': manifest.name,
+        'mime': manifest.mime,
+        'parent': parent,
+      });
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _request<void>(_Action.close, const {});
+  }
+
+  Future<T> _request<T>(_Action action, Map<String, Object?> arguments) async {
+    if (_closed && action != _Action.close) {
+      throw StateError('Catalog is closed');
+    }
+    final receive = ReceivePort();
+    try {
+      final _Request request = (
+        action: action,
+        data: arguments,
+        reply: receive.sendPort,
+      );
+      _port.send(request);
+      final response = await receive.first.timeout(const Duration(seconds: 30));
+      if (response is Exception) throw response;
+      return response as T;
+    } finally {
+      receive.close();
+    }
+  }
+
+  static Future<void> _worker(
+    (String, Uint8List, String, SendPort) setup,
+  ) async {
+    final (root, wrapper, password, reply) = setup;
+    CatalogRepository? repository;
+    ReceivePort? commands;
+    try {
+      final sodium = await LocalVault.openSodium();
+      final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+      try {
+        final workspace = _hex(
+          sodium.crypto
+              .genericHash(
+                message: TvlKeyDomains.vault(),
+                key: master,
+                outLen: 32,
+              )
+              .take(16),
+        );
+        final installation = await _installationId(
+          Directory(root),
+          sodium.randombytes.buf(16),
+        );
+        if (Platform.isWindows) {
+          final bundle = File(Platform.resolvedExecutable).parent.path;
+          open.overrideFor(
+            OperatingSystem.windows,
+            () => DynamicLibrary.open('$bundle\\sqlite3.dll'),
+          );
+        } else if (Platform.isLinux) {
+          open.overrideFor(
+            OperatingSystem.linux,
+            () => DynamicLibrary.open('libsqlite3.so.0'),
+          );
+        } else if (Platform.isAndroid) {
+          open.overrideFor(
+            OperatingSystem.android,
+            () => DynamicLibrary.open('libsqlite3.so'),
+          );
+        }
+        repository = CatalogRepository.open(
+          path: _path(root, 'catalog.sqlite3'),
+          sodium: sodium,
+          masterKey: master,
+          installationId: installation,
+          workspace: workspace,
+        );
+      } finally {
+        master.dispose();
+      }
+      final active = repository;
+      commands = ReceivePort();
+      reply.send(commands.sendPort);
+      await for (final request in commands.cast<_Request>()) {
+        final (:action, :data, reply: response) = request;
+        if (action == _Action.close) {
+          active.close();
+          repository = null;
+          response.send(null);
+          break;
+        }
+        try {
+          final Object? result;
+          switch (action) {
+            case _Action.children:
+              result = active.listChildren(
+                data['kind'] as CatalogItemKind,
+                parent: data['parent'] as String?,
+                after: data['after'] as CatalogCursor?,
+              );
+            case _Action.search:
+              result = active.search(
+                data['text']! as String,
+                after: data['after'] as CatalogSearchCursor?,
+              );
+            case _Action.create:
+              active.createFolder(
+                id: _hex(sodium.randombytes.buf(16)),
+                name: data['name']! as String,
+                parent: data['parent'] as String?,
+              );
+              result = null;
+            case _Action.rename:
+              active.renameFolder(
+                data['id']! as String,
+                data['name']! as String,
+              );
+              result = null;
+            case _Action.move:
+              active.moveFolder(
+                data['id']! as String,
+                parent: data['parent'] as String?,
+                order: data['order']! as int,
+              );
+              result = null;
+            case _Action.delete:
+              active.deleteFolder(data['id']! as String);
+              result = null;
+            case _Action.putFile:
+              active.putFile(
+                id: data['id']! as String,
+                name: data['name']! as String,
+                mime: data['mime'] as String?,
+                parent: data['parent'] as String?,
+              );
+              result = null;
+            case _Action.close:
+              throw StateError('Catalog has already stopped');
+          }
+          response.send(result);
+        } on CatalogException catch (error) {
+          response.send(error);
+        } on Object {
+          response.send(
+            const TvlException(
+              TvlErrorCode.ioFailure,
+              'Catalog operation failed',
+            ),
+          );
+        }
+      }
+    } on TvlException catch (error) {
+      reply.send(error);
+    } on CatalogException catch (error) {
+      reply.send(error);
+    } on Object {
+      reply.send(
+        const TvlException(TvlErrorCode.ioFailure, 'Catalog unavailable'),
+      );
+    } finally {
+      repository?.close();
+      commands?.close();
+    }
+  }
+
+  static Future<Uint8List> _installationId(
+    Directory root,
+    Uint8List fresh,
+  ) async {
+    final target = File(_path(root.path, 'installation-id'));
+    final lock = await File('${target.path}.lock').open(mode: FileMode.append);
+    try {
+      await lock.lock(FileLock.blockingExclusive);
+      if (await target.exists()) {
+        final source = await target.open();
+        try {
+          final bytes = await source.read(17);
+          if (bytes.length != 16) {
+            throw const CatalogException(CatalogError.corrupt);
+          }
+          return bytes;
+        } finally {
+          await source.close();
+        }
+      }
+      final stage = await root.createTemp('catalog-stage-');
+      try {
+        final file = File(_path(stage.path, 'installation-id'));
+        await file.writeAsBytes(fresh, flush: true);
+        await file.rename(target.path);
+        return fresh;
+      } finally {
+        await stage.delete(recursive: true);
+      }
+    } finally {
+      await lock.close();
+    }
+  }
+
+  static String _path(String parent, String name) =>
+      '$parent${Platform.pathSeparator}$name';
+
+  static String _hex(Iterable<int> bytes) =>
+      bytes.map((value) => value.toRadixString(16).padLeft(2, '0')).join();
+}

@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../features/files/local_file_actions.dart';
+import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_setup_dialog.dart';
 import '../features/settings/telegram_settings.dart';
 import '../services/local_vault.dart';
@@ -164,12 +164,8 @@ class _WorkspaceState extends State<_Workspace> {
                 const SizedBox(height: 16),
                 ...switch (_section) {
                   _Section.files => [
-                    if (_hasVault)
-                      const ListTile(
-                        leading: Icon(Icons.lock_outline),
-                        title: Text('Lokaler Tresor'),
-                        subtitle: Text('Eingerichtet'),
-                      )
+                    if (_hasVault && widget.vault != null)
+                      LocalCatalogView(vault: widget.vault!)
                     else ...[
                       ListTile(
                         leading: const Icon(Icons.lock_outline),
@@ -186,8 +182,6 @@ class _WorkspaceState extends State<_Workspace> {
                             : () => _setup(VaultSetupMode.recover),
                       ),
                     ],
-                    if (_hasVault && widget.vault != null)
-                      LocalFileActions(vault: widget.vault!),
                     ListTile(
                       leading: const Icon(Icons.link),
                       title: const Text('Telegram verbinden'),

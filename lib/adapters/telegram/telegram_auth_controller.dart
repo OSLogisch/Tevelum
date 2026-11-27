@@ -98,6 +98,11 @@ final class TelegramAuthController {
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
 
+  String? get readyFilesDirectory {
+    if (!_state.onlineReady) return null;
+    return _run?.session?.filesDirectory;
+  }
+
   /// Pass [offline] for explicit local-only startup. Even the factory and
   /// protected profile store are untouched on that path.
   Future<void> start(

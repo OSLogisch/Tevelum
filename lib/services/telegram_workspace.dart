@@ -1,11 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import '../adapters/platform/device_secret_store.dart';
 import '../adapters/platform/native_telegram_storage.dart';
 import '../adapters/telegram/tdlib_client.dart';
+import '../adapters/telegram/tdlib_storage_transport.dart';
 import '../adapters/telegram/telegram_auth_controller.dart';
 import '../adapters/telegram/telegram_profile_store.dart';
+import 'storage_transport.dart';
 
 /// Connects the account settings to one local Telegram profile.
 final class TelegramWorkspace {
@@ -22,7 +25,11 @@ final class TelegramWorkspace {
     );
     auth = TelegramAuthController(
       profiles: _profiles,
-      createClient: createClient ?? TdlibClient.native,
+      createClient: () {
+        final client = (createClient ?? TdlibClient.native)();
+        _client = client;
+        return client;
+      },
       systemLanguageCode: 'de',
       deviceModel: 'Tevelum',
       appVersion: '0.1.0',
@@ -39,6 +46,30 @@ final class TelegramWorkspace {
   final bool liveApproved;
   late final TelegramProfileStore _profiles;
   late final TelegramAuthController auth;
+
+  TdlibClient? _client;
+
+  StorageTransport? get storage {
+    final client = _client;
+    final accountId = auth.state.accountId;
+    final files = auth.readyFilesDirectory;
+    if (!liveApproved ||
+        !auth.state.onlineReady ||
+        client == null ||
+        accountId == null ||
+        files == null) {
+      return null;
+    }
+    return TdlibStorageTransport(
+      client,
+      accountId: accountId,
+      isAccountReady: () =>
+          identical(client, _client) &&
+          auth.state.onlineReady &&
+          auth.state.accountId == accountId,
+      downloadCache: Directory(files),
+    );
+  }
 
   Future<String?> _selected() async {
     final raw = await _secrets.read(_pointer);

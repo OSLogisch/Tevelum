@@ -189,15 +189,21 @@ void main() {
     expect(repository.search('existing').single.id, _id(2));
   });
 
-  test('reopens version one and refuses an unknown schema version', () {
+  test('migrates version one and refuses an unknown schema version', () {
     repository.createFolder(id: _id(3), name: 'Persisted name');
     repository.close();
+    final legacy = sqlite3.open(path);
+    legacy.execute('DROP TABLE topics');
+    legacy.execute('DROP TABLE backup_state');
+    legacy.userVersion = 1;
+    legacy.dispose();
     final reopened = open();
     expect(reopened.search('persist').single.id, _id(3));
     reopened.close();
 
     final inspection = sqlite3.open(path);
-    inspection.userVersion = 2;
+    expect(inspection.userVersion, 2);
+    inspection.userVersion = 999;
     inspection.dispose();
     expect(
       () => open(),

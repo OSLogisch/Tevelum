@@ -1,0 +1,11 @@
+{
+  "name": "tevelum-windows-native",
+  "version-string": "0",
+  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
+  "dependencies": [
+    {"name": "gperf", "host": true},
+    "openssl",
+    {"name": "sqlite3", "host": true},
+    "zlib"
+  ]
+}

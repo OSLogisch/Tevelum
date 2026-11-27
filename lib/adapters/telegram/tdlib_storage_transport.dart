@@ -1,0 +1,1068 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:tvl_core/tvl_core.dart';
+
+import '../../services/storage_transport.dart';
+import 'tdlib_client.dart';
+
+/// Uses one authenticated TDLib client. The account predicate must cover the
+/// selected session, authorization, connectivity, and the external live gate.
+final class TdlibStorageTransport implements StorageTransport {
+  TdlibStorageTransport(
+    this._client, {
+    required this.accountId,
+    required bool Function() isAccountReady,
+    this.downloadCache,
+    this.confirmationTimeout = const Duration(hours: 2),
+  }) : _isAccountReady = isAccountReady;
+
+  static const _pageSize = 50;
+  static final _validName = RegExp(
+    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb])$',
+  );
+
+  final TdlibClient _client;
+  final int accountId;
+  final bool Function() _isAccountReady;
+  final Duration confirmationTimeout;
+  final Directory? downloadCache;
+
+  @override
+  Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
+    StorageGroupCursor? cursor,
+  }) => _mapped(() async {
+    final archived = cursor?.archived ?? false;
+    final scanned = cursor?.scanned ?? 0;
+    if (scanned < 0 || scanned > 0x7fffffff - _pageSize) {
+      throw ArgumentError('Invalid chat cursor');
+    }
+    final list = {'@type': archived ? 'chatListArchive' : 'chatListMain'};
+    final limit = scanned + _pageSize;
+    Future<List<Object?>> cached() async {
+      final result = await _request('getChats', {
+        'chat_list': list,
+        'limit': limit,
+      }, expects: 'chats');
+      return _list(result['chat_ids']);
+    }
+
+    var ids = await cached();
+    var exhausted = false;
+    if (ids.length < limit) {
+      try {
+        await _request('loadChats', {
+          'chat_list': list,
+          'limit': limit - ids.length,
+        }, expects: 'ok');
+      } on TdlibRequestError catch (error) {
+        if (error.code != 404) throw _failure(error);
+        exhausted = true;
+      }
+      if (!exhausted) ids = await cached();
+    }
+    final groups = <StorageGroup>[];
+    for (final value in ids.skip(scanned).take(_pageSize)) {
+      if (value is! int || value >= 0) continue;
+      final scope = (accountId: accountId, chatId: value);
+      try {
+        groups.add((await _loadGroup(scope)).group);
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.outOfScope &&
+            error.problem != StorageTransportProblem.notFound) {
+          rethrow;
+        }
+      } on TdlibRequestError catch (error) {
+        if (error.code != 404) throw _failure(error);
+      }
+    }
+    final next = exhausted
+        ? (archived ? null : (archived: true, scanned: 0))
+        : (
+            archived: archived,
+            scanned: ids.length > scanned ? ids.length : scanned,
+          );
+    return StoragePage(List.unmodifiable(groups), next);
+  });
+
+  @override
+  Future<StorageGroup> inspectGroup(StorageScope scope) async {
+    final loaded = await _mapped(() => _loadGroup(scope));
+    final details = await _mapped(
+      () => _request('getSupergroupFullInfo', {
+        'supergroup_id': loaded.supergroupId,
+      }, expects: 'supergroupFullInfo'),
+    );
+    final count = details['member_count'];
+    final group = loaded.group;
+    return StorageGroup(
+      scope: group.scope,
+      title: group.title,
+      memberCount: count is int && count > 0 ? count : group.memberCount,
+      autoDelete: group.autoDelete,
+      canSendDocuments: group.canSendDocuments,
+      canCreateTopics: group.canCreateTopics,
+      canManageTopics: group.canManageTopics,
+      canDeleteMessages: group.canDeleteMessages,
+    );
+  }
+
+  @override
+  Future<StoragePage<StorageGroupMember, int>> listGroupMembers(
+    StorageScope scope, {
+    int? cursor,
+  }) => _mapped(() async {
+    final offset = cursor ?? 0;
+    if (offset < 0 || offset > 0x7fffffff - _pageSize) {
+      throw ArgumentError('Invalid member cursor');
+    }
+    final loaded = await _loadGroup(scope);
+    final result = await _request('getSupergroupMembers', {
+      'supergroup_id': loaded.supergroupId,
+      'filter': {'@type': 'supergroupMembersFilterRecent'},
+      'offset': offset,
+      'limit': _pageSize,
+    }, expects: 'chatMembers');
+    final items = <StorageGroupMember>[];
+    final members = _list(result['members']);
+    for (final raw in members) {
+      final member = _map(raw) ?? _malformed();
+      final sender = _map(member['member_id']);
+      final id = sender?['user_id'];
+      if (sender?['@type'] != 'messageSenderUser' || id is! int || id <= 0) {
+        continue;
+      }
+      final user = await _request('getUser', {'user_id': id}, expects: 'user');
+      if (user['id'] != id) _malformed();
+      final name =
+          '${_string(user['first_name'])} ${_string(user['last_name'])}'.trim();
+      final role = switch (_map(member['status'])?['@type']) {
+        'chatMemberStatusCreator' => StorageMemberRole.owner,
+        'chatMemberStatusAdministrator' => StorageMemberRole.administrator,
+        'chatMemberStatusMember' => StorageMemberRole.member,
+        'chatMemberStatusRestricted' => StorageMemberRole.restricted,
+        _ => StorageMemberRole.unknown,
+      };
+      items.add((userId: id, displayName: name, role: role));
+    }
+    // TDLib's total_count is approximate. Continue until a page is empty.
+    return StoragePage(
+      List.unmodifiable(items),
+      members.isEmpty ? null : offset + members.length,
+    );
+  });
+
+  Future<({StorageGroup group, int supergroupId})> _loadGroup(
+    StorageScope scope,
+  ) async {
+    _requireScope(scope);
+    final chat = await _request('getChat', {
+      'chat_id': scope.chatId,
+    }, expects: 'chat');
+    final type = _map(chat['type']);
+    if (chat['id'] != scope.chatId ||
+        type?['@type'] != 'chatTypeSupergroup' ||
+        type?['is_channel'] != false ||
+        type?['supergroup_id'] is! int) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    final groupId = type!['supergroup_id'] as int;
+    final info = await _request('getSupergroup', {
+      'supergroup_id': groupId,
+    }, expects: 'supergroup');
+    final usernames = info['usernames'];
+    final active = _map(usernames)?['active_usernames'];
+    if (info['id'] != groupId ||
+        info['is_channel'] != false ||
+        info['is_forum'] != true ||
+        info['is_direct_messages_group'] != false ||
+        info['has_location'] != false ||
+        info['has_linked_chat'] == true ||
+        (usernames != null && (active is! List || active.isNotEmpty))) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    final status = _map(info['status']);
+    final kind = status?['@type'];
+    final creator =
+        kind == 'chatMemberStatusCreator' && status?['is_member'] == true;
+    final admin = kind == 'chatMemberStatusAdministrator';
+    final member = kind == 'chatMemberStatusMember';
+    final restricted =
+        kind == 'chatMemberStatusRestricted' && status?['is_member'] == true;
+    if (!(creator || admin || member || restricted)) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    final rights = _map(status?['rights']);
+    final permissions = _map(
+      restricted ? (status?['permissions']) : chat['permissions'],
+    );
+    final count = info['member_count'];
+    final ttl = _integer(chat['message_auto_delete_time']);
+    if (ttl < 0) _malformed();
+    return (
+      group: StorageGroup(
+        scope: scope,
+        title: _string(chat['title']),
+        memberCount: count is int && count > 0 ? count : null,
+        autoDelete: Duration(seconds: ttl),
+        canSendDocuments:
+            creator ||
+            admin ||
+            (info['paid_message_star_count'] == 0 &&
+                permissions?['can_send_documents'] == true),
+        canCreateTopics:
+            creator ||
+            rights?['can_manage_topics'] == true ||
+            permissions?['can_create_topics'] == true,
+        canManageTopics: creator || rights?['can_manage_topics'] == true,
+        canDeleteMessages: creator || rights?['can_delete_messages'] == true,
+      ),
+      supergroupId: groupId,
+    );
+  }
+
+  @override
+  Future<StoragePage<StorageTopic, StorageTopicCursor>> listTopics(
+    StorageScope scope, {
+    StorageTopicCursor? cursor,
+  }) => _mapped(() async {
+    await _loadGroup(scope);
+    final response = await _request('getForumTopics', {
+      'chat_id': scope.chatId,
+      'query': '',
+      'icon_custom_emoji_id': '0',
+      'exclude_open': false,
+      'exclude_closed': false,
+      'offset_date': cursor?.date ?? 0,
+      'offset_message_id': cursor?.messageId ?? 0,
+      'offset_forum_topic_id': cursor?.topicId ?? 0,
+      'limit': _pageSize,
+    }, expects: 'forumTopics');
+    final topics = _list(response['topics'])
+        .map(
+          (topic) => _topic(scope, _map(_map(topic)?['info']) ?? _malformed()),
+        )
+        .toList();
+    final next = (
+      date: _integer(response['next_offset_date']),
+      messageId: _integer(response['next_offset_message_id']),
+      topicId: _integer(response['next_offset_forum_topic_id']),
+    );
+    return StoragePage(
+      List.unmodifiable(topics),
+      topics.isEmpty || next.topicId == 0 || next == cursor ? null : next,
+    );
+  });
+
+  @override
+  Future<StorageTopic> createTopic(StorageScope scope, String name) =>
+      _mapped(() async {
+        _validateTopicName(name);
+        final group = (await _loadGroup(scope)).group;
+        _permit(group.canCreateTopics);
+        final info = await _request('createForumTopic', {
+          'chat_id': scope.chatId,
+          'name': name,
+          'is_name_implicit': false,
+          'icon': {
+            '@type': 'forumTopicIcon',
+            'color': 0x6fb9f0,
+            'custom_emoji_id': '0',
+          },
+        }, expects: 'forumTopicInfo');
+        return _topic(scope, info);
+      });
+
+  @override
+  Future<void> renameTopic(StorageTopicRef ref, String name) =>
+      _mapped(() async {
+        _validateTopicName(name);
+        final group = (await _loadGroup(ref.scope)).group;
+        final topic = await _readTopic(ref);
+        _permit(group.canManageTopics || (!topic.isGeneral && topic.isOwned));
+        await _request('editForumTopic', {
+          ..._topicIds(ref),
+          'name': name,
+          'edit_icon_custom_emoji': false,
+          'icon_custom_emoji_id': '0',
+        }, expects: 'ok');
+      });
+
+  @override
+  Future<void> setTopicClosed(StorageTopicRef ref, bool closed) =>
+      _mapped(() async {
+        final group = (await _loadGroup(ref.scope)).group;
+        final topic = await _readTopic(ref);
+        _permit(group.canManageTopics || (!topic.isGeneral && topic.isOwned));
+        await _request('toggleForumTopicIsClosed', {
+          ..._topicIds(ref),
+          'is_closed': closed,
+        }, expects: 'ok');
+      });
+
+  @override
+  Future<void> deleteTopic(StorageTopicRef ref, {required bool confirmed}) =>
+      _mapped(() async {
+        _permit(confirmed);
+        final group = (await _loadGroup(ref.scope)).group;
+        final topic = await _readTopic(ref);
+        _permit(group.canDeleteMessages && !topic.isGeneral);
+        await _request('deleteForumTopic', _topicIds(ref), expects: 'ok');
+      });
+
+  Future<StorageTopic> _readTopic(StorageTopicRef ref) async {
+    final response = await _request(
+      'getForumTopic',
+      _topicIds(ref),
+      expects: 'forumTopic',
+    );
+    final topic = _topic(ref.scope, _map(response['info']) ?? _malformed());
+    if (topic.ref != ref) _malformed();
+    return topic;
+  }
+
+  StorageTopic _topic(StorageScope scope, TdlibJson info) {
+    final id = _integer(info['forum_topic_id']);
+    if (info['chat_id'] != scope.chatId || id <= 0 || id > 0x7fffffff) {
+      _malformed();
+    }
+    return StorageTopic(
+      ref: (scope: scope, topicId: id),
+      name: _string(info['name']),
+      isGeneral: info['is_general'] == true,
+      isClosed: info['is_closed'] == true,
+      isHidden: info['is_hidden'] == true,
+      isOwned: info['is_outgoing'] == true,
+    );
+  }
+
+  static TdlibJson _topicIds(StorageTopicRef ref) {
+    if (ref.topicId <= 0 || ref.topicId > 0x7fffffff) {
+      throw ArgumentError('Invalid forum topic');
+    }
+    return {'chat_id': ref.scope.chatId, 'forum_topic_id': ref.topicId};
+  }
+
+  static void _validateTopicName(String name) {
+    final length = name.runes.length;
+    if (length < 1 || length > 128 || name.trim().isEmpty) {
+      throw ArgumentError('Invalid forum topic name');
+    }
+  }
+
+  static TdlibJson _messageTopic(StorageTopicRef ref) {
+    _topicIds(ref);
+    return {'@type': 'messageTopicForum', 'forum_topic_id': ref.topicId};
+  }
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listDocuments(
+    StorageTopicRef topic, {
+    int? cursor,
+    String? fileName,
+    bool includeNonstandardNames = false,
+  }) => _mapped(() async {
+    if (fileName != null && !_validName.hasMatch(fileName)) {
+      throw ArgumentError('Invalid TVL document name');
+    }
+    await _loadGroup(topic.scope);
+    final response = await _request('searchChatMessages', {
+      'chat_id': topic.scope.chatId,
+      'topic_id': _messageTopic(topic),
+      'query': fileName ?? '',
+      'from_message_id': cursor ?? 0,
+      'offset': 0,
+      'limit': _pageSize,
+      'filter': {'@type': 'searchMessagesFilterDocument'},
+    }, expects: 'foundChatMessages');
+    final items = <StorageDocument>[];
+    for (final raw in _list(response['messages'])) {
+      final document = _document(
+        topic,
+        _map(raw) ?? _malformed(),
+        includeNonstandardName: includeNonstandardNames,
+      );
+      if (document != null &&
+          (fileName == null || fileName == document.document.name)) {
+        items.add(document.document);
+      }
+    }
+    final next = _integer(response['next_from_message_id']);
+    return StoragePage(
+      List.unmodifiable(items),
+      next == 0 || next == cursor ? null : next,
+    );
+  });
+
+  @override
+  Future<StorageDocument> inspectDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) => _mapped(() async {
+    await _loadGroup(ref.topic.scope);
+    return (await _loadDocument(ref, includeNonstandardName)).document;
+  });
+
+  Future<({StorageDocument document, int fileId})> _loadDocument(
+    StorageDocumentRef ref,
+    bool includeNonstandardName,
+  ) async {
+    final message = await _request('getMessage', {
+      'chat_id': ref.topic.scope.chatId,
+      'message_id': ref.messageId,
+    }, expects: 'message');
+    final candidate = _document(
+      ref.topic,
+      message,
+      includeNonstandardName: includeNonstandardName,
+    );
+    if (candidate == null || candidate.document.ref != ref) {
+      throw const StorageTransportException(StorageTransportProblem.notFound);
+    }
+    return candidate;
+  }
+
+  static ({StorageDocument document, int fileId})? _document(
+    StorageTopicRef topic,
+    TdlibJson message, {
+    bool includeNonstandardName = false,
+    bool allowPending = false,
+  }) {
+    if (message['chat_id'] != topic.scope.chatId ||
+        _map(message['topic_id'])?['@type'] != 'messageTopicForum' ||
+        _map(message['topic_id'])?['forum_topic_id'] != topic.topicId ||
+        (!allowPending && message['sending_state'] != null) ||
+        message['scheduling_state'] != null) {
+      return null;
+    }
+    final content = _map(message['content']);
+    if (content?['@type'] != 'messageDocument') return null;
+    final document = _map(content?['document']);
+    final file = _map(document?['document']);
+    final name = _string(document?['file_name']);
+    if (!includeNonstandardName && !_validName.hasMatch(name)) return null;
+    final id = _integer(message['id']);
+    final fileId = _integer(file?['id']);
+    final date = _integer(message['date']);
+    final expectedSize = file?['expected_size'];
+    final size =
+        file?['size'] == 0 && allowPending && message['sending_state'] != null
+        ? expectedSize
+        : file?['size'];
+    if (id == 0 || fileId == 0 || date <= 0 || date > 0x7fffffff) _malformed();
+    return (
+      document: StorageDocument(
+        ref: (topic: topic, messageId: id),
+        name: name,
+        size: size is int && size > 0 ? size : null,
+        sentAt: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+      ),
+      fileId: fileId,
+    );
+  }
+
+  @override
+  Future<StorageSendReceipt> sendDocument(StorageTopicRef topic, File staged) =>
+      _mapped(() async {
+        final group = (await _loadGroup(topic.scope)).group;
+        final info = await _readTopic(topic);
+        _permit(group.canSendDocuments && !info.isClosed && !info.isHidden);
+        final stagedInfo = await _staged(staged);
+        final watch = _SendWatch(
+          _client.updates,
+          topic,
+          stagedInfo.name,
+          stagedInfo.size,
+          confirmationTimeout,
+          _isAccountReady,
+        );
+        var awaitingConfirmation = false;
+        try {
+          final message = await _request('sendMessage', {
+            'chat_id': topic.scope.chatId,
+            'topic_id': _messageTopic(topic),
+            'options': {
+              '@type': 'messageSendOptions',
+              'disable_notification': true,
+              'allow_paid_broadcast': false,
+              'paid_message_star_count': 0,
+            },
+            'input_message_content': _inputDocument(staged),
+          }, expects: 'message');
+          final document = watch.requireMatch(message);
+          final state = _map(message['sending_state']);
+          if (state == null) {
+            return StorageSendReceipt(
+              null,
+              Future.value(document),
+              alreadyConfirmed: document,
+            );
+          }
+          if (state['@type'] == 'messageSendingStateFailed') {
+            throw _sendFailure(_map(state['error']), state);
+          }
+          if (state['@type'] != 'messageSendingStatePending') _malformed();
+          final pending = (
+            topic: topic,
+            temporaryMessageId: document.ref.messageId,
+            fileName: stagedInfo.name,
+            size: stagedInfo.size,
+          );
+          awaitingConfirmation = true;
+          return StorageSendReceipt(
+            pending,
+            watch.forId(pending.temporaryMessageId),
+          );
+        } on TimeoutException {
+          throw const StorageTransportException(
+            StorageTransportProblem.outcomeUnknown,
+          );
+        } on TdlibUnavailable {
+          throw const StorageTransportException(
+            StorageTransportProblem.outcomeUnknown,
+          );
+        } on StorageTransportException catch (error) {
+          if (error.problem == StorageTransportProblem.unavailable ||
+              error.problem == StorageTransportProblem.malformedResponse) {
+            throw const StorageTransportException(
+              StorageTransportProblem.outcomeUnknown,
+            );
+          }
+          rethrow;
+        } finally {
+          if (!awaitingConfirmation) await watch.dispose();
+        }
+      });
+
+  @override
+  Future<StorageDocument> replaceManifest(
+    StorageDocumentRef ref,
+    File staged,
+  ) => _mapped(() async {
+    await _loadGroup(ref.topic.scope);
+    final previous = await _loadDocument(ref, false);
+    final replacement = await _staged(staged);
+    if (!replacement.name.endsWith('.tvlm') ||
+        replacement.name != previous.document.name) {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    }
+    final ids = {
+      'chat_id': ref.topic.scope.chatId,
+      'message_id': ref.messageId,
+    };
+    final properties = await _request(
+      'getMessageProperties',
+      ids,
+      expects: 'messageProperties',
+    );
+    _permit(properties['can_edit_media'] == true);
+    final message = await _request(
+      'editMessageMedia',
+      {...ids, 'input_message_content': _inputDocument(staged)},
+      expects: 'message',
+      timeout: confirmationTimeout,
+    );
+    final updated = _document(ref.topic, message)?.document;
+    if (updated == null ||
+        updated.ref != ref ||
+        updated.name != replacement.name ||
+        updated.size != replacement.size) {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
+    return updated;
+  });
+
+  static TdlibJson _inputDocument(File staged) => {
+    '@type': 'inputMessageDocument',
+    'document': {
+      '@type': 'inputDocument',
+      'document': {'@type': 'inputFileLocal', 'path': staged.absolute.path},
+      'disable_content_type_detection': true,
+    },
+  };
+
+  @override
+  Future<StorageDocument> confirmSend(
+    StoragePendingSend pending,
+  ) => _mapped(() async {
+    await _loadGroup(pending.topic.scope);
+    final watch = _SendWatch(
+      _client.updates,
+      pending.topic,
+      pending.fileName,
+      pending.size,
+      confirmationTimeout,
+      _isAccountReady,
+    );
+    final confirmation = watch.forId(pending.temporaryMessageId);
+    try {
+      final message = await _request('getMessageLocally', {
+        'chat_id': pending.topic.scope.chatId,
+        'message_id': pending.temporaryMessageId,
+      }, expects: 'message');
+      final document = watch.requireMatch(message);
+      if (document.ref.messageId != pending.temporaryMessageId) _malformed();
+      final state = _map(message['sending_state']);
+      if (state == null) return document;
+      if (state['@type'] == 'messageSendingStateFailed') {
+        throw _sendFailure(_map(state['error']), state);
+      }
+      if (state['@type'] != 'messageSendingStatePending') _malformed();
+      return await confirmation;
+    } on TdlibRequestError catch (error) {
+      if (error.code == 404) {
+        // The old ID may already have been replaced. Only a matching update
+        // or a transfer journal reconciliation may confirm this attempt.
+        if (watch.hasOutcome) return await confirmation;
+        throw const StorageTransportException(StorageTransportProblem.notFound);
+      }
+      rethrow;
+    } finally {
+      await watch.dispose();
+    }
+  });
+
+  @override
+  Future<File> downloadDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) => _mapped(() async {
+    if (downloadCache == null) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+    await _loadGroup(ref.topic.scope);
+    final candidate = await _loadDocument(ref, includeNonstandardName);
+    final file = await _request(
+      'downloadFile',
+      {
+        'file_id': candidate.fileId,
+        'priority': 16,
+        'offset': 0,
+        'limit': 0,
+        'synchronous': true,
+      },
+      expects: 'file',
+      timeout: const Duration(hours: 2),
+    );
+    final local = _map(file['local']);
+    final path = local?['path'];
+    if (file['id'] != candidate.fileId ||
+        local?['is_downloading_completed'] != true ||
+        path is! String ||
+        path.isEmpty) {
+      throw const StorageTransportException(StorageTransportProblem.failed);
+    }
+    final result = File(path);
+    final expectedSize = candidate.document.size;
+    if (!await _isInDownloadCache(path) ||
+        (expectedSize != null && await result.length() != expectedSize)) {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    }
+    return result;
+  });
+
+  @override
+  Future<void> releaseDownloadedDocument(StorageDocumentRef ref) =>
+      _mapped(() async {
+        if (downloadCache == null) return;
+        await _loadGroup(ref.topic.scope);
+        final candidate = await _loadDocument(ref, true);
+        final result = await _request('getFile', {
+          'file_id': candidate.fileId,
+        }, expects: 'file');
+        if (result['id'] != candidate.fileId) _malformed();
+        final local = _map(result['local']);
+        final path = local?['path'];
+        if (local?['can_be_deleted'] == true &&
+            local?['is_downloading_completed'] == true &&
+            path is String &&
+            path.isNotEmpty &&
+            await _isInDownloadCache(path)) {
+          await _request('deleteFile', {
+            'file_id': candidate.fileId,
+          }, expects: 'ok');
+        }
+      });
+
+  Future<bool> _isInDownloadCache(String path) async {
+    final cache = downloadCache;
+    if (cache == null ||
+        await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.file) {
+      return false;
+    }
+    final root = await cache.resolveSymbolicLinks();
+    final actual = await File(path).resolveSymbolicLinks();
+    final separator = Platform.pathSeparator;
+    return actual.startsWith(
+      root.endsWith(separator) ? root : '$root$separator',
+    );
+  }
+
+  @override
+  Future<void> deleteDocument(
+    StorageDocumentRef ref, {
+    required bool confirmed,
+  }) => _mapped(() async {
+    _permit(confirmed);
+    await _loadGroup(ref.topic.scope);
+    await _loadDocument(ref, false);
+    final properties = await _request('getMessageProperties', {
+      'chat_id': ref.topic.scope.chatId,
+      'message_id': ref.messageId,
+    }, expects: 'messageProperties');
+    _permit(properties['can_be_deleted_for_all_users'] == true);
+    await _request('deleteMessages', {
+      'chat_id': ref.topic.scope.chatId,
+      'message_ids': [ref.messageId],
+      'revoke': true,
+    }, expects: 'ok');
+  });
+
+  @override
+  Stream<StorageChange> changes(StorageScope scope) async* {
+    final loaded = await _mapped(() => _loadGroup(scope));
+    await for (final update in _client.updates) {
+      if (!_isAccountReady()) continue;
+      final type = update['@type'];
+      if (type == 'updateNewMessage' || type == 'updateMessageSendSucceeded') {
+        final message = _map(update['message']);
+        final topic = _map(message?['topic_id']);
+        final topicId = topic?['forum_topic_id'];
+        final messageId = message?['id'];
+        if (message?['chat_id'] == scope.chatId &&
+            topic?['@type'] == 'messageTopicForum' &&
+            topicId is int &&
+            messageId is int &&
+            _map(message?['content'])?['@type'] == 'messageDocument' &&
+            message?['sending_state'] == null) {
+          yield (
+            kind: StorageChangeKind.document,
+            scope: scope,
+            topicId: topicId,
+            messageId: messageId,
+          );
+        }
+      } else if (type == 'updateSupergroup' &&
+          _map(update['supergroup'])?['id'] == loaded.supergroupId) {
+        yield (
+          kind: StorageChangeKind.group,
+          scope: scope,
+          topicId: null,
+          messageId: null,
+        );
+      } else if (type == 'updateForumTopicInfo') {
+        final info = _map(update['info']);
+        final topicId = info?['forum_topic_id'];
+        if (info?['chat_id'] == scope.chatId && topicId is int) {
+          yield (
+            kind: StorageChangeKind.topic,
+            scope: scope,
+            topicId: topicId,
+            messageId: null,
+          );
+        }
+      } else if (update['chat_id'] == scope.chatId) {
+        if (type == 'updateChatTitle' ||
+            type == 'updateChatPermissions' ||
+            type == 'updateChatMessageAutoDeleteTime') {
+          yield (
+            kind: StorageChangeKind.group,
+            scope: scope,
+            topicId: null,
+            messageId: null,
+          );
+        } else if (type == 'updateMessageContent' ||
+            type == 'updateMessageEdited') {
+          final id = update['message_id'];
+          if (id is int) {
+            yield (
+              kind: StorageChangeKind.document,
+              scope: scope,
+              topicId: null,
+              messageId: id,
+            );
+          }
+        } else if (type == 'updateDeleteMessages' &&
+            update['from_cache'] == false &&
+            update['is_permanent'] == true) {
+          final ids = update['message_ids'];
+          if (ids is List) {
+            for (final id in ids.whereType<int>()) {
+              yield (
+                kind: StorageChangeKind.removed,
+                scope: scope,
+                topicId: null,
+                messageId: id,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Future<TdlibJson> _request(
+    String type,
+    TdlibJson fields, {
+    required String expects,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    _requireReady();
+    final result = await _client.request({
+      '@type': type,
+      ...fields,
+    }, timeout: timeout);
+    _requireReady();
+    if (result['@type'] != expects) _malformed();
+    return result;
+  }
+
+  void _requireScope(StorageScope scope) {
+    if (scope.accountId != accountId ||
+        scope.accountId <= 0 ||
+        scope.chatId >= 0) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    _requireReady();
+  }
+
+  void _requireReady() {
+    if (!_isAccountReady()) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+  }
+
+  static void _permit(bool allowed) {
+    if (!allowed)
+      throw const StorageTransportException(StorageTransportProblem.forbidden);
+  }
+
+  static Future<({String name, int size})> _staged(File file) async {
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    }
+    final input = await file.open();
+    try {
+      final size = await input.length();
+      if (size < TvlHeader.length + 26 || size > TvlHeader.maxFragmentBytes) {
+        throw const StorageTransportException(
+          StorageTransportProblem.invalidDocument,
+        );
+      }
+      final name = file.uri.pathSegments.last;
+      final header = TvlHeader.decode(await input.read(TvlHeader.length));
+      if (header.fileName != name) {
+        throw const StorageTransportException(
+          StorageTransportProblem.invalidDocument,
+        );
+      }
+      return (name: name, size: size);
+    } on TvlException {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    } finally {
+      await input.close();
+    }
+  }
+
+  static Future<T> _mapped<T>(Future<T> Function() operation) async {
+    try {
+      return await operation();
+    } on TdlibRequestError catch (error) {
+      throw _failure(error);
+    } on TdlibUnavailable {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    } on TimeoutException {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    } on FileSystemException {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    }
+  }
+
+  static StorageTransportException _failure(TdlibRequestError error) =>
+      StorageTransportException(switch (error.code) {
+        401 => StorageTransportProblem.unavailable,
+        403 => StorageTransportProblem.forbidden,
+        404 => StorageTransportProblem.notFound,
+        429 => StorageTransportProblem.rateLimited,
+        _ => StorageTransportProblem.failed,
+      }, retryAfter: error.retryAfter);
+
+  static TdlibJson? _map(Object? value) => value is TdlibJson ? value : null;
+  static List<Object?> _list(Object? value) =>
+      value is List<Object?> ? value : _malformed();
+  static int _integer(Object? value) => value is int ? value : _malformed();
+  static String _string(Object? value) =>
+      value is String ? value : _malformed();
+  static Never _malformed() => throw const StorageTransportException(
+    StorageTransportProblem.malformedResponse,
+  );
+}
+
+StorageTransportException _sendFailure(TdlibJson? error, TdlibJson? state) {
+  final diagnostic = error?['message'];
+  final retry = state?['retry_after'];
+  final seconds =
+      retry is num && retry.isFinite && retry > 0 && retry <= 0x7fffffff
+      ? retry.ceil()
+      : null;
+  final match = diagnostic is String
+      ? RegExp(
+          r'^(?:Too Many Requests: retry after |FLOOD_WAIT_)([0-9]{1,10})$',
+        ).firstMatch(diagnostic)
+      : null;
+  final delay = seconds ?? (match == null ? null : int.parse(match.group(1)!));
+  return StorageTransportException(switch ((error?['code'], diagnostic)) {
+    (_, 'PREMIUM_ACCOUNT_REQUIRED') => StorageTransportProblem.premiumRequired,
+    (429, _) => StorageTransportProblem.rateLimited,
+    (403, _) => StorageTransportProblem.forbidden,
+    _ =>
+      delay != null
+          ? StorageTransportProblem.rateLimited
+          : StorageTransportProblem.failed,
+  }, retryAfter: delay == null ? null : Duration(seconds: delay));
+}
+
+/// Receives final outcomes by old temporary ID even when an update arrives
+/// before the sendMessage response. Entries live only for this submission.
+final class _SendWatch {
+  _SendWatch(
+    Stream<TdlibJson> updates,
+    this.topic,
+    this.name,
+    this.size,
+    this.timeout,
+    this.isReady,
+  ) {
+    _subscription = updates.listen(_onUpdate, onDone: () => _finishUnknown());
+    // This may resolve before the caller can journal the temporary ID.
+    // Observe errors immediately while preserving the future for the caller.
+    unawaited(_result.future.then<void>((_) {}, onError: (Object _) {}));
+  }
+
+  final StorageTopicRef topic;
+  final String name;
+  final int size;
+  final Duration timeout;
+  final bool Function() isReady;
+  final _result = Completer<StorageDocument>();
+  final _early = <int, TdlibJson>{};
+  late final StreamSubscription<TdlibJson> _subscription;
+  Timer? _timer;
+  int? _id;
+
+  bool get hasOutcome => _result.isCompleted;
+
+  StorageDocument requireMatch(TdlibJson message) {
+    final document = TdlibStorageTransport._document(
+      topic,
+      message,
+      allowPending: true,
+    )?.document;
+    if (message['is_outgoing'] != true ||
+        document == null ||
+        document.name != name ||
+        document.size != size) {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
+    return document;
+  }
+
+  Future<StorageDocument> forId(int id) {
+    _id = id;
+    final early = _early[id];
+    _early.clear();
+    if (early != null) {
+      _onUpdate(early);
+    } else if (!_result.isCompleted) {
+      _timer = Timer(timeout, _finishUnknown);
+    }
+    return _result.future;
+  }
+
+  void _onUpdate(TdlibJson update) {
+    if (_result.isCompleted) return;
+    final kind = update['@type'];
+    if (kind != 'updateMessageSendSucceeded' &&
+        kind != 'updateMessageSendFailed')
+      return;
+    final old = update['old_message_id'];
+    final message = TdlibStorageTransport._map(update['message']);
+    if (old is! int ||
+        message == null ||
+        message['chat_id'] != topic.scope.chatId)
+      return;
+    final id = _id;
+    if (id == null) {
+      final content = TdlibStorageTransport._map(message['content']);
+      final document = TdlibStorageTransport._map(content?['document']);
+      if (_early.length < 32 &&
+          message['is_outgoing'] == true &&
+          TdlibStorageTransport._map(message['topic_id'])?['forum_topic_id'] ==
+              topic.topicId &&
+          document?['file_name'] == name) {
+        _early[old] = update;
+      }
+      return;
+    }
+    if (old != id) return;
+    try {
+      if (!isReady())
+        throw const StorageTransportException(
+          StorageTransportProblem.outcomeUnknown,
+        );
+      final result = requireMatch(message);
+      final state = TdlibStorageTransport._map(message['sending_state']);
+      if (kind == 'updateMessageSendFailed') {
+        throw _sendFailure(TdlibStorageTransport._map(update['error']), state);
+      }
+      if (state != null || result.ref.messageId == old) {
+        throw const StorageTransportException(
+          StorageTransportProblem.outcomeUnknown,
+        );
+      }
+      _result.complete(result);
+    } on Exception catch (error) {
+      _result.completeError(error);
+    }
+    unawaited(dispose());
+  }
+
+  void _finishUnknown() {
+    if (!_result.isCompleted) {
+      _result.completeError(
+        const StorageTransportException(StorageTransportProblem.outcomeUnknown),
+      );
+    }
+    unawaited(dispose());
+  }
+
+  Future<void> dispose() {
+    _timer?.cancel();
+    _early.clear();
+    return _subscription.cancel();
+  }
+}

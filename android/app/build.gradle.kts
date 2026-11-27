@@ -26,6 +26,10 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
+
+    sourceSets.getByName("main").jniLibs.srcDir(
+        rootProject.file("../build/native/android/jniLibs")
+    )
 }
 
 flutter {

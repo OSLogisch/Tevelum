@@ -12,13 +12,12 @@ Cache-Datei entfernen und den Bootstrap neu ausführen.
 | --- | --- |
 | Android | Shared Libraries für arm64-v8a und x86_64. Die Release-Buildmatrix prüft ABI und 16-KiB-Seitenkompatibilität. |
 | iOS und iPadOS | Gemeinsame iOS-Ausgabe für arm64-Geräte. Simulator-Slices erfordern einen eigenen Build. |
-| Windows | x64-DLLs im Release-Verzeichnis der App. |
+| Windows | [Buildrezept für x64-DLLs](windows/README.md). Die Einbindung in die App steht aus. |
 
-Der Bootstrap endet mit der Quellprüfung. Extraktion, Kompilierung, Einbindung
-und Startprüfung der nativen Artefakte stehen aus. Die exakten transitiven
-Buildabhängigkeiten und Compilerstände werden mit den jeweiligen Buildrezepten
-erfasst. SQLite wird separat über das Dart-Binding und dessen native Bibliothek
-integriert. Die Bereitstellung der Archive erfordert keinen Telegram-Login.
+Der Bootstrap endet mit der Quellprüfung. Das Windows-Buildrezept ergänzt
+die Extraktion, Kompilierung und Erfassung transitiver Bibliotheken.
+Die Anleitung zum [lokalen Linux-ABI-Test](linux-smoke.md) zeigt die Befehle.
+Die Bereitstellung der Archive und die ABI-Tests erfordern keinen Telegram-Login.
 
 TDLib-Archiv und TDLib-Schema stammen aus dem im Lock angegebenen Commit.
 Der TDLib-Hash basiert auf dem archivierten Commit-Abbild. Die Hashes der beiden

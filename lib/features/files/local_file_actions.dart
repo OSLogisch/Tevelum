@@ -6,9 +6,10 @@ import '../../services/local_archive_jobs.dart';
 import '../../services/local_vault.dart';
 
 class LocalFileActions extends StatefulWidget {
-  const LocalFileActions({super.key, required this.vault});
+  const LocalFileActions({super.key, required this.vault, this.onEncrypted});
 
   final LocalVault vault;
+  final Future<void> Function(TvlManifest)? onEncrypted;
 
   @override
   State<LocalFileActions> createState() => _LocalFileActionsState();
@@ -21,6 +22,7 @@ class _LocalFileActionsState extends State<LocalFileActions> {
 
   Future<void> _run({required bool restore}) async {
     if (_working) return;
+    final onEncrypted = widget.onEncrypted;
     setState(() {
       _status = null;
       _working = true;
@@ -48,7 +50,7 @@ class _LocalFileActionsState extends State<LocalFileActions> {
         confirmButtonText: 'Ziel auswählen',
       );
       if (destination == null || !mounted) return;
-      final password = await _askPassword();
+      final password = await showLocalVaultPassword(context);
       if (password == null || !mounted) return;
       final wrapper = await widget.vault.readWrapper();
       if (restore) {
@@ -64,12 +66,23 @@ class _LocalFileActionsState extends State<LocalFileActions> {
           destination: destination,
         );
       } else {
-        await _jobs.encrypt(
+        final manifest = await _jobs.encrypt(
           password: password,
           wrapper: wrapper,
           source: sources.single.path,
           destination: destination,
         );
+        try {
+          await onEncrypted?.call(manifest);
+        } on Object {
+          if (mounted) {
+            setState(
+              () => _status =
+                  'TVL-Dokumente wurden gespeichert. Der Katalog konnte nicht aktualisiert werden.',
+            );
+          }
+          return;
+        }
       }
       if (mounted) {
         setState(
@@ -101,11 +114,6 @@ class _LocalFileActionsState extends State<LocalFileActions> {
     }
   }
 
-  Future<String?> _askPassword() => showDialog<String>(
-    context: context,
-    builder: (_) => const _PasswordDialog(),
-  );
-
   @override
   Widget build(BuildContext context) {
     if (!LocalArchiveJobs.supportsNativePaths) return const SizedBox.shrink();
@@ -132,6 +140,12 @@ class _LocalFileActionsState extends State<LocalFileActions> {
     );
   }
 }
+
+Future<String?> showLocalVaultPassword(BuildContext context) =>
+    showDialog<String>(
+      context: context,
+      builder: (_) => const _PasswordDialog(),
+    );
 
 class _PasswordDialog extends StatefulWidget {
   const _PasswordDialog();
