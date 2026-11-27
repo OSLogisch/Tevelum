@@ -4,6 +4,7 @@ import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import 'offline_remote_catalog_dialog.dart';
 import 'storage_group_dialog.dart';
 import 'storage_topics_dialog.dart';
 
@@ -177,6 +178,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                               active,
                               _scope!,
                               widget.vault,
+                              workspace,
                             );
                         },
                   child: const Text('Themen der Speichergruppe'),
@@ -278,6 +280,15 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 child: const Text('Nur von diesem Gerät entfernen'),
               ),
             ],
+            if (_scope case final scope?)
+              if (widget.vault case final vault?)
+                OutlinedButton.icon(
+                  onPressed: _working
+                      ? null
+                      : () => showOfflineRemoteCatalog(context, vault, scope),
+                  icon: const Icon(Icons.inventory_2_outlined),
+                  label: const Text('Gespeicherten Telegram-Katalog öffnen'),
+                ),
           ],
         );
       },

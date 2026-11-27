@@ -7,6 +7,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import 'local_archive_service.dart';
 import 'local_vault.dart';
+import 'transfer_activity.dart';
 import 'windows_local_archive_service.dart';
 
 final class LocalArchiveJobs {
@@ -24,7 +25,10 @@ final class LocalArchiveJobs {
     required Uint8List wrapper,
     required String source,
     required String destination,
-  }) => _withArchive(password, wrapper, (service, master) async {
+  }) => _withArchive(TransferKind.localEncryption, password, wrapper, (
+    service,
+    master,
+  ) async {
     final result = await service.encrypt(
       masterKey: master,
       sourcePath: source,
@@ -39,7 +43,10 @@ final class LocalArchiveJobs {
     required String manifest,
     required List<String> fragments,
     required String destination,
-  }) => _withArchive(password, wrapper, (service, master) async {
+  }) => _withArchive(TransferKind.localRestore, password, wrapper, (
+    service,
+    master,
+  ) async {
     await service.restore(
       masterKey: master,
       manifestPath: manifest,
@@ -49,6 +56,7 @@ final class LocalArchiveJobs {
   });
 
   static Future<T> _withArchive<T>(
+    TransferKind kind,
     String password,
     Uint8List wrapper,
     Future<T> Function(LocalArchiveOperations service, SecureKey master) job,
@@ -60,8 +68,11 @@ final class LocalArchiveJobs {
       );
     }
     _running = true;
+    final activity = TransferActivity.instance;
+    final id = activity.begin(kind);
     try {
-      return await Isolate.run(() async {
+      activity.report(id, TransferPhase.transferring);
+      final result = await Isolate.run(() async {
         final sodium = await LocalVault.openSodium();
         final zstdLibrary = LocalVault.zstdLibrary();
         final codec = TvlCodec(
@@ -80,6 +91,11 @@ final class LocalArchiveJobs {
           master.dispose();
         }
       });
+      activity.report(id, TransferPhase.done);
+      return result;
+    } catch (_) {
+      activity.report(id, TransferPhase.failed);
+      rethrow;
     } finally {
       _running = false;
     }

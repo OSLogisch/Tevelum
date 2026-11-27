@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_setup_dialog.dart';
 import '../features/settings/telegram_settings.dart';
+import '../features/transfers/transfer_list.dart';
 import '../services/local_vault.dart';
 import '../services/telegram_workspace.dart';
 
@@ -188,7 +189,7 @@ class _WorkspaceState extends State<_Workspace> {
                       onTap: () => _select(_Section.settings.index),
                     ),
                   ],
-                  _Section.transfers => [const Text('Keine Übertragungen')],
+                  _Section.transfers => [const TransferList()],
                   _Section.settings => [
                     TelegramSettings(
                       workspace: widget.telegram,

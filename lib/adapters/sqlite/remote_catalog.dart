@@ -52,6 +52,7 @@ final class SqliteRemoteCatalog {
     required Uint8List installationId,
     required String workspace,
     required StorageTopicRef topic,
+    bool readOnly = false,
   }) {
     if (!_matches(_objectId, workspace) ||
         masterKey.length != 32 ||
@@ -69,9 +70,9 @@ final class SqliteRemoteCatalog {
     Database? db;
     try {
       key = sodium.secureCopy(derived);
-      db = sqlite3.open(path);
+      db = _connect(path, readOnly: readOnly);
       final catalog = SqliteRemoteCatalog._(db, sodium, key, workspace, topic);
-      catalog._initialize();
+      if (!readOnly) catalog._initialize();
       return catalog;
     } catch (_) {
       db?.dispose();
@@ -79,6 +80,58 @@ final class SqliteRemoteCatalog {
       rethrow;
     } finally {
       derived.fillRange(0, derived.length, 0);
+    }
+  }
+
+  /// Enumerate stable topic IDs with cached manifests in one selected group.
+  /// IDs are routing information. File names are authenticated on readPage.
+  static StoragePage<int, int> readTopics({
+    required String path,
+    required String workspace,
+    required StorageScope scope,
+    int? after,
+    int limit = _pageSize,
+  }) {
+    if (!_matches(_objectId, workspace) ||
+        scope.accountId <= 0 ||
+        scope.chatId >= 0 ||
+        (after != null && after <= 0) ||
+        limit < 1 ||
+        limit > _pageSize) {
+      throw ArgumentError('Invalid remote catalog topic page');
+    }
+    final db = _connect(path, readOnly: true);
+    try {
+      final rows = db.select(
+        'SELECT DISTINCT topic_id FROM remote_manifests '
+        'WHERE workspace = ? AND account_id = ? AND chat_id = ? '
+        'AND topic_id > ? AND deleted = 0 ORDER BY topic_id LIMIT ?',
+        [workspace, scope.accountId, scope.chatId, after ?? 0, limit + 1],
+      );
+      final items = List<int>.unmodifiable(
+        rows.take(limit).map((row) => row['topic_id'] as int),
+      );
+      return StoragePage(items, rows.length > limit ? items.last : null);
+    } finally {
+      db.dispose();
+    }
+  }
+
+  static Database _connect(String path, {required bool readOnly}) {
+    final db = sqlite3.open(
+      path,
+      mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
+    );
+    try {
+      db.execute('PRAGMA busy_timeout = 1500');
+      db.execute('PRAGMA trusted_schema = OFF');
+      if (readOnly && !_hasCurrentSchema(db)) {
+        throw const CatalogException(CatalogError.unsupportedSchema);
+      }
+      return db;
+    } catch (_) {
+      db.dispose();
+      rethrow;
     }
   }
 
@@ -359,19 +412,17 @@ final class SqliteRemoteCatalog {
     }
   }
 
+  static bool _hasCurrentSchema(Database db) =>
+      db.userVersion == _version && _readApplicationId(db) == _applicationId;
+
+  static Object? _readApplicationId(Database db) =>
+      db.select('PRAGMA application_id').single.values.single;
+
   void _initialize() {
-    _db.execute('PRAGMA busy_timeout = 1500');
-    _db.execute('PRAGMA trusted_schema = OFF');
     _write(() {
-      final applicationId = _db
-          .select('PRAGMA application_id')
-          .single
-          .values
-          .single;
-      if (_db.userVersion == _version && applicationId == _applicationId)
-        return;
+      if (_hasCurrentSchema(_db)) return;
       if (_db.userVersion != 0 ||
-          applicationId != 0 ||
+          _readApplicationId(_db) != 0 ||
           _db.select('SELECT name FROM sqlite_master LIMIT 1').isNotEmpty) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }

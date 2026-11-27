@@ -160,17 +160,205 @@ void main() {
     );
     expect(storage.released, isEmpty);
   });
+
+  Future<RemoteManifestRevision> selectManifest(
+    TelegramRestoreJobs jobs,
+  ) async {
+    final result = await jobs.inspectPage(password: _password, topic: _topic);
+    return result.items.single.revisions.single;
+  }
+
+  test('renames in the worker and refreshes the encrypted cache', () async {
+    final jobs = createJobs();
+    final selected = await selectManifest(jobs);
+    storage.downloadBounds.clear();
+    var cancelled = false;
+    storage.afterReplace = () => cancelled = true;
+    final renamed = await jobs.renameManifest(
+      password: _password,
+      revision: selected,
+      name: 'renamed.bin',
+      isCancelled: () => cancelled,
+    );
+    expect(renamed.revisions.single.manifest.name, 'renamed.bin');
+    expect(storage.replaced, [selected.document.ref]);
+    expect(storage.downloadBounds, isNotEmpty);
+    final cached = await jobs.cachedPage(password: _password, topic: _topic);
+    expect(cached.items.single.metadata.name, 'renamed.bin');
+    expect(await staging.list().isEmpty, isTrue);
+    expect(await cache.list().isEmpty, isTrue);
+
+    await expectLater(
+      jobs.deleteManifest(
+        password: _password,
+        revision: selected,
+        confirmed: true,
+      ),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(storage.deleted, isEmpty);
+  });
+
+  test('rejects a new envelope for the same authenticated metadata', () async {
+    final jobs = createJobs();
+    final selected = await selectManifest(jobs);
+    final sodium = await LocalVault.openSodium();
+    final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
+    final key = TvlVaultCrypto(
+      sodium,
+    ).unwrap(await vault.readWrapper(), _password);
+    try {
+      final ref = selected.document.ref;
+      final original = storage._data[ref]!;
+      final header = TvlHeader.decode(original.sublist(0, TvlHeader.length));
+      final plaintext = codec.decode(
+        Stream.value(original),
+        masterKey: key,
+        expectedKind: TvlKind.manifest,
+      );
+      final renewed = await codec
+          .encode(
+            plaintext,
+            masterKey: key,
+            kind: TvlKind.manifest,
+            objectId: header.objectId,
+          )
+          .expand((chunk) => chunk)
+          .toList();
+      storage._data[ref] = Uint8List.fromList(renewed);
+      final current = await selectManifest(jobs);
+      expect(current.fingerprint, selected.fingerprint);
+      expect(current.envelopeFingerprint, isNot(selected.envelopeFingerprint));
+      await expectLater(
+        jobs.deleteManifest(
+          password: _password,
+          revision: selected,
+          confirmed: true,
+        ),
+        throwsA(
+          isA<TvlException>().having(
+            (error) => error.code,
+            'code',
+            TvlErrorCode.conflict,
+          ),
+        ),
+      );
+      expect(storage.deleted, isEmpty);
+    } finally {
+      key.dispose();
+    }
+  });
+
+  test(
+    'removes staged ciphertext when cancelled at the dispatch boundary',
+    () async {
+      final jobs = createJobs();
+      final selected = await selectManifest(jobs);
+      var releases = 0;
+      var stagedAtCancellation = false;
+      storage.onReleased = (_) {
+        releases++;
+        if (releases == 3) {
+          stagedAtCancellation = staging.listSync().isNotEmpty;
+        }
+      };
+      await expectLater(
+        jobs.renameManifest(
+          password: _password,
+          revision: selected,
+          name: 'renamed.bin',
+          isCancelled: () => stagedAtCancellation,
+        ),
+        throwsA(isA<TelegramRestoreCancelled>()),
+      );
+      expect(stagedAtCancellation, isTrue);
+      expect(storage.replaced, isEmpty);
+      expect(await staging.list().isEmpty, isTrue);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'cancels rename before dispatch and cleans up its bounded lease',
+    () async {
+      final jobs = createJobs();
+      final selected = await selectManifest(jobs);
+      var cancelled = false;
+      storage.onDownloaded = (_) => cancelled = true;
+      await expectLater(
+        jobs.renameManifest(
+          password: _password,
+          revision: selected,
+          name: 'renamed.bin',
+          isCancelled: () => cancelled,
+        ),
+        throwsA(isA<TelegramRestoreCancelled>()),
+      );
+      expect(storage.replaced, isEmpty);
+      expect(await staging.list().isEmpty, isTrue);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'tombstones confirmed deletion and leaves encrypted fragments intact',
+    () async {
+      final jobs = createJobs();
+      final selected = await selectManifest(jobs);
+      final fragment = storage.fragment;
+      await expectLater(
+        jobs.deleteManifest(
+          password: _password,
+          revision: selected,
+          confirmed: false,
+        ),
+        throwsA(
+          isA<StorageTransportException>().having(
+            (error) => error.problem,
+            'problem',
+            StorageTransportProblem.forbidden,
+          ),
+        ),
+      );
+      expect(storage.deleted, isEmpty);
+
+      var cancelled = false;
+      storage.afterDelete = () => cancelled = true;
+      final result = await jobs.deleteManifest(
+        password: _password,
+        revision: selected,
+        confirmed: true,
+        isCancelled: () => cancelled,
+      );
+      expect(result.retainedFragments, 1);
+      expect(storage.deleted, [selected.document.ref]);
+      expect(storage._documents.keys, [fragment]);
+      final cached = await jobs.cachedPage(password: _password, topic: _topic);
+      expect(cached.items, isEmpty);
+    },
+  );
 }
 
-final class _Storage implements StorageTransport {
+final class _Storage implements StorageTransport, BoundedStorageDownloads {
   _Storage(this._cache);
 
   final Directory _cache;
   final _documents = <StorageDocumentRef, StorageDocument>{};
   final _data = <StorageDocumentRef, Uint8List>{};
   final released = <StorageDocumentRef>[];
+  final replaced = <StorageDocumentRef>[];
+  final deleted = <StorageDocumentRef>[];
+  final downloadBounds = <int>[];
   void Function(StorageDocumentRef)? onDownloaded;
   void Function(StorageDocumentRef)? onReleased;
+  void Function()? afterReplace;
+  void Function()? afterDelete;
 
   StorageDocumentRef get manifest => _documents.keys.last;
   StorageDocumentRef get fragment => _documents.keys.first;
@@ -190,7 +378,9 @@ final class _Storage implements StorageTransport {
   Future<StorageDocument> inspectDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
-  }) async => _documents[ref]!;
+  }) async =>
+      _documents[ref] ??
+      (throw const StorageTransportException(StorageTransportProblem.notFound));
 
   @override
   Future<StoragePage<StorageDocument, int>> listDocuments(
@@ -220,10 +410,56 @@ final class _Storage implements StorageTransport {
   }
 
   @override
+  Future<File> downloadDocumentBounded(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
+  }) {
+    expect(_data[ref]!.length, lessThanOrEqualTo(maxBytes));
+    downloadBounds.add(maxBytes);
+    return downloadDocument(
+      ref,
+      includeNonstandardName: includeNonstandardName,
+    );
+  }
+
+  @override
   Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {
     await _file(ref).delete();
     released.add(ref);
     onReleased?.call(ref);
+  }
+
+  @override
+  Future<StorageDocument> replaceManifest(
+    StorageDocumentRef ref,
+    File staged,
+  ) async {
+    final prior = _documents[ref]!;
+    final bytes = await staged.readAsBytes();
+    final updated = StorageDocument(
+      ref: ref,
+      name: prior.name,
+      size: bytes.length,
+      sentAt: prior.sentAt,
+    );
+    _documents[ref] = updated;
+    _data[ref] = bytes;
+    replaced.add(ref);
+    afterReplace?.call();
+    return updated;
+  }
+
+  @override
+  Future<void> deleteDocument(
+    StorageDocumentRef ref, {
+    required bool confirmed,
+  }) async {
+    expect(confirmed, isTrue);
+    _documents.remove(ref);
+    _data.remove(ref);
+    deleted.add(ref);
+    afterDelete?.call();
   }
 
   File _file(StorageDocumentRef ref) => File('${_cache.path}/${ref.messageId}');

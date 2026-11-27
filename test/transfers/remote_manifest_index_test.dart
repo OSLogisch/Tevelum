@@ -12,6 +12,9 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
+import 'package:tevelum/services/local_archive_inputs.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/offline_remote_catalog.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -106,6 +109,91 @@ void main() {
     installationId: Uint8List(16),
     workspace: 'f' * 32,
     topic: topic,
+  );
+
+  test(
+    'enumerates selected group topics and opens authenticated files offline',
+    () async {
+      final root = transport.cache;
+      final vault = LocalVault(directory: () async => root);
+      const password = 'fixture catalog password';
+      await vault.create(
+        TvlVaultCrypto(await LocalVault.openSodium()).wrap(master, password),
+      );
+      final reader = await OfflineRemoteCatalog.unlock(
+        vault,
+        password,
+        _topic.scope,
+      );
+      addTearDown(reader.close);
+      final path = '${root.path}/remote-catalog.sqlite3';
+      expect((await reader.topics()).items, isEmpty);
+      expect(await File(path).exists(), isFalse);
+
+      final payload = await fixture();
+      final installationId = Uint8List(16);
+      await File('${root.path}/installation-id').writeAsBytes(installationId);
+      final workspace = LocalArchiveInputs.hex(
+        sodium.crypto
+            .genericHash(
+              message: TvlKeyDomains.vault(),
+              key: master,
+              outLen: 32,
+            )
+            .sublist(0, 16),
+      );
+
+      Future<void> seed(StorageTopicRef topic, String vaultWorkspace) async {
+        final source = _Transport(root, expectedTopic: topic);
+        final item = source.add(9, '$_id.tvlm', payload, topic: topic);
+        source.pages[null] = StoragePage([item], null);
+        final indexed = await RemoteManifestIndex(
+          source,
+          archive,
+          sodium,
+          topic,
+        ).scanPage(masterKey: master);
+        final cache = SqliteRemoteCatalog.open(
+          path: path,
+          sodium: sodium,
+          masterKey: master,
+          installationId: installationId,
+          workspace: vaultWorkspace,
+          topic: topic,
+        );
+        try {
+          cache.putPage(indexed.items);
+        } finally {
+          cache.close();
+        }
+      }
+
+      await seed(_topic, workspace);
+      await seed((scope: _topic.scope, topicId: 15), workspace);
+      await seed((
+        scope: (accountId: 3, chatId: -100124),
+        topicId: 21,
+      ), workspace);
+      await seed((scope: _foreign.scope, topicId: 22), workspace);
+      await seed((scope: _topic.scope, topicId: 23), 'f' * 32);
+
+      expect((await reader.topics()).items, [11, 15]);
+      final first = SqliteRemoteCatalog.readTopics(
+        path: path,
+        workspace: workspace,
+        scope: _topic.scope,
+        limit: 1,
+      );
+      expect(first.items, [11]);
+      expect((await reader.topics(after: first.next)).items, [15]);
+      expect(
+        (await reader.manifests(15)).items.single.metadata.name,
+        'Archiv.txt',
+      );
+      expect((await reader.manifests(21)).items, isEmpty);
+      expect((await reader.manifests(22)).items, isEmpty);
+      expect((await reader.manifests(23)).items, isEmpty);
+    },
   );
 
   test(
@@ -327,9 +415,10 @@ void main() {
 }
 
 final class _Transport implements StorageTransport {
-  _Transport(this.cache);
+  _Transport(this.cache, {this.expectedTopic = _topic});
 
   final Directory cache;
+  final StorageTopicRef expectedTopic;
   final pages = <int?, StoragePage<StorageDocument, int>>{};
   final records = <StorageDocumentRef, StorageDocument>{};
   final data = <StorageDocumentRef, Uint8List>{};
@@ -362,7 +451,7 @@ final class _Transport implements StorageTransport {
     String? fileName,
     bool includeNonstandardNames = false,
   }) async {
-    expect(topic, _topic);
+    expect(topic, expectedTopic);
     expect(fileName, isNull);
     expect(includeNonstandardNames, isFalse);
     return pages[cursor]!;
@@ -384,7 +473,7 @@ final class _Transport implements StorageTransport {
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
   }) async {
-    expect(ref.topic, _topic);
+    expect(ref.topic, expectedTopic);
     expect(_leased, isNull);
     downloads.add(ref);
     final bytes = data[ref];

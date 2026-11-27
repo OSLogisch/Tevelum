@@ -12,10 +12,18 @@ Future<void> showTopicBackups(
   BuildContext context,
   StorageTransport storage,
   StorageTopic topic,
-  LocalVault vault,
-) => showDialog<void>(
+  LocalVault vault, {
+  required bool alreadyBound,
+  required Future<void> Function() bind,
+}) => showDialog<void>(
   context: context,
-  builder: (_) => _BackupDialog(storage: storage, topic: topic, vault: vault),
+  builder: (_) => _BackupDialog(
+    storage: storage,
+    topic: topic,
+    vault: vault,
+    alreadyBound: alreadyBound,
+    bind: bind,
+  ),
 );
 
 class _BackupDialog extends StatefulWidget {
@@ -23,11 +31,15 @@ class _BackupDialog extends StatefulWidget {
     required this.storage,
     required this.topic,
     required this.vault,
+    required this.alreadyBound,
+    required this.bind,
   });
 
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault vault;
+  final bool alreadyBound;
+  final Future<void> Function() bind;
 
   @override
   State<_BackupDialog> createState() => _BackupDialogState();
@@ -37,7 +49,8 @@ class _BackupDialogState extends State<_BackupDialog> {
   BackupHistory? _history;
   String? _status;
   var _running = false;
-  var _accepted = false;
+  late var _accepted = widget.alreadyBound;
+  late var _bound = widget.alreadyBound;
 
   Future<void> _run(
     Future<void> Function(TelegramBackupJobs, String) work,
@@ -50,6 +63,10 @@ class _BackupDialogState extends State<_BackupDialog> {
       _status = null;
     });
     try {
+      if (!_bound) {
+        await widget.bind();
+        _bound = true;
+      }
       final directory = await nativeBackupDirectory();
       final jobs = TelegramBackupJobs(
         widget.vault,

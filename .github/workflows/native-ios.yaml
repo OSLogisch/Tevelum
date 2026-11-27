@@ -1,6 +1,10 @@
 name: Native iOS and iPadOS unsigned package
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/native-ios.yaml
+      - native/ios/**
   workflow_dispatch:
     inputs:
       xcode_build:
@@ -25,14 +29,15 @@ permissions:
 
 jobs:
   native-ios:
-    runs-on: macos-15
+    runs-on: macos-15-arm64
     timeout-minutes: 120
     env:
       FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
-      XCODE_BUILD: ${{ inputs.xcode_build }}
-      IPHONEOS_SDK: ${{ inputs.iphoneos_sdk }}
-      CMAKE_VERSION: ${{ inputs.cmake_version }}
-      GPERF_VERSION: ${{ inputs.gperf_version }}
+      # macos-15-arm64 image 20261123.0558
+      XCODE_BUILD: ${{ inputs.xcode_build || '17C52' }}
+      IPHONEOS_SDK: ${{ inputs.iphoneos_sdk || '26.2' }}
+      CMAKE_VERSION: ${{ inputs.cmake_version || '4.5.1' }}
+      GPERF_VERSION: ${{ inputs.gperf_version || '3.3' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
+import '../../services/telegram_workspace.dart';
 import 'topic_files_dialog.dart';
 
 Future<void> showStorageTopics(
@@ -9,10 +10,15 @@ Future<void> showStorageTopics(
   StorageTransport storage,
   StorageScope group,
   LocalVault? vault,
+  TelegramWorkspace workspace,
 ) => showDialog<void>(
   context: context,
-  builder: (_) =>
-      _StorageTopicsDialog(storage: storage, group: group, vault: vault),
+  builder: (_) => _StorageTopicsDialog(
+    storage: storage,
+    group: group,
+    vault: vault,
+    workspace: workspace,
+  ),
 );
 
 class _StorageTopicsDialog extends StatefulWidget {
@@ -20,11 +26,13 @@ class _StorageTopicsDialog extends StatefulWidget {
     required this.storage,
     required this.group,
     required this.vault,
+    required this.workspace,
   });
 
   final StorageTransport storage;
   final StorageScope group;
   final LocalVault? vault;
+  final TelegramWorkspace workspace;
 
   @override
   State<_StorageTopicsDialog> createState() => _StorageTopicsState();
@@ -159,6 +167,26 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
     });
   }
 
+  Future<void> _openTopic(StorageTopic topic) async {
+    try {
+      final backup = await widget.workspace.readBackupTopic();
+      if (!mounted) return;
+      await showTopicFiles(
+        context,
+        widget.storage,
+        topic,
+        widget.vault,
+        canSend: _group?.canSendDocuments == true,
+        backupBound: backup == topic.ref,
+        canBindBackup: backup == null && topic.name == '_backend',
+        bindBackup: widget.workspace.bindBackupTopic,
+      );
+    } on Object {
+      if (mounted)
+        setState(() => _error = 'Das Thema konnte nicht geöffnet werden.');
+    }
+  }
+
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
@@ -176,17 +204,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
           for (final topic in _topics.values)
             ListTile(
               title: Text(topic.name),
-              onTap: _loading
-                  ? null
-                  : () {
-                      showTopicFiles(
-                        context,
-                        widget.storage,
-                        topic,
-                        widget.vault,
-                        canSend: _group?.canSendDocuments == true,
-                      );
-                    },
+              onTap: _loading ? null : () => _openTopic(topic),
               subtitle: topic.isClosed ? const Text('Geschlossen') : null,
               trailing: _group?.canManageTopics == true || topic.isOwned
                   ? PopupMenuButton<String>(
