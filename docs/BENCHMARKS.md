@@ -26,5 +26,8 @@ dart run tool/bench.dart 10240 3
 Die erste 10-GiB-Serie überschritt bei pseudozufälligen Quellen das
 64-MiB-Ziel. Mit wiederverwendeten Puffern lag der größte gemessene Anstieg
 bei 17,1 MiB. Der Unterschied zwischen den Maxima bei 1 und 10 GiB lag pro
-Datenart unter 10 MiB. Diese Werte stammen aus Stichproben im Dart-Prozess. Die Geräte-, Temp-Speicher-,
-Energie- und 100-GB-Langtests stehen aus.
+Datenart unter 10 MiB. Diese Werte stammen aus Stichproben im Dart-Prozess. Ein zusätzlicher Lauf mit komprimierbaren Blöcken verarbeitete
+100.000.595.968 Bytes. Er dauerte 605,16 Sekunden und zeigte einen maximal
+beobachteten RSS-Anstieg von 23,8 MiB. Die ausgegebenen TVL-Container
+umfassten zusammen 7.353.431 Bytes. Geräte-, Temp-Speicher- und Energie-
+Messungen sowie ein Langtest mit realem Dateianbieter stehen aus.

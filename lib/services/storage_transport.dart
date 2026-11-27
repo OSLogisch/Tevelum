@@ -201,3 +201,45 @@ abstract interface class StorageTransport {
     required bool confirmed,
   });
 }
+
+/// Transport capability for bounding a download before requesting remote bytes.
+abstract interface class BoundedStorageDownloads {
+  Future<File> downloadDocumentBounded(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
+  });
+}
+
+/// Prefer a transport-side bound. Legacy adapters can only check the local
+/// file after download. As with [StorageTransport.downloadDocument], the
+/// caller releases any successfully returned file.
+Future<File> downloadStorageDocument(
+  StorageTransport storage,
+  StorageDocumentRef ref, {
+  required int maxBytes,
+  bool includeNonstandardName = false,
+}) async {
+  if (maxBytes < 1) throw ArgumentError.value(maxBytes, 'maxBytes');
+  if (storage is BoundedStorageDownloads) {
+    return (storage as BoundedStorageDownloads).downloadDocumentBounded(
+      ref,
+      maxBytes: maxBytes,
+      includeNonstandardName: includeNonstandardName,
+    );
+  }
+  final file = await storage.downloadDocument(
+    ref,
+    includeNonstandardName: includeNonstandardName,
+  );
+  try {
+    final size = await file.length();
+    if (size > 0 && size <= maxBytes) return file;
+  } on FileSystemException {
+    // An unreadable result has the same status as an invalid length.
+  }
+  await storage.releaseDownloadedDocument(ref);
+  throw const StorageTransportException(
+    StorageTransportProblem.invalidDocument,
+  );
+}

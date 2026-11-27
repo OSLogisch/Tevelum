@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/provider_archive.dart';
+import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_restore_jobs.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -127,6 +128,22 @@ void main() {
     },
   );
 
+  test(
+    'inspects only authenticated manifests on the worker without staging plaintext',
+    () async {
+      final page = await createJobs().inspectPage(
+        password: _password,
+        topic: _topic,
+      );
+      final result = page.items.single;
+      expect(result.status, RemoteManifestStatus.authenticated);
+      expect(result.revisions.single.manifest.name, 'fixture.bin');
+      expect(storage.released, [storage.manifest]);
+      expect(await staging.list().isEmpty, isTrue);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
   test('preserves typed cache space failure across isolates', () async {
     await expectLater(
       createJobs(
@@ -176,7 +193,11 @@ final class _Storage implements StorageTransport {
     bool includeNonstandardNames = false,
   }) async => StoragePage(
     _documents.values
-        .where((item) => item.ref.topic == topic && item.name == fileName)
+        .where(
+          (item) =>
+              item.ref.topic == topic &&
+              (fileName == null || item.name == fileName),
+        )
         .toList(),
     null,
   );

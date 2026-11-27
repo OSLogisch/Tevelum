@@ -162,7 +162,19 @@ final class TdlibUploadWire implements UploadWire {
         (document.size != null && document.size != part.artifact.storedBytes)) {
       return const UploadConflict();
     }
-    final candidate = await _transport.downloadDocument(document.ref);
+    final File candidate;
+    try {
+      candidate = await downloadStorageDocument(
+        _transport,
+        document.ref,
+        maxBytes: part.artifact.storedBytes,
+      );
+    } on StorageTransportException catch (error) {
+      if (error.problem == StorageTransportProblem.invalidDocument) {
+        return const UploadConflict();
+      }
+      rethrow;
+    }
     try {
       if (!await _matches(candidate.path, name, part.artifact)) {
         return const UploadConflict();

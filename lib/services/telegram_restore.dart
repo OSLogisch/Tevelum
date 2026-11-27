@@ -97,7 +97,7 @@ final class TelegramRestore {
   }
 
   Stream<Uint8List> _downloadManifest(StorageDocumentRef ref, int size) async* {
-    final file = await _transport.downloadDocument(ref);
+    final file = await downloadStorageDocument(_transport, ref, maxBytes: size);
     try {
       final input = await file.open();
       try {
@@ -121,12 +121,16 @@ final class TelegramRestore {
       sawCandidate = true;
       final File file;
       try {
-        file = await _transport.downloadDocument(
+        file = await downloadStorageDocument(
+          _transport,
           candidate.ref,
+          maxBytes: part.storedBytes,
           includeNonstandardName: candidate.name != name,
         );
       } on StorageTransportException catch (error) {
-        if (error.problem == StorageTransportProblem.notFound) continue;
+        if (error.problem == StorageTransportProblem.notFound ||
+            error.problem == StorageTransportProblem.invalidDocument)
+          continue;
         rethrow;
       }
       try {

@@ -66,6 +66,8 @@ jobs:
         run: |
           $env:TEVELUM_TEST_SODIUM = (Resolve-Path build/native/windows-x64/bin/libsodium.dll).Path
           flutter test --no-pub test/files/windows_local_archive_service_test.dart
+      - name: Exercise Windows native private storage
+        run: flutter test --no-pub -d windows integration_test/native_storage_test.dart
       - name: Build and validate the package
         run: |
           flutter build windows --release --no-pub --dart-define=TEVELUM_WINDOWS_FILE_PATHS_APPROVED=true

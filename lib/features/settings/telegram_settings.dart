@@ -284,9 +284,11 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     );
   }
 
+  static const _telegramTwoFactorLabel = 'Telegram-2FA-Passwort';
+
   String _label(TelegramAuthState state) => switch (state.step) {
     TelegramAuthStep.phone => 'Telefonnummer mit Ländervorwahl',
-    TelegramAuthStep.password => 'Telegram-2FA-Passwort',
+    TelegramAuthStep.password => _telegramTwoFactorLabel,
     _ => switch (state.code?.delivery) {
       TelegramCodeDelivery.telegram => 'Bestätigungscode aus Telegram',
       TelegramCodeDelivery.sms => 'SMS-Bestätigungscode',

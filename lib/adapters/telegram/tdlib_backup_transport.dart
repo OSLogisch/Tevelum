@@ -67,7 +67,11 @@ final class TdlibBackupTransport implements BackupTransport {
         'Backup size invalid',
       );
     }
-    final file = await _storage.downloadDocument(ref);
+    final file = await downloadStorageDocument(
+      _storage,
+      ref,
+      maxBytes: size ?? _incomingLimit,
+    );
     try {
       final input = await file.open();
       try {

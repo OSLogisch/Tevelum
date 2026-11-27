@@ -101,6 +101,8 @@ TdlibJson _message(
   int topicId = 1,
   String name = _name,
   bool pending = false,
+  int fileId = 9,
+  int size = _size,
 }) => {
   '@type': 'message',
   'id': id,
@@ -114,7 +116,7 @@ TdlibJson _message(
     'document': {
       '@type': 'document',
       'file_name': name,
-      'document': {'@type': 'file', 'id': 9, 'size': _size},
+      'document': {'@type': 'file', 'id': fileId, 'size': size},
     },
   },
 };
@@ -448,9 +450,175 @@ void main() {
         isEmpty,
       );
       file = local;
-      expect((await scoped.downloadDocument(ref)).path, local.path);
+      expect(
+        (await scoped.downloadDocument(ref)).path,
+        await local.resolveSymbolicLinks(),
+      );
       await scoped.releaseDownloadedDocument(ref);
       expect(wire.calls.last['@type'], 'deleteFile');
+    },
+  );
+
+  test(
+    'bounds the freshly resolved size before asking TDLib to download',
+    () async {
+      final cache = await Directory.systemTemp.createTemp('transport-bound-');
+      addTearDown(() => cache.delete(recursive: true));
+      final file = await File(
+        '${cache.path}/cached',
+      ).writeAsBytes(Uint8List(_size));
+      final scoped = TdlibStorageTransport(
+        client,
+        accountId: _scope.accountId,
+        isAccountReady: () => ready,
+        downloadCache: cache,
+      );
+      const ref = (topic: _topic, messageId: 600);
+      var size = _size;
+      wire.responders['getMessage'] = (_) => _message(600, size: size);
+      expect((await scoped.inspectDocument(ref)).size, _size);
+      size = _size * 2;
+      await expectLater(
+        downloadStorageDocument(scoped, ref, maxBytes: _size),
+        throwsA(_problem(StorageTransportProblem.invalidDocument)),
+      );
+      size = 0;
+      await expectLater(
+        downloadStorageDocument(scoped, ref, maxBytes: _size),
+        throwsA(_problem(StorageTransportProblem.invalidDocument)),
+      );
+      expect(
+        wire.calls.where((call) => call['@type'] == 'downloadFile'),
+        isEmpty,
+      );
+
+      size = _size;
+      wire.responders['downloadFile'] = (request) {
+        expect(request['file_id'], 9);
+        expect(request['limit'], _size);
+        expect(request['offset'], 0);
+        return _completedFile(9, file.path);
+      };
+      wire.responders['getFile'] = (_) => _completedFile(9, file.path);
+      wire.responders['deleteFile'] = (_) => {'@type': 'ok'};
+      expect(
+        await downloadStorageDocument(scoped, ref, maxBytes: _size),
+        isA<File>(),
+      );
+      await scoped.releaseDownloadedDocument(ref);
+    },
+  );
+
+  test(
+    'releases the leased native file after the message is replaced',
+    () async {
+      final cache = await Directory.systemTemp.createTemp(
+        'transport-replacement-',
+      );
+      addTearDown(() => cache.delete(recursive: true));
+      final old = await File(
+        '${cache.path}/old',
+      ).writeAsBytes(Uint8List(_size));
+      final replacement = await File(
+        '${cache.path}/replacement',
+      ).writeAsBytes(Uint8List(_size));
+      TdlibStorageTransport adapter() => TdlibStorageTransport(
+        client,
+        accountId: _scope.accountId,
+        isAccountReady: () => ready,
+        downloadCache: cache,
+      );
+      final scoped = adapter();
+      final other = adapter();
+      const ref = (topic: _topic, messageId: 600);
+      const alias = (topic: _topic, messageId: 601);
+      var activeFileId = 9;
+      wire.responders['getMessage'] = (request) {
+        final messageId = request['message_id']! as int;
+        return _message(messageId, fileId: messageId == 601 ? 9 : activeFileId);
+      };
+      wire.responders['downloadFile'] = (request) {
+        expect(request['file_id'], 9);
+        return _completedFile(9, old.path);
+      };
+      wire.responders['getFile'] = (request) {
+        expect(request['file_id'], 9);
+        return _completedFile(9, old.path);
+      };
+      wire.responders['deleteFile'] = (request) {
+        expect(request['file_id'], 9);
+        return {'@type': 'ok'};
+      };
+      await scoped.downloadDocument(ref);
+      await other.releaseDownloadedDocument(ref);
+      await expectLater(
+        other.downloadDocument(ref),
+        throwsA(_problem(StorageTransportProblem.unavailable)),
+      );
+      await expectLater(
+        other.downloadDocument(alias),
+        throwsA(_problem(StorageTransportProblem.unavailable)),
+      );
+      activeFileId = 11;
+      final requestsBeforeRelease = wire.calls.length;
+      await scoped.releaseDownloadedDocument(ref);
+      expect(
+        wire.calls.skip(requestsBeforeRelease).map((call) => call['@type']),
+        ['getFile', 'deleteFile'],
+      );
+      expect(await replacement.exists(), isTrue);
+    },
+  );
+
+  test(
+    'does not delete even a matching file ID if its local path changed',
+    () async {
+      final cache = await Directory.systemTemp.createTemp(
+        'transport-reassigned-cache-',
+      );
+      addTearDown(() => cache.delete(recursive: true));
+      final old = await File(
+        '${cache.path}/old',
+      ).writeAsBytes(Uint8List(_size));
+      final changed = await File(
+        '${cache.path}/changed',
+      ).writeAsBytes(Uint8List(_size));
+      final scoped = TdlibStorageTransport(
+        client,
+        accountId: _scope.accountId,
+        isAccountReady: () => ready,
+        downloadCache: cache,
+      );
+      const ref = (topic: _topic, messageId: 600);
+      wire.responders['getMessage'] = (_) => _message(600);
+      wire.responders['downloadFile'] = (_) => _completedFile(9, old.path);
+      wire.responders['getFile'] = (_) => _completedFile(9, changed.path);
+      await scoped.downloadDocument(ref);
+      await scoped.releaseDownloadedDocument(ref);
+      expect(
+        wire.calls.where((call) => call['@type'] == 'deleteFile'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'legacy download helper rejects oversize and releases its lease',
+    () async {
+      final cache = await Directory.systemTemp.createTemp(
+        'transport-legacy-bound-',
+      );
+      addTearDown(() => cache.delete(recursive: true));
+      final file = await File(
+        '${cache.path}/cached',
+      ).writeAsBytes(Uint8List(2));
+      final legacy = _LegacyDownload(file);
+      const ref = (topic: _topic, messageId: 600);
+      await expectLater(
+        downloadStorageDocument(legacy, ref, maxBytes: 1),
+        throwsA(_problem(StorageTransportProblem.invalidDocument)),
+      );
+      expect(legacy.released, [ref]);
     },
   );
 
@@ -500,4 +668,35 @@ void main() {
       expect((await transport.replaceManifest(ref, staged)).ref, ref);
     },
   );
+}
+
+TdlibJson _completedFile(int id, String path) => {
+  '@type': 'file',
+  'id': id,
+  'local': {
+    'is_downloading_completed': true,
+    'can_be_deleted': true,
+    'path': path,
+  },
+};
+
+final class _LegacyDownload implements StorageTransport {
+  _LegacyDownload(this.file);
+
+  final File file;
+  final released = <StorageDocumentRef>[];
+
+  @override
+  Future<File> downloadDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) async => file;
+
+  @override
+  Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {
+    released.add(ref);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
