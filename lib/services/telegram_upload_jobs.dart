@@ -1,0 +1,298 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:tvl_core/tvl_core.dart';
+
+import '../adapters/sqlite/native_sqlite.dart';
+import '../adapters/sqlite/upload_journal.dart';
+import '../adapters/telegram/tdlib_upload_wire.dart';
+import 'local_archive_inputs.dart';
+import 'local_vault.dart';
+import 'storage_transport.dart';
+import 'tvl_upload_staging.dart';
+import 'upload_coordinator.dart';
+
+typedef _WireRequest = (SendPort, bool, UploadPlan, UploadPart);
+
+typedef _WorkerInput = ({
+  SendPort events,
+  String root,
+  String password,
+  Uint8List wrapper,
+  StorageTopicRef topic,
+  String? fileId,
+  String? source,
+  int fragmentBytes,
+});
+
+typedef TelegramUploadResult = ({String fileId, UploadResult status});
+
+/// Runs the durable ledger and crypto off the UI isolate. The authenticated
+/// TDLib client remains on its owning isolate and only sees encrypted files.
+final class TelegramUploadJobs {
+  const TelegramUploadJobs(this._vault, this._storage);
+
+  final LocalVault _vault;
+  final StorageTransport _storage;
+  static bool _running = false;
+
+  Future<TelegramUploadResult> start({
+    required String password,
+    required String source,
+    required StorageTopicRef topic,
+    required int effectiveFragmentBytes,
+    void Function(String fileId)? onCreated,
+  }) => _run(
+    password: password,
+    topic: topic,
+    source: source,
+    fragmentBytes: effectiveFragmentBytes,
+    onCreated: onCreated,
+  );
+
+  Future<TelegramUploadResult> resume({
+    required String password,
+    required StorageTopicRef topic,
+    required String fileId,
+  }) => _run(password: password, topic: topic, fileId: fileId);
+
+  Future<TelegramUploadResult> _run({
+    required String password,
+    required StorageTopicRef topic,
+    String? source,
+    String? fileId,
+    int fragmentBytes = 0,
+    void Function(String)? onCreated,
+  }) async {
+    if (_running)
+      throw const TvlException(TvlErrorCode.conflict, 'Upload active');
+    _running = true;
+    final events = ReceivePort();
+    Isolate? worker;
+    try {
+      final directory = await _vault.directory();
+      final _WorkerInput input = (
+        events: events.sendPort,
+        root: directory.path,
+        password: password,
+        wrapper: await _vault.readWrapper(),
+        topic: topic,
+        fileId: fileId,
+        source: source,
+        fragmentBytes: fragmentBytes,
+      );
+      final wire = TdlibUploadWire(_storage);
+      worker = await Isolate.spawn(
+        _execute,
+        input,
+        onError: events.sendPort,
+        onExit: events.sendPort,
+      );
+      await for (final event in events) {
+        switch (event) {
+          case final _WireRequest request:
+            final (reply, sending, plan, part) = request;
+            try {
+              reply.send(
+                await (sending
+                    ? wire.send(plan, part)
+                    : wire.reconcile(plan, part)),
+              );
+            } on StorageTransportException catch (error) {
+              reply.send(error);
+            } on Object {
+              reply.send(
+                const StorageTransportException(
+                  StorageTransportProblem.outcomeUnknown,
+                ),
+              );
+            }
+          case final TelegramUploadResult result:
+            return result;
+          case final String id:
+            onCreated?.call(id);
+          case final Exception error:
+            throw error;
+          default:
+            throw const TvlException(
+              TvlErrorCode.ioFailure,
+              'Upload worker stopped',
+            );
+        }
+      }
+      throw const TvlException(TvlErrorCode.ioFailure, 'Upload worker stopped');
+    } finally {
+      events.close();
+      worker?.kill();
+      _running = false;
+    }
+  }
+
+  static Future<void> _execute(_WorkerInput input) async {
+    try {
+      final result = await _process(input);
+      input.events.send(result);
+    } on TvlException catch (error) {
+      input.events.send(error);
+    } on StorageTransportException catch (error) {
+      input.events.send(error);
+    } on Object {
+      input.events.send(
+        const TvlException(TvlErrorCode.ioFailure, 'Upload unavailable'),
+      );
+    }
+  }
+
+  static Future<TelegramUploadResult> _process(_WorkerInput input) async {
+    final sodium = await LocalVault.openSodium();
+    final library = LocalVault.sodiumLibrary();
+    final zstd = LocalVault.zstdLibrary();
+    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    try {
+      final workspace = LocalArchiveInputs.hex(
+        Uint8List.fromList(
+          sodium.crypto
+              .genericHash(
+                message: TvlKeyDomains.vault(),
+                outLen: 32,
+                key: master,
+              )
+              .take(16)
+              .toList(),
+        ),
+      );
+      final separator = Platform.pathSeparator;
+      final directory = Directory(
+        '${input.root}${separator}uploads-$workspace',
+      );
+      await directory.create(recursive: true);
+      final lock = await File(
+        '${directory.path}${separator}upload.lock',
+      ).open(mode: FileMode.append);
+      try {
+        await lock.lock(FileLock.exclusive);
+        final installation = await _installationId(
+          directory,
+          sodium.randombytes.buf(16),
+        );
+        configureNativeSqlite();
+        final journal = SqliteUploadJournal.open(
+          path: '${directory.path}${separator}journal.sqlite3',
+          sodium: sodium,
+          masterKey: master,
+          installationId: installation,
+          workspace: workspace,
+        );
+        try {
+          final scratch = Directory('${directory.path}${separator}scratch');
+          await scratch.create();
+          final staging = TvlUploadStaging(
+            sodium,
+            TvlCodec(sodium, library, compression: ZstdCodec(zstd)),
+            master,
+            scratch,
+          );
+          try {
+            var id = input.fileId;
+            if (id == null) {
+              final plan = await staging.createPlan(
+                sourcePath: input.source!,
+                target: input.topic,
+                effectiveFragmentBytes: input.fragmentBytes,
+              );
+              journal.create(plan);
+              id = plan.fileId;
+              input.events.send(id);
+            }
+            if (journal.checkpoint(id).plan.target != input.topic) {
+              throw const TvlException(
+                TvlErrorCode.conflict,
+                'Upload topic changed',
+              );
+            }
+            final coordinator = UploadCoordinator(
+              journal,
+              staging,
+              _WorkerWire(input.events),
+            );
+            return (fileId: id, status: await coordinator.resume(id));
+          } finally {
+            await staging.close();
+          }
+        } finally {
+          journal.close();
+        }
+      } finally {
+        await lock.close();
+      }
+    } finally {
+      master.dispose();
+    }
+  }
+
+  static Future<Uint8List> _installationId(
+    Directory directory,
+    Uint8List fresh,
+  ) async {
+    final separator = Platform.pathSeparator;
+    final target = File('${directory.path}${separator}installation-id');
+    if (await target.exists()) {
+      final input = await target.open();
+      try {
+        final value = await input.read(17);
+        if (value.length != 16) {
+          throw const TvlException(
+            TvlErrorCode.invalidFormat,
+            'Invalid upload installation ID',
+          );
+        }
+        return value;
+      } finally {
+        await input.close();
+      }
+    }
+    final stage = await directory.createTemp('installation-stage-');
+    try {
+      final file = await File(
+        '${stage.path}${separator}id',
+      ).writeAsBytes(fresh, flush: true);
+      await file.rename(target.path);
+      return fresh;
+    } finally {
+      await stage.delete(recursive: true);
+    }
+  }
+}
+
+final class _WorkerWire implements UploadWire {
+  const _WorkerWire(this._events);
+
+  final SendPort _events;
+
+  @override
+  Future<UploadEvidence> send(UploadPlan plan, UploadPart part) =>
+      _request(true, plan, part);
+
+  @override
+  Future<UploadEvidence> reconcile(UploadPlan plan, UploadPart part) =>
+      _request(false, plan, part);
+
+  Future<UploadEvidence> _request(
+    bool send,
+    UploadPlan plan,
+    UploadPart part,
+  ) async {
+    final reply = ReceivePort();
+    try {
+      final _WireRequest request = (reply.sendPort, send, plan, part);
+      _events.send(request);
+      final response = await reply.first;
+      if (response is StorageTransportException) throw response;
+      return response as UploadEvidence;
+    } finally {
+      reply.close();
+    }
+  }
+}

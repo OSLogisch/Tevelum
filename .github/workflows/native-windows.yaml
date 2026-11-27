@@ -1,0 +1,85 @@
+name: Native Windows x64 package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
+      WINDOWS_SDK: 10.0.26100.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Set up Flutter
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP flutter
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git $sdk
+          if ((git -C $sdk rev-parse HEAD) -ne $env:FLUTTER_REVISION) {
+            throw 'Unexpected Flutter revision'
+          }
+          Join-Path $sdk bin | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Bootstrap pinned dependencies
+        run: |
+          $vcpkg = Join-Path $env:RUNNER_TEMP tv
+          $baseline = (Get-Content native/windows/vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git init $vcpkg
+          git -C $vcpkg fetch --depth 1 https://github.com/microsoft/vcpkg.git $baseline
+          git -C $vcpkg checkout --detach FETCH_HEAD
+          if ((git -C $vcpkg rev-parse HEAD) -ne $baseline) {
+            throw 'Unexpected vcpkg revision'
+          }
+          & (Join-Path $vcpkg bootstrap-vcpkg.bat) -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dart run tool/bootstrap_native.dart windows
+      - name: Compile and verify native libraries
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 C++ tools missing' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          python native/windows/build.py --vcpkg (Join-Path $env:RUNNER_TEMP tv) --windows-sdk $env:WINDOWS_SDK
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = 'build/native/windows-x64/bin'
+          python native/smoke_abi.py --tdlib "$bin/tdjson.dll" --sodium "$bin/libsodium.dll" --zstd "$bin/zstd.dll" --sqlite "$bin/sqlite3.dll"
+      - name: Test Windows archive paths
+        run: |
+          $env:TEVELUM_TEST_SODIUM = (Resolve-Path build/native/windows-x64/bin/libsodium.dll).Path
+          flutter test --no-pub test/files/windows_local_archive_service_test.dart
+      - name: Build and validate the package
+        run: |
+          flutter build windows --release --no-pub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'build/windows/x64/runner/Release'
+          $native = 'build/native/windows-x64/bin'
+          foreach ($file in 'tdjson.dll', 'libsodium.dll', 'zstd.dll', 'sqlite3.dll') {
+            if ((Get-FileHash "$bundle/$file").Hash -ne (Get-FileHash "$native/$file").Hash) {
+              throw "Native bundle hash mismatch: $file"
+            }
+          }
+          if (-not (Test-Path "$bundle/tevelum.exe" -PathType Leaf)) {
+            throw 'Tevelum executable missing'
+          }
+          Compress-Archive -Path "$bundle/*" -DestinationPath build/tevelum-windows-x64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tevelum-windows-x64
+          path: build/tevelum-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0

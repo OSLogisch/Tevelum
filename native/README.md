@@ -10,11 +10,11 @@ Cache-Datei entfernen und den Bootstrap neu ausführen.
 
 | Ziel | Native Ausgabe für die spätere Paketierung |
 | --- | --- |
-| Android | Shared Libraries für arm64-v8a und x86_64. Die Release-Buildmatrix prüft ABI und 16-KiB-Seitenkompatibilität. |
-| iOS und iPadOS | Gemeinsame iOS-Ausgabe für arm64-Geräte. Simulator-Slices erfordern einen eigenen Build. |
-| Windows | [Buildrezept für x64-DLLs](windows/README.md). Die Einbindung in die App steht aus. |
+| Android | [Buildrezept für arm64-v8a und x86_64](android/README.md). Die Release-Buildmatrix prüft ABI und 16-KiB-Seitenkompatibilität. |
+| iOS und iPadOS | [Buildrezept für arm64-Geräte](ios/README.md). Simulator-Slices erfordern einen eigenen Build. |
+| Windows | [Buildrezept für x64-DLLs](windows/README.md). CMake übernimmt die DLLs aus dem Buildverzeichnis. |
 
-Der Bootstrap endet mit der Quellprüfung. Das Windows-Buildrezept ergänzt
+Der Bootstrap endet mit der Quellprüfung. Die Plattformrezepte ergänzen
 die Extraktion, Kompilierung und Erfassung transitiver Bibliotheken.
 Die Anleitung zum [lokalen Linux-ABI-Test](linux-smoke.md) zeigt die Befehle.
 Die Bereitstellung der Archive und die ABI-Tests erfordern keinen Telegram-Login.

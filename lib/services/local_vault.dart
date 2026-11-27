@@ -112,5 +112,16 @@ final class LocalVault {
     throw UnsupportedError('Native libsodium unavailable');
   }
 
+  static DynamicLibrary zstdLibrary() {
+    if (Platform.isIOS) return DynamicLibrary.process();
+    if (Platform.isWindows) {
+      final root = File(Platform.resolvedExecutable).parent.path;
+      return DynamicLibrary.open('$root${Platform.pathSeparator}zstd.dll');
+    }
+    if (Platform.isAndroid) return DynamicLibrary.open('libzstd.so');
+    if (Platform.isLinux) return DynamicLibrary.open('libzstd.so.1');
+    throw UnsupportedError('Native Zstd unavailable');
+  }
+
   static Future<SodiumSumo> openSodium() => SodiumSumoInit.init(sodiumLibrary);
 }

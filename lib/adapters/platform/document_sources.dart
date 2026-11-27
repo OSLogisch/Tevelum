@@ -10,10 +10,10 @@ abstract interface class DocumentSource {
   Future<void> close();
 }
 
-/// User-selected Android SAF documents. Reads managed by a background
+/// User-selected Android SAF and Apple document-provider files. Reads managed by a background
 /// Flutter isolate must first initialize its binary messenger.
-final class AndroidDocumentSources {
-  const AndroidDocumentSources();
+final class NativeDocumentSources {
+  const NativeDocumentSources();
 
   static const _channel = MethodChannel('app.tevelum/document_sources');
 
@@ -31,7 +31,7 @@ final class AndroidDocumentSources {
             'name': final String name,
           }
               when size >= 0 =>
-            _AndroidDocumentSource(name, size, token),
+            _NativeDocumentSource(name, size, token),
           _ => throw const TvlException(
             TvlErrorCode.ioFailure,
             'Invalid source',
@@ -41,8 +41,8 @@ final class AndroidDocumentSources {
   }
 }
 
-final class _AndroidDocumentSource implements DocumentSource {
-  const _AndroidDocumentSource(this.name, this.size, this._token);
+final class _NativeDocumentSource implements DocumentSource {
+  const _NativeDocumentSource(this.name, this.size, this._token);
 
   @override
   final String name;
@@ -69,8 +69,11 @@ final class _AndroidDocumentSource implements DocumentSource {
   Future<T?> _invoke<T>(
     String method, [
     Map<String, Object> arguments = const {},
-  ]) => AndroidDocumentSources._channel.invokeMethod<T>(method, {
+  ]) => NativeDocumentSources._channel.invokeMethod<T>(method, {
     ...arguments,
     'token': _token,
   });
 }
+
+/// Compatibility name for callers using the Android picker.
+typedef AndroidDocumentSources = NativeDocumentSources;

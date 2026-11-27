@@ -1,0 +1,83 @@
+@TestOn('linux')
+library;
+
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_upload_jobs.dart';
+import 'package:tevelum/services/upload_coordinator.dart';
+
+const _topic = (scope: (accountId: 7, chatId: -100123), topicId: 3);
+
+void main() {
+  test(
+    'worker journals before TDLib send and does not resend after a restart',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'tevelum-upload-job-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final source = await File(
+        '${directory.path}/fixture.bin',
+      ).writeAsBytes([1, 2, 3]);
+      final vault = LocalVault(directory: () async => directory);
+      final setup = await vault.prepare('synthetic passphrase');
+      await vault.create(setup.wrapper);
+      final storage = _Storage();
+      final jobs = TelegramUploadJobs(vault, storage);
+
+      final first = await jobs.start(
+        password: 'synthetic passphrase',
+        source: source.path,
+        topic: _topic,
+        effectiveFragmentBytes: 1024,
+        onCreated: (id) => storage.id = id,
+      );
+      expect(first.status, UploadResult.done);
+      expect(storage.names, [
+        '${first.fileId}_000001.tvlf',
+        '${first.fileId}.tvlm',
+      ]);
+      final second = await jobs.resume(
+        password: 'synthetic passphrase',
+        topic: _topic,
+        fileId: first.fileId,
+      );
+      expect(second, first);
+      expect(storage.names, hasLength(2));
+    },
+  );
+}
+
+final class _Storage implements StorageTransport {
+  final names = <String>[];
+  String? id;
+
+  @override
+  Future<StorageSendReceipt> sendDocument(
+    StorageTopicRef topic,
+    File staged,
+  ) async {
+    expect(topic, _topic);
+    expect(id, isNotNull);
+    final name = staged.uri.pathSegments.last;
+    expect(name, startsWith(id!));
+    names.add(name);
+    final document = StorageDocument(
+      ref: (topic: topic, messageId: names.length << 20),
+      name: name,
+      size: await staged.length(),
+      sentAt: DateTime.utc(2026),
+    );
+    return StorageSendReceipt(
+      null,
+      Future.value(document),
+      alreadyConfirmed: document,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
