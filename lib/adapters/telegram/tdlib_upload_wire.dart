@@ -57,6 +57,12 @@ final class TdlibUploadWire implements UploadWire {
         messageId: pending.temporaryMessageId,
       ));
     } on StorageTransportException catch (error) {
+      if (error case StorageTransportException(
+        rejectedBeforeAcceptance: true,
+        retryAfter: final Duration delay,
+      ) when delay > Duration.zero) {
+        return UploadDispatchRateLimited(delay);
+      }
       if (_unresolved(error)) return const UploadUnknown();
       rethrow;
     } on FileSystemException {

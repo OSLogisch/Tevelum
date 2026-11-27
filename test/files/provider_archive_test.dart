@@ -58,6 +58,32 @@ void main() {
       expect(await root.list().length, 2);
     },
   );
+  test(
+    'rejects insufficient cache before reading any document bytes',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'tevelum-provider-space-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final library = DynamicLibrary.open('libsodium.so.23');
+      final sodium = await SodiumSumoInit.init(() => library);
+      final master = sodium.secureRandom(32);
+      addTearDown(master.dispose);
+      final provider = ProviderArchive(
+        TvlArchive(sodium, TvlCodec(sodium, library)),
+        sodium,
+        root,
+        availableBytes: () async => 10,
+      );
+      final source = _Source('fixture.bin', Uint8List(120));
+      await expectLater(
+        provider.encrypt(master, source),
+        throwsA(isA<ProviderSpaceException>()),
+      );
+      expect(source._offset, 0);
+      expect(await root.list().isEmpty, isTrue);
+    },
+  );
 }
 
 final class _Source implements DocumentSource {

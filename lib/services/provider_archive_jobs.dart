@@ -85,6 +85,7 @@ final class ProviderArchiveJobs {
           TvlArchive(sodium, native),
           sodium,
           Directory(cachePath),
+          availableBytes: const NativeDocumentSources().availableCacheBytes,
         ),
         master,
       );

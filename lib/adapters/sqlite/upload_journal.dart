@@ -149,7 +149,11 @@ final class SqliteUploadJournal implements UploadJournal {
       fileId,
       '$ordinal',
     ], rows.single['payload']);
-    if (value case [
+    // Existing journal rows have no explicit retry deadline.
+    final fields = value is List && value.length == 8
+        ? [...value, null]
+        : value;
+    if (fields case [
       final String path,
       final int storedBytes,
       final String containerHash,
@@ -158,6 +162,7 @@ final class SqliteUploadJournal implements UploadJournal {
       final int compression,
       final int? temporary,
       final int? confirmed,
+      final int? retryAtMs,
     ] when compression >= 0 && compression < TvlCompression.values.length) {
       final artifact = (
         path: path,
@@ -169,12 +174,20 @@ final class SqliteUploadJournal implements UploadJournal {
       );
       if (_validArtifact(artifact) &&
           temporary != 0 &&
-          (confirmed == null || confirmed > 0)) {
+          (confirmed == null || confirmed > 0) &&
+          (retryAtMs == null ||
+              (retryAtMs > 0 &&
+                  retryAtMs <= 8640000000000000 &&
+                  temporary == null &&
+                  confirmed == null))) {
         return UploadPart(
           ordinal,
           artifact,
           temporaryMessageId: temporary,
           confirmedMessageId: confirmed,
+          retryAt: retryAtMs == null
+              ? null
+              : DateTime.fromMillisecondsSinceEpoch(retryAtMs, isUtc: true),
         );
       }
     }
@@ -208,12 +221,46 @@ final class SqliteUploadJournal implements UploadJournal {
   }
 
   @override
+  void deferRejectedDispatch(String fileId, int ordinal, DateTime retryAt) {
+    if (retryAt.millisecondsSinceEpoch <= 0) {
+      throw ArgumentError('Invalid upload retry deadline');
+    }
+    _write(() {
+      final part = readPart(fileId, ordinal) ?? _conflict();
+      if (checkpoint(fileId).nextOrdinal != ordinal ||
+          part.temporaryMessageId != null ||
+          part.confirmedMessageId != null ||
+          part.retryAt != null) {
+        _conflict();
+      }
+      _replacePart(
+        fileId,
+        UploadPart(ordinal, part.artifact, retryAt: retryAt),
+      );
+    });
+  }
+
+  @override
+  bool claimRetry(String fileId, int ordinal, DateTime retryAt, DateTime now) =>
+      _write(() {
+        final part = readPart(fileId, ordinal);
+        if (checkpoint(fileId).nextOrdinal != ordinal ||
+            part == null ||
+            part.retryAt != retryAt ||
+            now.isBefore(retryAt)) {
+          return false;
+        }
+        _replacePart(fileId, UploadPart(ordinal, part.artifact));
+        return true;
+      });
+
+  @override
   void recordTemporary(String fileId, int ordinal, int messageId) {
     if (messageId == 0) throw ArgumentError('Invalid temporary message ID');
     _write(() {
       final part = readPart(fileId, ordinal) ?? _conflict();
       if (part.temporaryMessageId == messageId) return;
-      if (part.temporaryMessageId != null) _conflict();
+      if (part.temporaryMessageId != null || part.retryAt != null) _conflict();
       _replacePart(
         fileId,
         UploadPart(
@@ -232,7 +279,7 @@ final class SqliteUploadJournal implements UploadJournal {
     _write(() {
       final part = readPart(fileId, ordinal) ?? _conflict();
       if (part.confirmedMessageId == messageId) return;
-      if (part.confirmedMessageId != null) _conflict();
+      if (part.confirmedMessageId != null || part.retryAt != null) _conflict();
       _replacePart(
         fileId,
         UploadPart(
@@ -323,6 +370,7 @@ final class SqliteUploadJournal implements UploadJournal {
       part.artifact.compression.index,
       part.temporaryMessageId,
       part.confirmedMessageId,
+      part.retryAt?.millisecondsSinceEpoch,
     ],
   );
 

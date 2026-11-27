@@ -102,6 +102,55 @@ void main() {
   );
 
   test(
+    'waits across restart and reuses the original artifact after rejection',
+    () async {
+      final staging = _Staging();
+      final wire = _Wire(() => journal)..rejectDispatch = true;
+      var now = DateTime.utc(2026, 11, 27);
+      Future<UploadResult> resume() =>
+          UploadCoordinator(journal, staging, wire, now: () => now).resume(_id);
+
+      expect(await resume(), UploadResult.waitingRetry);
+      final deadline = now.add(const Duration(seconds: 42));
+      expect(journal.readPart(_id, 1)!.retryAt, deadline);
+      final original = journal.readPart(_id, 1)!.artifact;
+
+      reopen();
+      now = deadline.subtract(const Duration(milliseconds: 1));
+      expect(await resume(), UploadResult.waitingRetry);
+      expect(wire.sends, [1]);
+      expect(staging.released, isEmpty);
+
+      now = deadline;
+      expect(await resume(), UploadResult.done);
+      expect(wire.sends, [1, 1, 2, 3]);
+      expect(wire.sentArtifacts.take(2), [original, original]);
+      expect(staging.built, [1, 2, 3]);
+      expect(journal.readPart(_id, 1)!.retryAt, isNull);
+    },
+  );
+
+  test(
+    'a claimed retry is ambiguous after a crash and cannot be claimed twice',
+    () async {
+      final staging = _Staging();
+      final wire = _Wire(() => journal)..rejectDispatch = true;
+      var now = DateTime.utc(2026, 11, 27);
+      Future<UploadResult> resume() =>
+          UploadCoordinator(journal, staging, wire, now: () => now).resume(_id);
+      expect(await resume(), UploadResult.waitingRetry);
+      final deadline = journal.readPart(_id, 1)!.retryAt!;
+      now = deadline;
+      expect(journal.claimRetry(_id, 1, deadline, now), isTrue);
+      expect(journal.claimRetry(_id, 1, deadline, now), isFalse);
+      reopen();
+      expect(await resume(), UploadResult.uncertain);
+      expect(wire.sends, [1]);
+      expect(wire.reconciledTemporaryIds, [null]);
+    },
+  );
+
+  test(
     'persists a temporary ID before confirmation and reuses it after restart',
     () async {
       final staging = _Staging();
@@ -318,6 +367,8 @@ final class _Wire implements UploadWire {
 
   final SqliteUploadJournal Function() journal;
   final sends = <int>[];
+  final sentArtifacts = <UploadArtifact>[];
+  bool rejectDispatch = false;
   final reconciledTemporaryIds = <int?>[];
   final remote = <int, UploadConfirmed>{};
   int? loseReceipt;
@@ -332,6 +383,11 @@ final class _Wire implements UploadWire {
       part.artifact,
     );
     sends.add(part.ordinal);
+    sentArtifacts.add(part.artifact);
+    if (rejectDispatch) {
+      rejectDispatch = false;
+      return const UploadDispatchRateLimited(Duration(seconds: 42));
+    }
     final evidence = UploadConfirmed((
       topic: plan.target,
       messageId: 100 + part.ordinal,

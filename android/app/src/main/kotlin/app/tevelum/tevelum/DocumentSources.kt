@@ -3,11 +3,14 @@ package app.tevelum.tevelum
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
+import java.io.File
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -33,14 +36,23 @@ internal class DocumentSources(
     private val worker = Executors.newSingleThreadExecutor()
     private val sources = mutableMapOf<String, Source>()
     private var picker: MethodChannel.Result? = null
+    private var exportPicker: Pair<MethodChannel.Result, List<String>>? = null
 
     init {
         channel.setMethodCallHandler(::handle)
     }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "cacheAvailableBytes") {
+            dispatch(result) { StatFs(activity.cacheDir.path).availableBytes }
+            return
+        }
+        if (call.method == "exportFiles") {
+            pickExport(call, result)
+            return
+        }
         if (call.method == "pickSources") {
-            if (picker != null) {
+            if (picker != null || exportPicker != null) {
                 result.error("busy", null, null)
                 return
             }
@@ -95,7 +107,90 @@ internal class DocumentSources(
         }
     }
 
+    private fun pickExport(call: MethodCall, result: MethodChannel.Result) {
+        if (picker != null || exportPicker != null) {
+            result.error("busy", null, null)
+            return
+        }
+        val raw = call.argument<List<*>>("paths")
+        if (raw.isNullOrEmpty() || raw.size > maxSources || raw.any { it !is String }) {
+            result.error("ioFailure", null, null)
+            return
+        }
+        val paths = raw.filterIsInstance<String>()
+        exportPicker = result to paths
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, exportRequestCode)
+        } catch (_: RuntimeException) {
+            exportPicker = null
+            result.error("ioFailure", null, null)
+        }
+    }
+
+    private fun exportFiles(tree: Uri, paths: List<String>): Boolean {
+        require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
+        val cache = activity.cacheDir.canonicalFile
+        val files = paths.map { path ->
+            val original = File(path)
+            val file = original.canonicalFile
+            val stage = file.parentFile ?: error("Missing stage")
+            require(file == original && file.isFile && stage.parentFile == cache)
+            require(stage.name.startsWith("tvl-stage-"))
+            file
+        }
+        val stage = files.first().parentFile
+        require(files.toSet().size == files.size && files.all { it.parentFile == stage })
+        val target = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree),
+        )
+        val resolver = activity.contentResolver
+        val created = mutableListOf<Uri>()
+        var finished = false
+        try {
+            val parent = if (files.size > 1) {
+                val manifest = files.last().name
+                require(Regex("^[0-9a-f]{32}[.]tvlm$").matches(manifest))
+                require(files.dropLast(1).all { it.name.startsWith(manifest.substringBefore('.') + "_") })
+                DocumentsContract.createDocument(
+                    resolver, target, DocumentsContract.Document.MIME_TYPE_DIR,
+                    "TVL-${manifest.substringBefore('.')}",
+                )?.also(created::add) ?: error("Cannot create export directory")
+            } else target
+            for (file in files) {
+                val document = DocumentsContract.createDocument(
+                    resolver, parent, "application/octet-stream", file.name,
+                )?.also(created::add) ?: error("Cannot create export document")
+                resolver.openOutputStream(document, "w")?.use { output ->
+                    file.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
+                    output.flush()
+                } ?: error("Cannot write export document")
+            }
+            finished = true
+            return true
+        } finally {
+            if (!finished) {
+                for (document in created.asReversed()) {
+                    runCatching { DocumentsContract.deleteDocument(resolver, document) }
+                }
+            }
+        }
+    }
+
     fun onResult(code: Int, outcome: Int, data: Intent?): Boolean {
+        if (code == exportRequestCode) {
+            val (result, paths) = exportPicker ?: return true
+            exportPicker = null
+            val tree = data?.data
+            if (outcome != Activity.RESULT_OK || tree == null) {
+                result.success(false)
+            } else {
+                dispatch(result) { exportFiles(tree, paths) }
+            }
+            return true
+        }
         if (code != requestCode) return false
         val result = picker ?: return true
         picker = null
@@ -158,6 +253,8 @@ internal class DocumentSources(
         channel.setMethodCallHandler(null)
         picker?.error("unavailable", null, null)
         picker = null
+        exportPicker?.first?.error("unavailable", null, null)
+        exportPicker = null
         worker.execute {
             for (source in sources.values) {
                 runCatching { source.input?.close() }
@@ -169,6 +266,7 @@ internal class DocumentSources(
 
     companion object {
         private const val requestCode = 6207
+        private const val exportRequestCode = 6208
         private const val maxChunk = 1024 * 1024
         private const val maxSources = 10000
     }

@@ -71,6 +71,7 @@ final class TvlCodec {
       do {
         final bytes = await input.read(
           min(TvlRecords.maxPlaintextBytes, remaining + 1),
+          reuse: true,
         );
         if (bytes.length > remaining) {
           throw const TvlException(
@@ -100,11 +101,7 @@ final class TvlCodec {
             compressed.length < bytes.length;
         final codec = useCompression ? TvlRecordCodec.zstd : TvlRecordCodec.raw;
         final body = useCompression ? compressed : bytes;
-        final payload = Uint8List(_payloadPrefix + body.length)
-          ..[0] = useCompression ? 1 : 0
-          ..setRange(_payloadPrefix, _payloadPrefix + body.length, body);
-        ByteData.sublistView(payload).setUint32(1, bytes.length, Endian.little);
-        final ciphertextLength = payload.length + _overhead;
+        final ciphertextLength = _payloadPrefix + body.length + _overhead;
         if (kind == TvlKind.fragment &&
             ciphertextLength + 4 > remainingContainer) {
           throw const TvlException(
@@ -120,9 +117,8 @@ final class TvlCodec {
         final tag = finalRecord ? TvlRecords.finalTag : TvlRecords.messageTag;
         final Uint8List record;
         try {
-          record = session.push(payload, ad, tag);
+          record = session.push(body, bytes.length, useCompression, ad, tag);
         } finally {
-          payload.fillRange(0, payload.length, 0);
           bytes.fillRange(0, bytes.length, 0);
         }
         onRecord?.call(codec);
@@ -286,6 +282,7 @@ final class _ByteReader {
   final StreamIterator<List<int>> _source;
   List<int> _chunk = const [];
   int _offset = 0;
+  Uint8List? _reusable;
 
   Future<bool> hasByte() async {
     while (_offset == _chunk.length) {
@@ -305,8 +302,14 @@ final class _ByteReader {
     return true;
   }
 
-  Future<Uint8List> read(int count, {bool exact = false}) async {
-    final bytes = Uint8List(count);
+  Future<Uint8List> read(
+    int count, {
+    bool exact = false,
+    bool reuse = false,
+  }) async {
+    final bytes = reuse
+        ? _reusable ??= Uint8List(TvlRecords.maxPlaintextBytes)
+        : Uint8List(count);
     var written = 0;
     while (written < count && await hasByte()) {
       final length = min(count - written, _chunk.length - _offset);
@@ -323,7 +326,11 @@ final class _ByteReader {
     return Uint8List.sublistView(bytes, 0, written);
   }
 
-  Future<void> cancel() => _source.cancel();
+  Future<void> cancel() {
+    final bytes = _reusable;
+    if (bytes != null) bytes.fillRange(0, bytes.length, 0);
+    return _source.cancel();
+  }
 }
 
 typedef _InitNative =
@@ -467,17 +474,28 @@ final class _SecretstreamSession {
     }
   }
 
-  Uint8List push(Uint8List payload, Uint8List ad, int tag) {
+  Uint8List push(
+    Uint8List body,
+    int originalLength,
+    bool compressed,
+    Uint8List ad,
+    int tag,
+  ) {
     _scratch.asTypedList(ad.length).setAll(0, ad);
-    final ciphertextLength = payload.length + TvlCodec._overhead;
-    _input.asTypedList(payload.length).setAll(0, payload);
+    const prefix = TvlCodec._payloadPrefix;
+    final payloadLength = prefix + body.length;
+    final ciphertextLength = payloadLength + TvlCodec._overhead;
     try {
+      final payload = _input.asTypedList(payloadLength)
+        ..[0] = compressed ? 1 : 0
+        ..setRange(prefix, payloadLength, body);
+      ByteData.sublistView(payload).setUint32(1, originalLength, Endian.little);
       if (native.push(
             _state,
             _output,
             nullptr,
             _input,
-            payload.length,
+            payloadLength,
             _scratch,
             ad.length,
             tag,
@@ -499,7 +517,7 @@ final class _SecretstreamSession {
       ).setUint32(0, ciphertextLength, Endian.little);
       return record;
     } finally {
-      native.clear(_input, payload.length);
+      native.clear(_input, payloadLength);
     }
   }
 

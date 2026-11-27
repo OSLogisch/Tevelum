@@ -52,12 +52,14 @@ final class UploadPart {
     this.artifact, {
     this.temporaryMessageId,
     this.confirmedMessageId,
+    this.retryAt,
   });
 
   final int ordinal;
   final UploadArtifact artifact;
   final int? temporaryMessageId;
   final int? confirmedMessageId;
+  final DateTime? retryAt;
 }
 
 typedef UploadCheckpoint = ({UploadPlan plan, int nextOrdinal});
@@ -69,6 +71,14 @@ abstract interface class UploadJournal {
 
   /// Returns false if a concurrent worker has already reserved the slot.
   bool writeIntent(String fileId, int ordinal, UploadArtifact artifact);
+
+  /// Records a deadline only after the current dispatch was definitively
+  /// rejected before TDLib accepted a message.
+  void deferRejectedDispatch(String fileId, int ordinal, DateTime retryAt);
+
+  /// Clears an expired deadline in the same transaction that claims a resend.
+  /// A crash after the claim leaves an ambiguous attempt, as for a new intent.
+  bool claimRetry(String fileId, int ordinal, DateTime retryAt, DateTime now);
 
   void recordTemporary(String fileId, int ordinal, int messageId);
   void confirm(String fileId, int ordinal, int messageId);
@@ -121,6 +131,12 @@ final class UploadConflict extends UploadEvidence {
   const UploadConflict();
 }
 
+/// The first dispatch was rejected before TDLib accepted a message.
+final class UploadDispatchRateLimited extends UploadEvidence {
+  const UploadDispatchRateLimited(this.delay);
+  final Duration delay;
+}
+
 abstract interface class UploadWire {
   /// Initiates one send, using exactly the artifact stored in the journal.
   Future<UploadEvidence> send(UploadPlan plan, UploadPart part);
@@ -133,16 +149,22 @@ abstract interface class UploadWire {
   Future<UploadEvidence> reconcile(UploadPlan plan, UploadPart part);
 }
 
-enum UploadResult { done, uncertain, needsSource, conflict, busy }
+enum UploadResult { done, uncertain, needsSource, conflict, busy, waitingRetry }
 
-/// Publishes an upload at most once per intent. When the wire cannot prove the
-/// outcome, the existing intent stays recoverable and is never sent again.
+/// Claims each dispatch durably. Only a proven rejection before acceptance
+/// allows another dispatch of the original immutable container.
 final class UploadCoordinator {
-  UploadCoordinator(this._journal, this._staging, this._wire);
+  UploadCoordinator(
+    this._journal,
+    this._staging,
+    this._wire, {
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
 
   final UploadJournal _journal;
   final UploadStaging _staging;
   final UploadWire _wire;
+  final DateTime Function() _now;
   bool _running = false;
 
   Future<UploadResult> resume(String fileId) async {
@@ -164,6 +186,7 @@ final class UploadCoordinator {
       if (ordinal > plan.manifestOrdinal) return UploadResult.done;
 
       var part = _journal.readPart(fileId, ordinal);
+      var dispatch = false;
       if (part == null) {
         final fragments = _journal.confirmedFragments(checkpoint);
         if (!verifiedSource) {
@@ -177,8 +200,28 @@ final class UploadCoordinator {
           return UploadResult.busy;
         }
         part = UploadPart(ordinal, artifact);
+        dispatch = true;
+      } else if (part.retryAt case final DateTime retryAt) {
+        final now = _now();
+        if (now.isBefore(retryAt)) return UploadResult.waitingRetry;
+        if (!_journal.claimRetry(fileId, ordinal, retryAt, now)) {
+          return UploadResult.busy;
+        }
+        part = _journal.readPart(fileId, ordinal)!;
+        dispatch = true;
+      }
 
+      if (dispatch) {
         final receipt = await _wire.send(plan, part);
+        if (receipt case UploadDispatchRateLimited(:final delay)) {
+          if (delay <= Duration.zero) return UploadResult.uncertain;
+          // Round up because the journal stores UTC milliseconds.
+          final retryAt = _now()
+              .add(delay)
+              .add(const Duration(microseconds: 999));
+          _journal.deferRejectedDispatch(fileId, ordinal, retryAt);
+          return UploadResult.waitingRetry;
+        }
         final result = _recordEvidence(plan, part, receipt);
         if (result != null) return result;
         part = _journal.readPart(fileId, ordinal)!;
@@ -204,6 +247,7 @@ final class UploadCoordinator {
   ) {
     switch (evidence) {
       case UploadUnknown():
+      case UploadDispatchRateLimited():
         return UploadResult.uncertain;
       case UploadConflict():
         return UploadResult.conflict;

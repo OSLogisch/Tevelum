@@ -40,6 +40,10 @@ final class TelegramWorkspace {
     DeviceSecretNamespace.telegramProfile,
     '00000000000000000000000000000000',
   );
+  static const _groupPointer = DeviceSecretId(
+    DeviceSecretNamespace.telegramProfile,
+    'ffffffffffffffffffffffffffffffff',
+  );
   static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
 
   final DeviceSecretStore _secrets;
@@ -71,6 +75,54 @@ final class TelegramWorkspace {
     );
   }
 
+  Future<StorageScope?> readGroup() async {
+    if (!liveApproved) return null;
+    final value = await _secrets.read(_groupPointer);
+    if (value == null) return null;
+    try {
+      if (value.length != 16) {
+        throw const TelegramProfileException(
+          TelegramProfileError.corruptRecord,
+        );
+      }
+      final bytes = ByteData.sublistView(value);
+      final accountId = bytes.getInt64(0, Endian.little);
+      final chatId = bytes.getInt64(8, Endian.little);
+      if (accountId <= 0 || chatId >= 0) {
+        throw const TelegramProfileException(
+          TelegramProfileError.corruptRecord,
+        );
+      }
+      return (accountId: accountId, chatId: chatId);
+    } finally {
+      value.fillRange(0, value.length, 0);
+    }
+  }
+
+  Future<void> selectGroup(StorageScope scope) async {
+    final active = storage;
+    if (active == null || auth.state.accountId != scope.accountId) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    final verified = await active.inspectGroup(scope);
+    if (verified.scope != scope || auth.state.accountId != scope.accountId) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    final raw = Uint8List(16);
+    ByteData.sublistView(raw)
+      ..setInt64(0, scope.accountId, Endian.little)
+      ..setInt64(8, scope.chatId, Endian.little);
+    try {
+      await _secrets.write(
+        _groupPointer,
+        raw,
+        access: DeviceSecretAccess.deviceBound,
+      );
+    } finally {
+      raw.fillRange(0, raw.length, 0);
+    }
+  }
+
   Future<String?> _selected() async {
     final raw = await _secrets.read(_pointer);
     if (raw == null) return null;
@@ -78,7 +130,8 @@ final class TelegramWorkspace {
       final id = ascii.decode(raw);
       if (id.length != 32 ||
           !_profileShape.hasMatch(id) ||
-          id == _pointer.scope) {
+          id == _pointer.scope ||
+          id == _groupPointer.scope) {
         throw const TelegramProfileException(
           TelegramProfileError.corruptRecord,
         );
@@ -113,7 +166,7 @@ final class TelegramWorkspace {
     if (id == null) {
       do {
         id = _profiles.newProfileId();
-      } while (id == _pointer.scope);
+      } while (id == _pointer.scope || id == _groupPointer.scope);
       final raw = Uint8List.fromList(ascii.encode(id));
       try {
         await _secrets.write(
@@ -139,6 +192,9 @@ final class TelegramWorkspace {
     final id = await _selected();
     if (id == null) return;
     await auth.removeLocalSession(id, forgetConfiguration: forgetConfiguration);
-    if (forgetConfiguration) await _secrets.delete(_pointer);
+    if (forgetConfiguration) {
+      await _secrets.delete(_groupPointer);
+      await _secrets.delete(_pointer);
+    }
   }
 }

@@ -17,17 +17,40 @@ typedef ProviderArchiveArtifacts = ({
 /// Private, verified staging for providers without an atomic commit. The
 /// caller owns the source leases and explicitly exports the returned files.
 final class ProviderArchive {
-  const ProviderArchive(this._archive, this._sodium, this._privateCache);
+  const ProviderArchive(
+    this._archive,
+    this._sodium,
+    this._privateCache, {
+    Future<int> Function()? availableBytes,
+  }) : _availableBytes = availableBytes;
 
   final TvlArchive _archive;
   final Sodium _sodium;
   final Directory _privateCache;
+  final Future<int> Function()? _availableBytes;
 
   Future<ProviderArchiveArtifacts> encrypt(
     SecureKey master,
     DocumentSource source, {
     int fragmentBytes = TvlArchive.defaultFragmentBytes,
   }) => _stage((stage) async {
+    final size = source.size;
+    final capacity = TvlArchive.fragmentCapacity(fragmentBytes);
+    if (size < 0) {
+      throw const TvlException(
+        TvlErrorCode.invalidFormat,
+        'Invalid source size',
+      );
+    }
+    final parts = size == 0 ? 1 : (size - 1) ~/ capacity + 1;
+    if (parts > TvlHeader.maxFragments) {
+      throw const TvlException(
+        TvlErrorCode.limitExceeded,
+        'Too many fragments',
+      );
+    }
+    final records = size ~/ TvlRecords.maxPlaintextBytes + parts;
+    await _checkSpace(size, 26 * records + 56 * parts + 1024 * parts + 4096);
     final files = <File>[];
     final manifest = await _archive.encrypt(
       masterKey: master,
@@ -65,6 +88,7 @@ final class ProviderArchive {
       provider.read('manifest'),
       master,
     );
+    await _checkSpace(manifest.size, 0);
     final index = await provider.index(manifest, inputs.keys.skip(1));
     final file = _file(stage, manifest.name);
     await file.create(exclusive: true);
@@ -82,6 +106,13 @@ final class ProviderArchive {
     }
     return (directory: stage, files: [file], manifest: manifest);
   });
+
+  Future<void> _checkSpace(int contents, int overhead) async {
+    final available = await _availableBytes?.call();
+    if (available != null && contents > available - overhead) {
+      throw const ProviderSpaceException();
+    }
+  }
 
   Future<ProviderArchiveArtifacts> _stage(
     Future<ProviderArchiveArtifacts> Function(Directory) operation,
@@ -112,6 +143,10 @@ final class ProviderArchive {
       await output.close();
     }
   }
+}
+
+final class ProviderSpaceException implements Exception {
+  const ProviderSpaceException();
 }
 
 final class _ProviderInput implements LocalArchiveInput {
