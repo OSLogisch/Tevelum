@@ -7,6 +7,7 @@ import '../../adapters/sqlite/catalog_repository.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import 'local_file_actions.dart';
+import 'vault_password_dialog.dart';
 
 class LocalCatalogView extends StatefulWidget {
   const LocalCatalogView({super.key, required this.vault});

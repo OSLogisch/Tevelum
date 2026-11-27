@@ -51,4 +51,20 @@ void main() {
       }
     },
   );
+  test(
+    'preflights the private cache and exports only on explicit request',
+    () async {
+      const picker = NativeDocumentSources();
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return call.method == 'cacheAvailableBytes' ? 123456 : false;
+      });
+      expect(await picker.availableCacheBytes(), 123456);
+      expect(calls.single.method, 'cacheAvailableBytes');
+      expect(await picker.export(['/tmp/staged.tvlm']), isFalse);
+      expect(calls.last.method, 'exportFiles');
+      expect(calls.last.arguments['paths'], ['/tmp/staged.tvlm']);
+    },
+  );
 }

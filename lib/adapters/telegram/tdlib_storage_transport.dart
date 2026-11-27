@@ -513,6 +513,13 @@ final class TdlibStorageTransport implements StorageTransport {
             pending,
             watch.forId(pending.temporaryMessageId),
           );
+        } on TdlibRequestError catch (error) {
+          if (error.code == 429) {
+            throw StorageTransportException.sendRateLimited(
+              retryAfter: error.retryAfter,
+            );
+          }
+          rethrow;
         } on TimeoutException {
           throw const StorageTransportException(
             StorageTransportProblem.outcomeUnknown,

@@ -288,6 +288,22 @@ void main() {
     },
   );
 
+  test('marks a correlated sendMessage rate limit as a rejection', () async {
+    wire.responders['sendMessage'] = (_) => {
+      '@type': 'error',
+      'code': 429,
+      'message': 'FLOOD_WAIT_44',
+    };
+    await expectLater(
+      transport.sendDocument(_topic, await _staged()),
+      throwsA(
+        isA<StorageTransportException>()
+            .having((e) => e.rejectedBeforeAcceptance, 'rejected', isTrue)
+            .having((e) => e.retryAfter, 'wait', const Duration(seconds: 44)),
+      ),
+    );
+  });
+
   test(
     'reconnects to a temporary ID and sanitizes an asynchronous rate limit',
     () async {
@@ -314,6 +330,11 @@ void main() {
                 (error) => error.retryAfter,
                 'retry',
                 const Duration(seconds: 44),
+              )
+              .having(
+                (error) => error.rejectedBeforeAcceptance,
+                'rejected',
+                isFalse,
               ),
         ),
       );

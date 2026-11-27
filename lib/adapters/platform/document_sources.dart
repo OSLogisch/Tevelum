@@ -17,6 +17,25 @@ final class NativeDocumentSources {
 
   static const _channel = MethodChannel('app.tevelum/document_sources');
 
+  Future<int> availableCacheBytes() async {
+    final bytes = await _channel.invokeMethod<int>(
+      'cacheAvailableBytes',
+      const {},
+    );
+    if (bytes == null || bytes < 0) {
+      throw const TvlException(
+        TvlErrorCode.ioFailure,
+        'Cache capacity unavailable',
+      );
+    }
+    return bytes;
+  }
+
+  /// Exports already verified files through the user's native picker.
+  Future<bool> export(List<String> paths) async =>
+      await _channel.invokeMethod<bool>('exportFiles', {'paths': paths}) ??
+      false;
+
   Future<List<DocumentSource>> pick({required bool multiple}) async {
     final response = await _channel.invokeListMethod<Object?>('pickSources', {
       'multiple': multiple,

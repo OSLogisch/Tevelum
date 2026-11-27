@@ -4,6 +4,7 @@ import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import 'storage_group_dialog.dart';
+import 'storage_topics_dialog.dart';
 
 class TelegramSettings extends StatefulWidget {
   const TelegramSettings({super.key, required this.workspace});
@@ -33,7 +34,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   Future<void> _refreshProfile() async {
     try {
       final configured = await widget.workspace?.hasProfile() ?? false;
-      if (mounted) setState(() => _configured = configured);
+      final group = await widget.workspace?.readGroup();
+      if (mounted) {
+        setState(() {
+          _configured = configured;
+          _scope = group;
+        });
+      }
     } on Object {
       if (mounted)
         setState(() => _error = 'Das Telegram-Profil ist nicht zugänglich.');
@@ -96,7 +103,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     final storage = workspace.storage;
     if (storage == null) return;
     final scope = await showStorageGroups(context, storage);
-    if (scope != null && mounted) setState(() => _scope = scope);
+    if (scope != null && mounted) {
+      await _run(() => workspace.selectGroup(scope));
+    }
   }
 
   @override
@@ -153,6 +162,17 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                         ? 'Andere Speichergruppe auswählen'
                         : 'Speichergruppe auswählen',
                   ),
+                ),
+              if (state.onlineReady && _scope?.accountId == state.accountId)
+                OutlinedButton(
+                  onPressed: _working
+                      ? null
+                      : () {
+                          final active = workspace.storage;
+                          if (active != null)
+                            showStorageTopics(context, active, _scope!);
+                        },
+                  child: const Text('Themen der Speichergruppe'),
                 ),
             ] else if (step == TelegramAuthStep.phone ||
                 step == TelegramAuthStep.code ||

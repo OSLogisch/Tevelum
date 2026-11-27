@@ -210,6 +210,22 @@ void main() {
     expect(transport.sends, 0);
   });
 
+  test('only a definitive dispatch rejection becomes retry evidence', () async {
+    transport.sendResult = () async =>
+        throw const StorageTransportException.sendRateLimited(
+          retryAfter: Duration(seconds: 42),
+        );
+    expect(
+      await wire.send(_plan, UploadPart(1, artifact)),
+      isA<UploadDispatchRateLimited>().having(
+        (e) => e.delay,
+        'delay',
+        const Duration(seconds: 42),
+      ),
+    );
+    expect(transport.sends, 1);
+  });
+
   test(
     'rate limit keeps its delay and never triggers an internal retry',
     () async {

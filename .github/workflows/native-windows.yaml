@@ -2,6 +2,10 @@ name: Native Windows x64 package
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/native-windows.yaml
 
 permissions:
   contents: read

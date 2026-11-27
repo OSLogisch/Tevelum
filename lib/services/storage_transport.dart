@@ -122,10 +122,17 @@ enum StorageTransportProblem {
 }
 
 final class StorageTransportException implements Exception {
-  const StorageTransportException(this.problem, {this.retryAfter});
+  const StorageTransportException(this.problem, {this.retryAfter})
+    : rejectedBeforeAcceptance = false;
+
+  /// A correlated response rejected the dispatch before accepting a message.
+  const StorageTransportException.sendRateLimited({this.retryAfter})
+    : problem = StorageTransportProblem.rateLimited,
+      rejectedBeforeAcceptance = true;
 
   final StorageTransportProblem problem;
   final Duration? retryAfter;
+  final bool rejectedBeforeAcceptance;
 
   @override
   String toString() => 'Storage transport: ${problem.name}';

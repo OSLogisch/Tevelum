@@ -12,7 +12,7 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   private let worker = DispatchQueue(label: "app.tevelum.document-sources")
   // Access sources only on worker; the picker is owned by the main thread.
   private var sources: [String: DocumentReadLease] = [:]
-  private var pickerResult: FlutterResult?
+  private var pickerRequest: DocumentPickerRequest?
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let arguments = call.arguments as? [String: Any] ?? [:]
@@ -20,6 +20,20 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     case "pickSources":
       let multiple = arguments["multiple"] as? Bool ?? false
       DispatchQueue.main.async { self.pick(multiple: multiple, result: result) }
+    case "exportFiles":
+      let paths = arguments["paths"] as? [String] ?? []
+      DispatchQueue.main.async { self.export(paths: paths, result: result) }
+    case "cacheAvailableBytes":
+      dispatch(result) {
+        let cache = try FileManager.default.url(
+          for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false
+        )
+        let values = try cache.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        guard let free = values.volumeAvailableCapacity, free >= 0 else {
+          throw DocumentSourceFailure.ioFailure
+        }
+        return free
+      }
     case "read", "rewind", "close":
       dispatch(result) {
         guard let token = arguments["token"] as? String,
@@ -44,33 +58,133 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   }
 
   private func pick(multiple: Bool, result: @escaping FlutterResult) {
-    guard pickerResult == nil else {
-      result(FlutterError(code: "busy", message: nil, details: nil))
-      return
-    }
-    guard let presenter = foregroundPresenter() else {
-      result(FlutterError(code: "unavailable", message: nil, details: nil))
-      return
-    }
+    guard let request = beginPicker(result) else { return }
     let picker: UIDocumentPickerViewController
     if #available(iOS 14.0, *) {
       picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
     } else {
       picker = UIDocumentPickerViewController(documentTypes: ["public.item"], in: .open)
     }
-    pickerResult = result
-    picker.delegate = self
     picker.allowsMultipleSelection = multiple
+    present(picker, request: request)
+  }
+
+  private func export(paths: [String], result: @escaping FlutterResult) {
+    guard !paths.isEmpty, paths.count <= Self.maxSources else {
+      result(FlutterError(code: "limitExceeded", message: nil, details: nil))
+      return
+    }
+    guard let request = beginPicker(result, exportCount: paths.count) else { return }
+    worker.async {
+      let staged = Result { try Self.exportURLs(paths) }
+      DispatchQueue.main.async {
+        switch staged {
+        case .failure:
+          self.finish(request, value: self.ioFailure())
+        case .success(let urls):
+          let picker: UIDocumentPickerViewController
+          if #available(iOS 14.0, *) {
+            picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+          } else {
+            picker = UIDocumentPickerViewController(urls: urls, in: .exportToService)
+          }
+          self.present(picker, request: request)
+        }
+      }
+    }
+  }
+
+  private func beginPicker(
+    _ result: @escaping FlutterResult, exportCount: Int? = nil
+  ) -> DocumentPickerRequest? {
+    guard pickerRequest == nil else {
+      result(FlutterError(code: "busy", message: nil, details: nil))
+      return nil
+    }
+    let request = DocumentPickerRequest(result: result, exportCount: exportCount)
+    pickerRequest = request
+    return request
+  }
+
+  private func present(_ picker: UIDocumentPickerViewController, request: DocumentPickerRequest) {
+    guard let presenter = foregroundPresenter() else {
+      finish(request, value: FlutterError(code: "unavailable", message: nil, details: nil))
+      return
+    }
+    request.controller = picker
+    picker.delegate = self
     presenter.present(picker, animated: true)
+  }
+
+  private func finish(_ request: DocumentPickerRequest, value: Any?) {
+    pickerRequest = nil
+    request.result(value)
+  }
+
+  /// Rebuild canonical paths from the system-provided cache location. Only
+  /// regular files one level below a single private TVL stage are exportable.
+  private static func exportURLs(_ paths: [String]) throws -> [URL] {
+    guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    else { throw DocumentSourceFailure.ioFailure }
+    let canonicalCache = cache.resolvingSymlinksInPath().standardizedFileURL
+    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    var stageName: String?
+    var stageFD: Int32 = -1
+    defer { if stageFD >= 0 { Darwin.close(stageFD) } }
+    var seen = Set<String>()
+    return try paths.map { path in
+      let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+      guard path.hasPrefix("/"), !path.utf8.contains(0), parts.count >= 4,
+            parts.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+      else { throw DocumentSourceFailure.ioFailure }
+      let file = String(parts[parts.count - 1])
+      let stage = String(parts[parts.count - 2])
+      let parentPath = parts.dropLast(2).joined(separator: "/")
+      guard parentPath == cache.path || parentPath == canonicalCache.path,
+            stage.hasPrefix("tvl-stage-"), stage.count > "tvl-stage-".count,
+            seen.insert(file).inserted
+      else { throw DocumentSourceFailure.ioFailure }
+
+      if let stageName {
+        guard stage == stageName else { throw DocumentSourceFailure.ioFailure }
+      } else {
+        let stagePath = "\(canonicalCache.path)/\(stage)"
+        stageFD = stagePath.withCString { Darwin.open($0, flags) }
+        guard stageFD >= 0 else { throw DocumentSourceFailure.ioFailure }
+        stageName = stage
+      }
+
+      var info = stat()
+      let status = file.withCString { fstatat(stageFD, $0, &info, AT_SYMLINK_NOFOLLOW) }
+      guard status == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+            info.st_nlink == 1
+      else { throw DocumentSourceFailure.ioFailure }
+      return canonicalCache.appendingPathComponent(stage, isDirectory: true)
+        .appendingPathComponent(file, isDirectory: false)
+    }
+  }
+
+  private func ioFailure() -> FlutterError {
+    FlutterError(code: "ioFailure", message: nil, details: nil)
   }
 
   func documentPicker(
     _ controller: UIDocumentPickerViewController,
     didPickDocumentsAt urls: [URL]
   ) {
-    guard let result = pickerResult else { return }
-    pickerResult = nil
-    dispatch(result) {
+    guard let request = pickerRequest, request.controller === controller else { return }
+    if let count = request.exportCount {
+      // The picker copies the files. An incomplete callback does not authorize
+      // deleting the staged originals, even if a provider copied some files.
+      if urls.count == count {
+        finish(request, value: true)
+      } else {
+        finish(request, value: ioFailure())
+      }
+      return
+    }
+    pickerRequest = nil
+    dispatch(request.result) {
       guard urls.count <= Self.maxSources else { throw DocumentSourceFailure.limitExceeded }
       var seen = Set<URL>()
       let unique = urls.filter { seen.insert($0).inserted }
@@ -89,9 +203,12 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    let result = pickerResult
-    pickerResult = nil
-    result?([])
+    guard let request = pickerRequest, request.controller === controller else { return }
+    if request.exportCount != nil {
+      finish(request, value: false)
+    } else {
+      finish(request, value: [String]())
+    }
   }
 
   private func foregroundPresenter() -> UIViewController? {
@@ -121,6 +238,17 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
       }
       DispatchQueue.main.async { result(value) }
     }
+  }
+}
+
+private final class DocumentPickerRequest {
+  let result: FlutterResult
+  let exportCount: Int?
+  weak var controller: UIDocumentPickerViewController?
+
+  init(result: @escaping FlutterResult, exportCount: Int?) {
+    self.result = result
+    self.exportCount = exportCount
   }
 }
 
