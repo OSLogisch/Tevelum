@@ -16,6 +16,7 @@ import '../../services/storage_transport.dart';
 import '../../services/telegram_upload_jobs.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
+import 'backup_dialog.dart';
 
 Future<void> showTopicFiles(
   BuildContext context,
@@ -319,6 +320,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
+              if (widget.topic.name == '_backend' && widget.vault != null)
+                OutlinedButton(
+                  onPressed: _busy
+                      ? null
+                      : () => showTopicBackups(
+                          context,
+                          widget.storage,
+                          widget.topic,
+                          widget.vault!,
+                        ),
+                  child: const Text('Ordner-Backups öffnen'),
+                ),
               if (_canUpload)
                 FilledButton.icon(
                   onPressed: _busy ? null : () => _upload(resume: _job),

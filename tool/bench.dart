@@ -11,15 +11,22 @@ import 'package:sodium/sodium_sumo.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 Future<void> main(List<String> args) async {
-  if (args.length > 2) {
+  if (args.length > 3) {
     stderr.writeln(
-      'Usage: dart run tool/bench.dart [MiB (default 1024)] [runs (default 3)]',
+      'Usage: dart run tool/bench.dart [MiB (default 1024)] [runs (default 3)] [compressible|pseudorandom]',
     );
     exitCode = 64;
     return;
   }
   final mib = args.isEmpty ? 1024 : int.tryParse(args.first);
-  final runs = args.length < 2 ? 3 : int.tryParse(args.last);
+  final runs = args.length < 2 ? 3 : int.tryParse(args[1]);
+  final filter = args.length == 3 ? args[2] : null;
+  const inputs = ['compressible', 'pseudorandom'];
+  if (filter != null && !inputs.contains(filter)) {
+    stderr.writeln('Unknown input distribution.');
+    exitCode = 64;
+    return;
+  }
   if (mib == null ||
       runs == null ||
       mib < 1 ||
@@ -55,7 +62,9 @@ Future<void> main(List<String> args) async {
     }),
   );
   try {
-    for (final kind in ['compressible', 'pseudorandom']) {
+    for (final kind in inputs.where(
+      (value) => filter == null || value == filter,
+    )) {
       if (kind == 'pseudorandom') {
         final random = Random(17);
         for (var i = 0; i < block.length; i++) {

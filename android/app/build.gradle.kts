@@ -27,6 +27,11 @@ android {
         versionName = flutter.versionName
     }
 
+    // The native recipe strips these before verifying their ELF hashes.
+    packaging.jniLibs.keepDebugSymbols.addAll(
+        listOf("**/libtdjson.so", "**/libsodium.so", "**/libzstd.so", "**/libsqlite3.so")
+    )
+
     sourceSets.getByName("main").jniLibs.srcDir(
         rootProject.file("../build/native/android/jniLibs")
     )
