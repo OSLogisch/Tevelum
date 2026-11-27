@@ -14,6 +14,7 @@ enum TransferPhase {
   transferring,
   verified,
   done,
+  paused,
   waiting,
   failed,
   cancelled,

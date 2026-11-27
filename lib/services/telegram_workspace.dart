@@ -181,6 +181,13 @@ final class TelegramWorkspace {
     }
   }
 
+  Future<void> forgetBackupTopic(StorageTopicRef topic) async {
+    if (await readBackupTopic() != topic) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    await _secrets.delete(_backupPointer);
+  }
+
   Future<String?> _selected() async {
     final raw = await _secrets.read(_pointer);
     if (raw == null) return null;

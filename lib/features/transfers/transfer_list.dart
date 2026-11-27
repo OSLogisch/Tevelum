@@ -47,6 +47,7 @@ class TransferList extends StatelessWidget {
       TransferPhase.transferring => 'Läuft',
       TransferPhase.verified => 'Verifiziert und zum Export bereit',
       TransferPhase.done => 'Abgeschlossen',
+      TransferPhase.paused => 'Pausiert',
       TransferPhase.waiting => 'Wartet auf Fortsetzung',
       TransferPhase.failed => 'Fehlgeschlagen',
       TransferPhase.cancelled => 'Abgebrochen',
@@ -62,6 +63,7 @@ class TransferList extends StatelessWidget {
     TransferPhase.transferring => Icons.sync,
     TransferPhase.done || TransferPhase.verified => Icons.check_circle_outline,
     TransferPhase.waiting => Icons.schedule_outlined,
+    TransferPhase.paused => Icons.pause_circle_outline,
     TransferPhase.failed => Icons.error_outline,
     TransferPhase.cancelled => Icons.cancel_outlined,
   };
