@@ -19,7 +19,7 @@ enum _Action { history, save, load }
 
 enum _Remote { list, inspect, download, release, send }
 
-typedef _Request = (SendPort, _Remote, int?, String?);
+typedef _Request = (SendPort, _Remote, int?, String?, int?);
 typedef _Input = ({
   SendPort events,
   String root,
@@ -129,13 +129,17 @@ final class TelegramBackupJobs {
   }
 
   Future<void> _serve(_Request request) async {
-    final (reply, action, id, path) = request;
+    final (reply, action, id, path, maxBytes) = request;
     try {
       final ref = (topic: _topic, messageId: id ?? 0);
       final Object? result = switch (action) {
         _Remote.list => await _storage.listDocuments(_topic, cursor: id),
         _Remote.inspect => await _storage.inspectDocument(ref),
-        _Remote.download => (await _storage.downloadDocument(ref)).path,
+        _Remote.download => (await downloadStorageDocument(
+          _storage,
+          ref,
+          maxBytes: maxBytes!,
+        )).path,
         _Remote.release => await _release(ref),
         _Remote.send => await (await _storage.sendDocument(
           _topic,
@@ -258,7 +262,8 @@ final class TelegramBackupJobs {
   );
 }
 
-final class _WorkerStorage implements StorageTransport {
+final class _WorkerStorage
+    implements StorageTransport, BoundedStorageDownloads {
   const _WorkerStorage(this._events, this._topic);
 
   final SendPort _events;
@@ -270,10 +275,15 @@ final class _WorkerStorage implements StorageTransport {
     }
   }
 
-  Future<T> _request<T>(_Remote action, {int? id, String? path}) async {
+  Future<T> _request<T>(
+    _Remote action, {
+    int? id,
+    String? path,
+    int? maxBytes,
+  }) async {
     final receive = ReceivePort();
     try {
-      final _Request request = (receive.sendPort, action, id, path);
+      final _Request request = (receive.sendPort, action, id, path, maxBytes);
       _events.send(request);
       final result = await receive.first;
       if (result is Exception) throw result;
@@ -307,9 +317,26 @@ final class _WorkerStorage implements StorageTransport {
   Future<File> downloadDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
+  }) => downloadDocumentBounded(
+    ref,
+    maxBytes: TvlHeader.maxFragmentBytes,
+    includeNonstandardName: includeNonstandardName,
+  );
+
+  @override
+  Future<File> downloadDocumentBounded(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
   }) async {
     _check(ref.topic);
-    return File(await _request<String>(_Remote.download, id: ref.messageId));
+    return File(
+      await _request<String>(
+        _Remote.download,
+        id: ref.messageId,
+        maxBytes: maxBytes,
+      ),
+    );
   }
 
   @override

@@ -27,7 +27,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - run: dart pub get --enforce-lockfile
         working-directory: packages/tvl_core
-      - run: dart format --output=none --set-exit-if-changed lib test packages tool
+      - run: dart format --output=none --set-exit-if-changed lib test integration_test packages tool
       - run: flutter analyze
       - run: flutter test
       - name: Test TVL core

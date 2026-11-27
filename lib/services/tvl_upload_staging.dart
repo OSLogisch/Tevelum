@@ -3,67 +3,70 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
 import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/platform/document_sources.dart';
 import 'local_archive_inputs.dart';
 import 'storage_transport.dart';
 import 'upload_coordinator.dart';
 
 /// TVL staging for a worker with exclusive ownership of one private scratch
 /// root. The supplied vault key is borrowed. Call [close] in the worker's
-/// finally block. This implementation accepts native regular-file paths.
+/// finally block. A selected [DocumentSource] is borrowed from the caller,
+/// which owns its provider lease and must close it separately. Provider leases
+/// are process-local. Resume with a new staging instance and an explicitly
+/// reselected document after process exit.
 final class TvlUploadStaging implements UploadStaging {
   TvlUploadStaging(
     this._sodium,
     this._codec,
     this._masterKey,
-    Directory scratch,
-  ) : _scratch = scratch.absolute;
+    Directory scratch, {
+    DocumentSource? documentSource,
+  }) : _scratch = scratch.absolute,
+       _documentSource = documentSource;
 
   final Sodium _sodium;
   final TvlCodec _codec;
   final SecureKey _masterKey;
   final Directory _scratch;
+  final DocumentSource? _documentSource;
+
+  static const _documentPrefix = 'document:';
+
+  static bool isDocumentReference(String reference) =>
+      reference.startsWith(_documentPrefix);
 
   GenericHashConsumer? _content;
+  LocalArchiveInput? _reader;
+  String? _recentDocumentPlan;
   String? _verifiedId;
   int _nextOrdinal = 1;
   bool _compress = false;
 
   Future<UploadPlan> createPlan({
-    required String sourcePath,
+    String? sourcePath,
     required StorageTopicRef target,
     required int effectiveFragmentBytes,
     TvlCompressionMode compressionMode = TvlCompressionMode.auto,
   }) => _io(() async {
-    final file = File(sourcePath).absolute;
-    TvlManifest.checkName(_name(file.path));
-    final initial = await _metadata(file);
+    final source = sourcePath == null
+        ? _selectedDocument()
+        : _FileUploadSource(File(sourcePath).absolute);
+    TvlManifest.checkName(source.name);
+    final initial = await source.metadata();
     final capacity = TvlArchive.fragmentCapacity(effectiveFragmentBytes);
     final count = initial.size == 0 ? 1 : (initial.size - 1) ~/ capacity + 1;
     if (count > TvlHeader.maxFragments) throw _limit;
-    final input = await file.open();
-    final digest = _hash();
-    late String fingerprint;
-    try {
-      await for (final bytes in _read(input, initial.size)) {
-        digest.add(bytes);
-      }
-      if ((await input.read(1)).isNotEmpty ||
-          await _metadata(file) != initial) {
-        throw _changed;
-      }
-    } finally {
-      try {
-        fingerprint = LocalArchiveInputs.hex(await digest.close());
-      } finally {
-        await input.close();
-      }
-    }
+    final fingerprint = await _fingerprint(source, initial);
+    final fileId = LocalArchiveInputs.hex(_sodium.randombytes.buf(16));
+    if (sourcePath == null) _recentDocumentPlan = fileId;
     return UploadPlan(
-      fileId: LocalArchiveInputs.hex(_sodium.randombytes.buf(16)),
-      sourceRef: file.path,
+      fileId: fileId,
+      sourceRef: source.reference,
       sourceFingerprint: fingerprint,
       target: target,
       fragmentCount: count,
@@ -74,66 +77,114 @@ final class TvlUploadStaging implements UploadStaging {
     );
   });
 
+  Future<String> _fingerprint(
+    _UploadSource source,
+    _UploadMetadata initial,
+  ) async {
+    final input = await source.open();
+    final digest = _hash();
+    late String fingerprint;
+    try {
+      await for (final bytes in _read(input, initial.size)) {
+        digest.add(bytes);
+      }
+      if ((await input.read(1)).isNotEmpty ||
+          await source.metadata() != initial) {
+        throw _changed;
+      }
+    } finally {
+      try {
+        fingerprint = LocalArchiveInputs.hex(await digest.close());
+      } finally {
+        await input.close();
+      }
+    }
+    return fingerprint;
+  }
+
   @override
   Future<bool> verifySource(
     UploadPlan plan,
     Iterable<UploadPart> confirmedFragments,
   ) async {
     await close();
-    final source = File(plan.sourceRef);
     final whole = _hash();
+    LocalArchiveInput? input;
     var keep = false;
     try {
-      await _checkSource(source, plan);
-      final input = await source.open();
-      try {
-        _compress = switch (plan.compressionMode) {
-          TvlCompressionMode.off => false,
-          TvlCompressionMode.on => true,
-          TvlCompressionMode.auto => TvlArchive(
-            _sodium,
-            _codec,
-          ).shouldCompressAutomatically(await input.read(64 * 1024)),
-        };
-        await input.setPosition(0);
-        var ordinal = 1;
-        for (final part in confirmedFragments) {
-          final expected = _plainBytes(plan, ordinal);
-          if (part.ordinal != ordinal ||
-              part.artifact.plaintextBytes != expected ||
-              part.confirmedMessageId == null) {
-            throw _changed;
-          }
-          final digest = _hash();
-          late String actual;
-          try {
-            await for (final bytes in _read(input, expected)) {
-              whole.add(bytes);
-              digest.add(bytes);
-            }
-          } finally {
-            actual = LocalArchiveInputs.hex(await digest.close());
-          }
-          if (actual != part.artifact.plaintextHash) throw _changed;
-          ordinal++;
-        }
-        await _checkSource(source, plan);
-        _nextOrdinal = ordinal;
-        _verifiedId = plan.fileId;
-        _content = whole;
-        keep = true;
-        return true;
-      } finally {
-        await input.close();
+      final source = _resolve(plan.sourceRef);
+      final metadata = await _checkSource(source, plan);
+      // A newly selected provider file may have the same display name and
+      // size as the original. On reselect, require its whole-file fingerprint
+      // before staging any additional fragment.
+      if (isDocumentReference(plan.sourceRef) &&
+          _recentDocumentPlan != plan.fileId &&
+          await _fingerprint(source, metadata) != plan.sourceFingerprint) {
+        return false;
       }
+      input = await source.open();
+      _compress = switch (plan.compressionMode) {
+        TvlCompressionMode.off => false,
+        TvlCompressionMode.on => true,
+        TvlCompressionMode.auto => TvlArchive(
+          _sodium,
+          _codec,
+        ).shouldCompressAutomatically(await _probe(input, metadata.size)),
+      };
+      if (plan.compressionMode == TvlCompressionMode.auto &&
+          metadata.size > 0) {
+        await input.rewind();
+      }
+      var ordinal = 1;
+      for (final part in confirmedFragments) {
+        final expected = _plainBytes(plan, ordinal);
+        if (part.ordinal != ordinal ||
+            part.artifact.plaintextBytes != expected ||
+            part.confirmedMessageId == null) {
+          throw _changed;
+        }
+        final digest = _hash();
+        late String actual;
+        try {
+          await for (final bytes in _read(input, expected)) {
+            whole.add(bytes);
+            digest.add(bytes);
+          }
+        } finally {
+          actual = LocalArchiveInputs.hex(await digest.close());
+        }
+        if (actual != part.artifact.plaintextHash) throw _changed;
+        ordinal++;
+      }
+      await _checkSource(source, plan);
+      _nextOrdinal = ordinal;
+      _verifiedId = plan.fileId;
+      _content = whole;
+      _reader = input;
+      keep = true;
+      return true;
     } on FileSystemException {
       return false;
     } on TvlException catch (error) {
       if (error.code == TvlErrorCode.conflict) return false;
       rethrow;
     } finally {
-      if (!keep) await whole.close();
+      if (!keep) {
+        try {
+          await whole.close();
+        } finally {
+          await input?.close();
+        }
+      }
     }
+  }
+
+  static Future<Uint8List> _probe(LocalArchiveInput input, int size) async {
+    final probe = BytesBuilder();
+    await for (final bytes in _read(input, min(size, 64 * 1024))) {
+      probe.add(bytes);
+    }
+    return probe.takeBytes();
   }
 
   @override
@@ -145,44 +196,42 @@ final class TvlUploadStaging implements UploadStaging {
     if (_verifiedId != plan.fileId || ordinal != _nextOrdinal) {
       throw StateError('Verify the upload source before staging');
     }
-    final source = File(plan.sourceRef);
+    final source = _resolve(plan.sourceRef);
+    final input = _reader!;
     await _checkSource(source, plan);
     final file = await _findOrCreateStage(plan, ordinal);
     final UploadArtifact artifact;
     if (ordinal == plan.manifestOrdinal) {
+      if ((await input.read(1)).isNotEmpty) throw _changed;
       final digest = LocalArchiveInputs.hex(await _finishContent());
       if (digest != plan.sourceFingerprint) throw _changed;
       artifact = await _stageManifest(file, plan, confirmedFragments);
     } else {
-      final input = await source.open();
-      try {
-        final capacity = TvlArchive.fragmentCapacity(plan.fragmentBytes);
-        await input.setPosition((ordinal - 1) * capacity);
-        final size = _plainBytes(plan, ordinal);
-        final plaintext = _read(input, size).map((bytes) {
-          _content!.add(bytes);
-          return bytes;
-        });
-        if (await _type(file.path) == FileSystemEntityType.file) {
-          final digest = _hash();
-          late String expected;
-          try {
-            await for (final bytes in plaintext) {
-              digest.add(bytes);
-            }
-          } finally {
-            expected = LocalArchiveInputs.hex(await digest.close());
+      final size = _plainBytes(plan, ordinal);
+      final plaintext =
+          _read(input, size, expectEof: ordinal == plan.fragmentCount).map((
+            bytes,
+          ) {
+            _content!.add(bytes);
+            return bytes;
+          });
+      if (await _type(file.path) == FileSystemEntityType.file) {
+        final digest = _hash();
+        late String expected;
+        try {
+          await for (final bytes in plaintext) {
+            digest.add(bytes);
           }
-          artifact = await _inspect(file, plan, ordinal, size);
-          if (artifact.plaintextHash != expected ||
-              artifact.plaintextBytes != size) {
-            throw _changed;
-          }
-        } else {
-          artifact = await _encode(file, plan, ordinal, plaintext, size);
+        } finally {
+          expected = LocalArchiveInputs.hex(await digest.close());
         }
-      } finally {
-        await input.close();
+        artifact = await _inspect(file, plan, ordinal, size);
+        if (artifact.plaintextHash != expected ||
+            artifact.plaintextBytes != size) {
+          throw _changed;
+        }
+      } else {
+        artifact = await _encode(file, plan, ordinal, plaintext, size);
       }
       await _checkSource(source, plan);
     }
@@ -216,7 +265,13 @@ final class TvlUploadStaging implements UploadStaging {
 
   Future<void> close() async {
     _verifiedId = null;
-    if (_content != null) await _finishContent();
+    final reader = _reader;
+    _reader = null;
+    try {
+      if (_content != null) await _finishContent();
+    } finally {
+      await reader?.close();
+    }
   }
 
   Future<UploadArtifact> _stageManifest(
@@ -295,11 +350,13 @@ final class TvlUploadStaging implements UploadStaging {
     final header = jsonEncode({
       'version': 1,
       'id': plan.fileId,
-      'name': _name(plan.sourceRef),
+      'name': _resolve(plan.sourceRef).name,
       'size': '${plan.sourceBytes}',
       'mime': null,
       'created': null,
-      'modified': _time(plan.modifiedEpochMs),
+      'modified': isDocumentReference(plan.sourceRef)
+          ? null
+          : _time(plan.modifiedEpochMs),
       'uploaded': _time(uploaded.millisecondsSinceEpoch),
       'compression': mode.name,
       'count': plan.fragmentCount,
@@ -516,31 +573,47 @@ final class TvlUploadStaging implements UploadStaging {
       ? plan.fragmentBytes
       : TvlHeader.maxMetadataBytes + TvlHeader.length + 26 * 64;
 
-  static Future<void> _checkSource(File file, UploadPlan plan) async {
-    final actual = await _metadata(file);
+  _UploadSource _resolve(String reference) {
+    if (!isDocumentReference(reference)) {
+      return _FileUploadSource(File(reference));
+    }
+    final document = _selectedDocument();
+    if (document.reference != reference) throw _changed;
+    return document;
+  }
+
+  _DocumentUploadSource _selectedDocument() {
+    final document = _documentSource;
+    if (document == null) throw _changed;
+    return _DocumentUploadSource(document);
+  }
+
+  static Future<_UploadMetadata> _checkSource(
+    _UploadSource source,
+    UploadPlan plan,
+  ) async {
+    final actual = await source.metadata();
     if (actual.size != plan.sourceBytes ||
         actual.modified != plan.modifiedEpochMs) {
       throw _changed;
     }
+    return actual;
   }
 
-  static Future<({int size, int modified})> _metadata(File file) async {
-    if (await _type(file.path) != FileSystemEntityType.file) throw _changed;
-    final stat = await file.stat();
-    if (stat.type != FileSystemEntityType.file) throw _changed;
-    return (size: stat.size, modified: stat.modified.millisecondsSinceEpoch);
-  }
-
-  static Stream<Uint8List> _read(RandomAccessFile file, int size) async* {
+  static Stream<Uint8List> _read(
+    LocalArchiveInput source,
+    int size, {
+    bool expectEof = false,
+  }) async* {
     var remaining = size;
     while (remaining > 0) {
-      final bytes = await file.read(
-        min(remaining, TvlRecords.maxPlaintextBytes),
-      );
-      if (bytes.isEmpty) throw _changed;
+      final limit = min(remaining, TvlRecords.maxPlaintextBytes);
+      final bytes = await source.read(limit);
+      if (bytes.isEmpty || bytes.length > limit) throw _changed;
       remaining -= bytes.length;
       yield bytes;
     }
+    if (expectEof && (await source.read(1)).isNotEmpty) throw _changed;
   }
 
   static Future<FileSystemEntityType> _type(String path) =>
@@ -585,4 +658,102 @@ final class TvlUploadStaging implements UploadStaging {
     TvlErrorCode.limitExceeded,
     'Upload limit exceeded',
   );
+}
+
+typedef _UploadMetadata = ({int size, int modified});
+
+abstract interface class _UploadSource {
+  String get name;
+  String get reference;
+  Future<_UploadMetadata> metadata();
+  Future<LocalArchiveInput> open();
+}
+
+final class _FileUploadSource implements _UploadSource {
+  const _FileUploadSource(this._file);
+
+  final File _file;
+
+  @override
+  String get name => TvlUploadStaging._name(reference);
+
+  @override
+  String get reference => _file.path;
+
+  @override
+  Future<_UploadMetadata> metadata() async {
+    if (await TvlUploadStaging._type(reference) != FileSystemEntityType.file) {
+      throw TvlUploadStaging._changed;
+    }
+    final stat = await _file.stat();
+    if (stat.type != FileSystemEntityType.file) throw TvlUploadStaging._changed;
+    return (size: stat.size, modified: stat.modified.millisecondsSinceEpoch);
+  }
+
+  @override
+  Future<LocalArchiveInput> open() async =>
+      _FileUploadReader(await _file.open());
+}
+
+final class _FileUploadReader implements LocalArchiveInput {
+  const _FileUploadReader(this._file);
+
+  final RandomAccessFile _file;
+
+  @override
+  Future<Uint8List> read(int count) => _file.read(count);
+
+  @override
+  Future<void> rewind() async => _file.setPosition(0);
+
+  @override
+  Future<void> close() async => _file.close();
+}
+
+final class _DocumentUploadSource implements _UploadSource, LocalArchiveInput {
+  const _DocumentUploadSource(this._lease);
+
+  final DocumentSource _lease;
+
+  @override
+  String get name => _lease.name;
+
+  @override
+  String get reference => '${TvlUploadStaging._documentPrefix}$name';
+
+  @override
+  Future<_UploadMetadata> metadata() async {
+    if (_lease.size < 0) throw TvlUploadStaging._changed;
+    return (size: _lease.size, modified: 0);
+  }
+
+  @override
+  Future<LocalArchiveInput> open() async {
+    await rewind();
+    return this;
+  }
+
+  @override
+  Future<Uint8List> read(int count) => _borrow(() => _lease.read(count));
+
+  @override
+  Future<void> rewind() => _borrow(_lease.rewind);
+
+  @override
+  Future<void> close() async {
+    // The selecting caller owns the lease and releases it after this worker.
+  }
+
+  static Future<T> _borrow<T>(Future<T> Function() operation) async {
+    try {
+      return await operation();
+    } on PlatformException {
+      throw TvlUploadStaging._changed;
+    } on MissingPluginException {
+      throw TvlUploadStaging._changed;
+    } on TvlException catch (error) {
+      if (error.code == TvlErrorCode.ioFailure) throw TvlUploadStaging._changed;
+      rethrow;
+    }
+  }
 }

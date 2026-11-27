@@ -3,11 +3,14 @@ library;
 
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
 import 'package:sqlite3/open.dart';
+import 'package:tevelum/adapters/platform/document_sources.dart';
 import 'package:tevelum/adapters/sqlite/upload_journal.dart';
 import 'package:tevelum/services/tvl_upload_staging.dart';
 import 'package:tevelum/services/upload_coordinator.dart';
@@ -139,6 +142,125 @@ void main() {
     },
   );
 
+  test(
+    'reselects a provider source by its full fingerprint after restart',
+    () async {
+      final original = Uint8List.fromList(
+        List.generate(2050, (index) => index % 251),
+      );
+      final selected = _ProviderDocument(original);
+      await staging.close();
+      staging = TvlUploadStaging(
+        sodium,
+        codec,
+        master,
+        scratch,
+        documentSource: selected,
+      );
+      final plan = await staging.createPlan(
+        target: _topic,
+        effectiveFragmentBytes: 1106,
+        compressionMode: TvlCompressionMode.off,
+      );
+      expect(plan.sourceRef, 'document:provider.bin');
+      expect(TvlUploadStaging.isDocumentReference(plan.sourceRef), isTrue);
+      journal.create(plan);
+      final wire = _MemoryWire(scratch);
+      await expectLater(
+        UploadCoordinator(journal, staging, wire).resume(plan.fileId),
+        throwsStateError,
+      );
+      await staging.close();
+      expect(selected.closed, isFalse);
+      await selected.close();
+
+      journal.close();
+      journal = openJournal();
+      staging = createStaging();
+      expect(
+        await UploadCoordinator(journal, staging, wire).resume(plan.fileId),
+        UploadResult.needsSource,
+      );
+
+      final changed = _ProviderDocument(
+        Uint8List.fromList(original)..[2049] ^= 1,
+      );
+      final rejected = TvlUploadStaging(
+        sodium,
+        codec,
+        master,
+        scratch,
+        documentSource: changed,
+      );
+      addTearDown(rejected.close);
+      expect(
+        await UploadCoordinator(journal, rejected, wire).resume(plan.fileId),
+        UploadResult.needsSource,
+      );
+      expect(wire.sends, [1]);
+
+      final reselected = _ProviderDocument(original);
+      staging = TvlUploadStaging(
+        sodium,
+        codec,
+        master,
+        scratch,
+        documentSource: reselected,
+      );
+      expect(
+        await UploadCoordinator(journal, staging, wire).resume(plan.fileId),
+        UploadResult.done,
+      );
+      expect(wire.sends, [1, 2, 3, 4]);
+      expect(reselected.rewinds, 2);
+      expect(reselected.readBytes, original.length * 2);
+      final archive = TvlArchive(sodium, codec);
+      final manifest = await archive.readManifest(
+        Stream.value(wire.remote[4]!),
+        master,
+      );
+      expect(manifest.name, 'provider.bin');
+      expect(manifest.modified, isNull);
+      final restored = BytesBuilder();
+      await archive.restore(
+        masterKey: master,
+        manifest: manifest,
+        open: (part) => Stream.value(wire.remote[part.number]!),
+        stage: (bytes) async => restored.add(bytes),
+      );
+      expect(restored.takeBytes(), original);
+    },
+  );
+
+  test('rejects vanished provider leases including an empty source', () async {
+    final selected = _ProviderDocument(Uint8List(0));
+    await staging.close();
+    staging = TvlUploadStaging(
+      sodium,
+      codec,
+      master,
+      scratch,
+      documentSource: selected,
+    );
+    final plan = await staging.createPlan(
+      target: _topic,
+      effectiveFragmentBytes: 256,
+    );
+    expect(await staging.verifySource(plan, []), isTrue);
+    await selected.close();
+    await expectLater(
+      staging.stage(plan, 1, []),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(await staging.verifySource(plan, []), isFalse);
+  });
+
   test('concurrent staging keeps each emitted ciphertext immutable', () async {
     final bytes = Uint8List(1024 * 1024)..fillRange(0, 1024 * 1024, 0x4d);
     await source.writeAsBytes(bytes);
@@ -178,6 +300,49 @@ void main() {
       expect(await File(remaining.path).exists(), isTrue);
     }
   });
+}
+
+final class _ProviderDocument implements DocumentSource {
+  _ProviderDocument(this.bytes);
+
+  final Uint8List bytes;
+  int offset = 0;
+  int rewinds = 0;
+  int readBytes = 0;
+  bool closed = false;
+
+  @override
+  String get name => 'provider.bin';
+
+  @override
+  int get size => bytes.length;
+
+  @override
+  Future<Uint8List> read(int maxBytes) async {
+    _checkLease();
+    expect(maxBytes, inInclusiveRange(1, TvlRecords.maxPlaintextBytes));
+    final end = min<int>(bytes.length, offset + min(97, maxBytes));
+    final block = Uint8List.sublistView(bytes, offset, end);
+    readBytes += block.length;
+    offset = end;
+    return block;
+  }
+
+  @override
+  Future<void> rewind() async {
+    _checkLease();
+    rewinds++;
+    offset = 0;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+  }
+
+  void _checkLease() {
+    if (closed) throw PlatformException(code: 'expiredLease');
+  }
 }
 
 final class _MemoryWire implements UploadWire {

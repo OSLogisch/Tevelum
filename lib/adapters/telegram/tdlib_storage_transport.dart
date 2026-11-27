@@ -8,7 +8,8 @@ import 'tdlib_client.dart';
 
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
-final class TdlibStorageTransport implements StorageTransport {
+final class TdlibStorageTransport
+    implements StorageTransport, BoundedStorageDownloads {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -18,6 +19,9 @@ final class TdlibStorageTransport implements StorageTransport {
   }) : _isAccountReady = isAccountReady;
 
   static const _pageSize = 50;
+  static const _maxTdlibSize = 0x1fffffffffffff;
+  static final _clientDownloads =
+      Expando<Map<StorageDocumentRef, _DownloadLease>>();
   static final _validName = RegExp(
     r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb])$',
   );
@@ -27,6 +31,10 @@ final class TdlibStorageTransport implements StorageTransport {
   final bool Function() _isAccountReady;
   final Duration confirmationTimeout;
   final Directory? downloadCache;
+
+  final _downloadOwner = Object();
+  Map<StorageDocumentRef, _DownloadLease> get _downloads =>
+      _clientDownloads[_client] ??= {};
 
   @override
   Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
@@ -637,81 +645,138 @@ final class TdlibStorageTransport implements StorageTransport {
   Future<File> downloadDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
+  }) => downloadDocumentBounded(
+    ref,
+    maxBytes: TvlHeader.maxFragmentBytes,
+    includeNonstandardName: includeNonstandardName,
+  );
+
+  @override
+  Future<File> downloadDocumentBounded(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
   }) => _mapped(() async {
+    if (maxBytes < 1) throw ArgumentError.value(maxBytes, 'maxBytes');
     if (downloadCache == null) {
       throw const StorageTransportException(
         StorageTransportProblem.unavailable,
       );
     }
-    await _loadGroup(ref.topic.scope);
-    final candidate = await _loadDocument(ref, includeNonstandardName);
-    final file = await _request(
-      'downloadFile',
-      {
-        'file_id': candidate.fileId,
-        'priority': 16,
-        'offset': 0,
-        'limit': 0,
-        'synchronous': true,
-      },
-      expects: 'file',
-      timeout: const Duration(hours: 2),
-    );
-    final local = _map(file['local']);
-    final path = local?['path'];
-    if (file['id'] != candidate.fileId ||
-        local?['is_downloading_completed'] != true ||
-        path is! String ||
-        path.isEmpty) {
-      throw const StorageTransportException(StorageTransportProblem.failed);
-    }
-    final result = File(path);
-    final expectedSize = candidate.document.size;
-    if (!await _isInDownloadCache(path) ||
-        (expectedSize != null && await result.length() != expectedSize)) {
+    _requireScope(ref.topic.scope);
+    final downloads = _downloads;
+    if (downloads.containsKey(ref)) {
       throw const StorageTransportException(
-        StorageTransportProblem.invalidDocument,
+        StorageTransportProblem.unavailable,
       );
     }
-    return result;
+    final lease = _DownloadLease(_downloadOwner);
+    downloads[ref] = lease;
+    try {
+      await _loadGroup(ref.topic.scope);
+      final candidate = await _loadDocument(ref, includeNonstandardName);
+      final size = candidate.document.size;
+      if (size == null || size > maxBytes || size > _maxTdlibSize) {
+        throw const StorageTransportException(
+          StorageTransportProblem.invalidDocument,
+        );
+      }
+      // A second message can reference the same TDLib file. Do not let one
+      // consumer delete it while another consumer still has it on loan.
+      if (downloads.values.any((other) => other.fileId == candidate.fileId)) {
+        throw const StorageTransportException(
+          StorageTransportProblem.unavailable,
+        );
+      }
+      lease.fileId = candidate.fileId;
+      final file = await _request(
+        'downloadFile',
+        {
+          'file_id': candidate.fileId,
+          'priority': 16,
+          'offset': 0,
+          'limit': size,
+          'synchronous': true,
+        },
+        expects: 'file',
+        timeout: const Duration(hours: 2),
+      );
+      final local = _map(file['local']);
+      final path = local?['path'];
+      if (file['id'] != candidate.fileId ||
+          local?['is_downloading_completed'] != true ||
+          path is! String ||
+          path.isEmpty) {
+        throw const StorageTransportException(StorageTransportProblem.failed);
+      }
+      final actual = await _canonicalCachePath(path);
+      if (actual == null || await File(actual).length() != size) {
+        throw const StorageTransportException(
+          StorageTransportProblem.invalidDocument,
+        );
+      }
+      if (downloads.values.any((other) => other.path == actual)) {
+        throw const StorageTransportException(
+          StorageTransportProblem.unavailable,
+        );
+      }
+      lease.path = actual;
+      return File(actual);
+    } catch (_) {
+      downloads.remove(ref);
+      rethrow;
+    }
   });
 
   @override
   Future<void> releaseDownloadedDocument(StorageDocumentRef ref) =>
       _mapped(() async {
-        if (downloadCache == null) return;
-        await _loadGroup(ref.topic.scope);
-        final candidate = await _loadDocument(ref, true);
-        final result = await _request('getFile', {
-          'file_id': candidate.fileId,
-        }, expects: 'file');
-        if (result['id'] != candidate.fileId) _malformed();
-        final local = _map(result['local']);
-        final path = local?['path'];
-        if (local?['can_be_deleted'] == true &&
-            local?['is_downloading_completed'] == true &&
-            path is String &&
-            path.isNotEmpty &&
-            await _isInDownloadCache(path)) {
-          await _request('deleteFile', {
-            'file_id': candidate.fileId,
-          }, expects: 'ok');
+        final downloads = _downloads;
+        final lease = downloads[ref];
+        final path = lease?.path;
+        final fileId = lease?.fileId;
+        if (lease == null ||
+            !identical(lease.owner, _downloadOwner) ||
+            lease.releasing ||
+            path == null ||
+            fileId == null) {
+          return;
+        }
+        lease.releasing = true;
+        try {
+          _requireScope(ref.topic.scope);
+          // A message can be edited or removed after the download. Release
+          // precisely the file ID that was borrowed, without reopening it.
+          final result = await _request('getFile', {
+            'file_id': fileId,
+          }, expects: 'file');
+          if (result['id'] != fileId) _malformed();
+          final local = _map(result['local']);
+          final current = local?['path'];
+          if (local?['can_be_deleted'] == true &&
+              local?['is_downloading_completed'] == true &&
+              current is String &&
+              current.isNotEmpty &&
+              await _canonicalCachePath(current) == path) {
+            await _request('deleteFile', {'file_id': fileId}, expects: 'ok');
+          }
+        } finally {
+          downloads.remove(ref);
         }
       });
 
-  Future<bool> _isInDownloadCache(String path) async {
+  Future<String?> _canonicalCachePath(String path) async {
     final cache = downloadCache;
     if (cache == null ||
         await FileSystemEntity.type(path, followLinks: false) !=
             FileSystemEntityType.file) {
-      return false;
+      return null;
     }
     final root = await cache.resolveSymbolicLinks();
     final actual = await File(path).resolveSymbolicLinks();
     final separator = Platform.pathSeparator;
-    return actual.startsWith(
-      root.endsWith(separator) ? root : '$root$separator',
-    );
+    final prefix = root.endsWith(separator) ? root : '$root$separator';
+    return actual.startsWith(prefix) ? actual : null;
   }
 
   @override
@@ -953,6 +1018,15 @@ StorageTransportException _sendFailure(TdlibJson? error, TdlibJson? state) {
 
 /// Receives final outcomes by old temporary ID even when an update arrives
 /// before the sendMessage response. Entries live only for this submission.
+final class _DownloadLease {
+  _DownloadLease(this.owner);
+
+  final Object owner;
+  int? fileId;
+  String? path;
+  bool releasing = false;
+}
+
 final class _SendWatch {
   _SendWatch(
     Stream<TdlibJson> updates,

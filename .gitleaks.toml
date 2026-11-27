@@ -1,0 +1,22 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "tevelum-recovery-code"
+description = "Tevelum recovery code"
+regex = '''TVR1-[A-Za-z0-9_-]{48}'''
+keywords = ["TVR1-"]
+
+[[rules.allowlists]]
+description = "Published synthetic recovery fixtures"
+paths = [
+  '''(^|/)test_vectors/v1/recovery\.txt$''',
+  '''(^|/)packages/tvl_core/test/vault_crypto_test\.dart$''',
+]
+
+[[allowlists]]
+description = "Fixed synthetic Telegram API fixture"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''(^|/)test/auth/profile_store_test\.dart$''']
+regexes = ['''^00112233445566778899aabbccddeeff$''']

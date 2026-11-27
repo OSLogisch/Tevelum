@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/platform/document_sources.dart';
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/upload_journal.dart';
 import '../adapters/telegram/tdlib_upload_wire.dart';
@@ -26,6 +27,8 @@ typedef _WorkerInput = ({
   StorageTopicRef topic,
   String? fileId,
   String? source,
+  DocumentSource? document,
+  RootIsolateToken? rootToken,
   int fragmentBytes,
   bool resumePending,
 });
@@ -55,21 +58,48 @@ final class TelegramUploadJobs {
     onCreated: onCreated,
   ))!;
 
+  Future<TelegramUploadResult> startDocument({
+    required String password,
+    required DocumentSource document,
+    required StorageTopicRef topic,
+    required int effectiveFragmentBytes,
+    void Function(String fileId)? onCreated,
+  }) async => (await _run(
+    password: password,
+    topic: topic,
+    document: document,
+    fragmentBytes: effectiveFragmentBytes,
+    onCreated: onCreated,
+  ))!;
+
   Future<TelegramUploadResult> resume({
     required String password,
     required StorageTopicRef topic,
     required String fileId,
-  }) async => (await _run(password: password, topic: topic, fileId: fileId))!;
+    DocumentSource? document,
+  }) async => (await _run(
+    password: password,
+    topic: topic,
+    fileId: fileId,
+    document: document,
+  ))!;
 
   Future<TelegramUploadResult?> resumePending({
     required String password,
     required StorageTopicRef topic,
-  }) => _run(password: password, topic: topic, resumePending: true);
+    DocumentSource? document,
+  }) => _run(
+    password: password,
+    topic: topic,
+    resumePending: true,
+    document: document,
+  );
 
   Future<TelegramUploadResult?> _run({
     required String password,
     required StorageTopicRef topic,
     String? source,
+    DocumentSource? document,
     String? fileId,
     int fragmentBytes = 0,
     bool resumePending = false,
@@ -82,6 +112,15 @@ final class TelegramUploadJobs {
     Isolate? worker;
     try {
       final directory = await _vault.directory();
+      final rootToken = document == null
+          ? null
+          : ServicesBinding.rootIsolateToken;
+      if (document != null && rootToken == null) {
+        throw const TvlException(
+          TvlErrorCode.ioFailure,
+          'Provider channel unavailable',
+        );
+      }
       final _WorkerInput input = (
         events: events.sendPort,
         root: directory.path,
@@ -90,6 +129,8 @@ final class TelegramUploadJobs {
         topic: topic,
         fileId: fileId,
         source: source,
+        document: document,
+        rootToken: rootToken,
         fragmentBytes: fragmentBytes,
         resumePending: resumePending,
       );
@@ -158,6 +199,9 @@ final class TelegramUploadJobs {
   }
 
   static Future<TelegramUploadResult?> _process(_WorkerInput input) async {
+    if (input.rootToken case final token?) {
+      BackgroundIsolateBinaryMessenger.ensureInitialized(token);
+    }
     final sodium = await LocalVault.openSodium();
     final library = LocalVault.sodiumLibrary();
     final zstd = LocalVault.zstdLibrary();
@@ -205,6 +249,7 @@ final class TelegramUploadJobs {
             TvlCodec(sodium, library, compression: ZstdCodec(zstd)),
             master,
             scratch,
+            documentSource: input.document,
           );
           try {
             var id = input.fileId;
@@ -215,7 +260,7 @@ final class TelegramUploadJobs {
             }
             if (id == null) {
               final plan = await staging.createPlan(
-                sourcePath: input.source!,
+                sourcePath: input.source,
                 target: input.topic,
                 effectiveFragmentBytes: input.fragmentBytes,
               );

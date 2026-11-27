@@ -10,6 +10,7 @@ import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
 import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
+import '../../services/remote_manifest_index.dart';
 import '../../services/telegram_restore_jobs.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
@@ -57,6 +58,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   final _files = <StorageDocumentRef, StorageDocument>{};
   int? _cursor;
+  int? _manifestCursor;
+  var _manifestEnd = false;
+  final _logicalFiles = <String, RemoteManifestFile>{};
   ProviderArchiveArtifacts? _verified;
   var _exporting = false;
   String? _job;
@@ -64,8 +68,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _busy = false;
   var _finished = false;
 
+  bool get _mobile => Platform.isAndroid || Platform.isIOS;
+
   bool get _canUpload =>
-      Platform.isWindows &&
+      (Platform.isWindows || _mobile) &&
       widget.canSend &&
       !widget.topic.isClosed &&
       widget.vault != null;
@@ -150,57 +156,87 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       return;
     }
     final newUpload = resume == null && !loadPending;
-    final selected = newUpload ? await openFile() : null;
-    if (!mounted || (newUpload && selected == null)) return;
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
-    final service = TelegramUploadJobs(vault, widget.storage);
+    final selected = newUpload && !_mobile ? await openFile() : null;
+    final documents = _mobile
+        ? await const NativeDocumentSources().pick(multiple: false)
+        : const <DocumentSource>[];
+    if (!mounted ||
+        (_mobile ? documents.isEmpty : newUpload && selected == null)) {
+      await _closeDocuments(documents);
+      return;
+    }
     final TelegramUploadResult result;
-    if (loadPending) {
-      final pending = await service.resumePending(
-        password: password,
-        topic: widget.topic.ref,
-      );
-      if (pending == null) {
-        if (mounted)
-          setState(() => _status = 'Für dieses Thema wartet kein Upload.');
-        return;
-      }
-      result = pending;
-      if (mounted) setState(() => _job = pending.fileId);
-    } else if (resume == null) {
-      final capacity = min(
-        TvlArchive.defaultFragmentBytes,
-        windowsAvailableBytes(await vault.directory()) - _cacheReserve,
-      );
-      if (capacity < 1024) {
-        if (mounted)
-          setState(
-            () => _status = 'Zu wenig Speicher für die Upload-Vorbereitung.',
-          );
-        return;
-      }
-      result = await service.start(
-        password: password,
-        source: selected!.path,
-        topic: widget.topic.ref,
-        effectiveFragmentBytes: capacity,
-        onCreated: (id) {
+    try {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null) return;
+      final service = TelegramUploadJobs(vault, widget.storage);
+      final document = documents.singleOrNull;
+      if (loadPending) {
+        final pending = await service.resumePending(
+          password: password,
+          topic: widget.topic.ref,
+          document: document,
+        );
+        if (pending == null) {
+          if (mounted)
+            setState(() => _status = 'Für dieses Thema wartet kein Upload.');
+          return;
+        }
+        result = pending;
+        if (mounted) setState(() => _job = pending.fileId);
+      } else if (resume != null) {
+        result = await service.resume(
+          password: password,
+          topic: widget.topic.ref,
+          fileId: resume,
+          document: document,
+        );
+      } else {
+        final free = _mobile
+            ? await const NativeDocumentSources().availableCacheBytes()
+            : windowsAvailableBytes(await vault.directory());
+        final capacity = min(
+          TvlArchive.defaultFragmentBytes,
+          free - _cacheReserve,
+        );
+        if (capacity < 1024) {
+          if (mounted)
+            setState(
+              () => _status = 'Zu wenig Speicher für die Upload-Vorbereitung.',
+            );
+          return;
+        }
+        void created(String id) {
           if (mounted) setState(() => _job = id);
-        },
-      );
-    } else {
-      result = await service.resume(
-        password: password,
-        topic: widget.topic.ref,
-        fileId: resume,
-      );
+        }
+
+        result = document == null
+            ? await service.start(
+                password: password,
+                source: selected!.path,
+                topic: widget.topic.ref,
+                effectiveFragmentBytes: capacity,
+                onCreated: created,
+              )
+            : await service.startDocument(
+                password: password,
+                document: document,
+                topic: widget.topic.ref,
+                effectiveFragmentBytes: capacity,
+                onCreated: created,
+              );
+      }
+    } finally {
+      await _closeDocuments(documents);
     }
     if (!mounted) return;
     if (result.status == UploadResult.done) {
       setState(() {
         _job = null;
         _files.clear();
+        _logicalFiles.clear();
+        _manifestCursor = null;
+        _manifestEnd = false;
         _cursor = null;
         _finished = false;
       });
@@ -224,6 +260,58 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       );
   });
 
+  static Future<void> _closeDocuments(List<DocumentSource> sources) async {
+    for (final source in sources) {
+      try {
+        await source.close();
+      } on Object {
+        // A detached provider already invalidated its process-local lease.
+      }
+    }
+  }
+
+  TelegramRestoreJobs _restoreWorker(LocalVault vault) => TelegramRestoreJobs(
+    vault,
+    widget.storage,
+    availableBytes: Platform.isWindows
+        ? () async => windowsAvailableBytes(await getTemporaryDirectory())
+        : const NativeDocumentSources().availableCacheBytes,
+  );
+
+  Future<void> _inspectPage() => _run(() async {
+    final vault = widget.vault;
+    if (!_canRestore || vault == null) return;
+    if (!await vault.exists()) {
+      if (mounted)
+        setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
+      return;
+    }
+    if (!mounted) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final page = await _restoreWorker(vault).inspectPage(
+      password: password,
+      topic: widget.topic.ref,
+      cursor: _manifestCursor,
+      isCancelled: () => !mounted,
+    );
+    if (mounted)
+      setState(() {
+        for (final row in page.items) {
+          _logicalFiles.update(
+            row.objectId,
+            (older) => older.merge(row),
+            ifAbsent: () => row,
+          );
+        }
+        _manifestCursor = page.next;
+        _manifestEnd = page.next == null;
+        if (_logicalFiles.isEmpty && _manifestEnd) {
+          _status = 'Keine TVL-Manifeste gefunden.';
+        }
+      });
+  });
+
   Future<void> _restore(StorageDocument document) => _run(() async {
     final vault = widget.vault;
     if (!_canRestore || vault == null) return;
@@ -235,13 +323,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (!mounted) return;
     final password = await showLocalVaultPassword(context);
     if (!mounted || password == null) return;
-    final service = TelegramRestoreJobs(
-      vault,
-      widget.storage,
-      availableBytes: Platform.isWindows
-          ? () async => windowsAvailableBytes(await getTemporaryDirectory())
-          : const NativeDocumentSources().availableCacheBytes,
-    );
+    final service = _restoreWorker(vault);
     final verified = await service.restore(
       password: password,
       manifestRef: document.ref,
@@ -345,22 +427,62 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if (_canUpload && _job == null)
                 TextButton(
                   onPressed: _busy ? null : () => _upload(loadPending: true),
-                  child: const Text('Gespeicherten Upload fortsetzen'),
-                ),
-              if (_files.isEmpty && _finished && !_busy)
-                const Text('Keine TVL-Dateien gefunden.'),
-              for (final document in _files.values)
-                ListTile(
-                  leading: const Icon(Icons.insert_drive_file_outlined),
-                  title: const Text('Verschlüsselte Datei'),
-                  onTap: _busy || !_canRestore
-                      ? null
-                      : () => _restore(document),
-                  subtitle: Text(
-                    localizations.formatMediumDate(document.sentAt.toLocal()),
+                  child: Text(
+                    _mobile
+                        ? 'Quelldatei für gespeicherten Upload erneut wählen'
+                        : 'Gespeicherten Upload fortsetzen',
                   ),
                 ),
-              if (!_finished)
+              if (_canRestore && !_manifestEnd)
+                TextButton(
+                  onPressed: _busy ? null : _inspectPage,
+                  child: Text(
+                    _logicalFiles.isEmpty
+                        ? 'Originalnamen entschlüsseln'
+                        : 'Weitere Originalnamen entschlüsseln',
+                  ),
+                ),
+              if (_logicalFiles.isNotEmpty)
+                for (final row in _logicalFiles.values)
+                  if (row.revisions.isEmpty)
+                    ListTile(
+                      title: const Text('Verschlüsseltes Manifest'),
+                      subtitle: Text(
+                        row.status == RemoteManifestStatus.missing
+                            ? 'Nachricht fehlt'
+                            : 'Manifest nicht verifiziert',
+                      ),
+                    )
+                  else
+                    for (final revision in row.revisions)
+                      ListTile(
+                        leading: const Icon(Icons.insert_drive_file_outlined),
+                        title: Text(revision.manifest.name),
+                        subtitle: Text(
+                          row.status == RemoteManifestStatus.conflict
+                              ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
+                              : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
+                        ),
+                        onTap: _busy ? null : () => _restore(revision.document),
+                      ),
+              if (_logicalFiles.isEmpty &&
+                  _files.isEmpty &&
+                  _finished &&
+                  !_busy)
+                const Text('Keine TVL-Dateien gefunden.'),
+              if (_logicalFiles.isEmpty)
+                for (final document in _files.values)
+                  ListTile(
+                    leading: const Icon(Icons.insert_drive_file_outlined),
+                    title: const Text('Verschlüsselte Datei'),
+                    onTap: _busy || !_canRestore
+                        ? null
+                        : () => _restore(document),
+                    subtitle: Text(
+                      localizations.formatMediumDate(document.sentAt.toLocal()),
+                    ),
+                  ),
+              if (!_finished && _logicalFiles.isEmpty)
                 TextButton(
                   onPressed: _busy ? null : () => _run(_page),
                   child: const Text('Weitere Dateien laden'),

@@ -7,6 +7,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import 'local_vault.dart';
 import 'provider_archive.dart';
+import 'remote_manifest_index.dart';
 import 'storage_transport.dart';
 import 'telegram_restore.dart';
 
@@ -20,6 +21,7 @@ typedef _Request = ({
   int? cursor,
   String? name,
   bool nonstandard,
+  int? maxBytes,
 });
 
 typedef _WorkerInput = ({
@@ -27,7 +29,9 @@ typedef _WorkerInput = ({
   String cachePath,
   Uint8List wrapper,
   String password,
-  StorageDocumentRef manifest,
+  StorageDocumentRef? manifest,
+  StorageTopicRef topic,
+  int? pageCursor,
   bool checkSpace,
 });
 
@@ -62,6 +66,31 @@ final class TelegramRestoreJobs {
     required String password,
     required StorageDocumentRef manifestRef,
     bool Function()? isCancelled,
+  }) => _run(
+    password: password,
+    topic: manifestRef.topic,
+    manifestRef: manifestRef,
+    isCancelled: isCancelled,
+  );
+
+  Future<StoragePage<RemoteManifestFile, int>> inspectPage({
+    required String password,
+    required StorageTopicRef topic,
+    int? cursor,
+    bool Function()? isCancelled,
+  }) => _run(
+    password: password,
+    topic: topic,
+    pageCursor: cursor,
+    isCancelled: isCancelled,
+  );
+
+  Future<T> _run<T>({
+    required String password,
+    required StorageTopicRef topic,
+    StorageDocumentRef? manifestRef,
+    int? pageCursor,
+    bool Function()? isCancelled,
   }) async {
     if (_running) {
       throw const TvlException(TvlErrorCode.conflict, 'Restore active');
@@ -81,6 +110,8 @@ final class TelegramRestoreJobs {
         wrapper: wrapper,
         password: password,
         manifest: manifestRef,
+        topic: topic,
+        pageCursor: pageCursor,
         checkSpace: _availableBytes != null,
       );
       worker = await Isolate.spawn(
@@ -92,13 +123,16 @@ final class TelegramRestoreJobs {
       await for (final event in events) {
         switch (event) {
           case final _Request request:
-            await _respond(request, manifestRef.topic, leases, isCancelled);
+            await _respond(request, topic, leases, isCancelled);
           case final ProviderArchiveArtifacts artifacts:
             if (isCancelled?.call() == true) {
               await artifacts.directory.delete(recursive: true);
               throw const TelegramRestoreCancelled();
             }
-            return artifacts;
+            return artifacts as T;
+          case final StoragePage<RemoteManifestFile, int> page:
+            _checkCancellation(isCancelled);
+            return page as T;
           case final Exception error:
             _checkCancellation(isCancelled);
             throw error;
@@ -164,8 +198,10 @@ final class TelegramRestoreJobs {
               'Restore cache already leased',
             );
           }
-          final file = await _storage.downloadDocument(
+          final file = await downloadStorageDocument(
+            _storage,
             ref!,
+            maxBytes: request.maxBytes!,
             includeNonstandardName: request.nonstandard,
           );
           leases.add(ref);
@@ -211,15 +247,28 @@ final class TelegramRestoreJobs {
         sodium,
       ).unwrap(input.wrapper, input.password);
       final wire = _RestoreWire(input.events);
-      final ProviderArchiveArtifacts result;
+      final Object result;
       try {
-        result = await TelegramRestore(
-          wire,
-          TvlArchive(sodium, codec),
-          sodium,
-          Directory(input.cachePath),
-          availableBytes: input.checkSpace ? wire.availableBytes : null,
-        ).restore(manifestRef: input.manifest, masterKey: master);
+        final archive = TvlArchive(sodium, codec);
+        final available = input.checkSpace ? wire.availableBytes : null;
+        final manifest = input.manifest;
+        if (manifest == null) {
+          result = await RemoteManifestIndex(
+            wire,
+            archive,
+            sodium,
+            input.topic,
+            availableBytes: available,
+          ).scanPage(masterKey: master, cursor: input.pageCursor);
+        } else {
+          result = await TelegramRestore(
+            wire,
+            archive,
+            sodium,
+            Directory(input.cachePath),
+            availableBytes: available,
+          ).restore(manifestRef: manifest, masterKey: master);
+        }
       } finally {
         master.dispose();
       }
@@ -247,7 +296,7 @@ final class TelegramRestoreJobs {
   );
 }
 
-final class _RestoreWire implements StorageTransport {
+final class _RestoreWire implements StorageTransport, BoundedStorageDownloads {
   const _RestoreWire(this._events);
 
   final SendPort _events;
@@ -259,6 +308,7 @@ final class _RestoreWire implements StorageTransport {
     int? cursor,
     String? name,
     bool nonstandard = false,
+    int? maxBytes,
   }) async {
     final messages = ReceivePort();
     try {
@@ -270,6 +320,7 @@ final class _RestoreWire implements StorageTransport {
         cursor: cursor,
         name: name,
         nonstandard: nonstandard,
+        maxBytes: maxBytes,
       );
       _events.send(request);
       final response = await messages.first;
@@ -307,11 +358,23 @@ final class _RestoreWire implements StorageTransport {
   Future<File> downloadDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
+  }) => downloadDocumentBounded(
+    ref,
+    maxBytes: TvlHeader.maxFragmentBytes,
+    includeNonstandardName: includeNonstandardName,
+  );
+
+  @override
+  Future<File> downloadDocumentBounded(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
   }) async => File(
     await _call<String>(
       _Operation.download,
       ref: ref,
       nonstandard: includeNonstandardName,
+      maxBytes: maxBytes,
     ),
   );
 
