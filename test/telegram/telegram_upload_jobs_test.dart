@@ -1,6 +1,7 @@
 @TestOn('linux')
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,56 @@ import 'package:tevelum/services/upload_coordinator.dart';
 const _topic = (scope: (accountId: 7, chatId: -100123), topicId: 3);
 
 void main() {
+  test(
+    'pauses after an in-flight confirmation and resumes the checkpoint',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'tevelum-upload-pause-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final source = await File(
+        '${directory.path}/fixture.bin',
+      ).writeAsBytes([1, 2, 3]);
+      final vault = LocalVault(directory: () async => directory);
+      final setup = await vault.prepare('synthetic passphrase');
+      await vault.create(setup.wrapper);
+      final storage = _Storage();
+      final confirmation = Completer<StorageDocument>();
+      final pending = Completer<StorageDocument>();
+      storage.delayConfirmation = (document) {
+        pending.complete(document);
+        return confirmation.future;
+      };
+      final upload = TelegramUploadJobs(vault, storage).start(
+        password: 'synthetic passphrase',
+        source: source.path,
+        topic: _topic,
+        effectiveFragmentBytes: 1024,
+        onCreated: (id) => storage.id = id,
+      );
+
+      final document = await pending.future;
+      TelegramUploadJobs.requestPause();
+      expect(await storage.staged!.exists(), isTrue);
+      confirmation.complete(document);
+      final paused = await upload;
+
+      expect(paused.status, UploadResult.paused);
+      expect(storage.names, ['${paused.fileId}_000001.tvlf']);
+      expect(await storage.staged!.exists(), isFalse);
+      storage.delayConfirmation = null;
+      final resumed = await TelegramUploadJobs(
+        vault,
+        storage,
+      ).resumePending(password: 'synthetic passphrase', topic: _topic);
+      expect(resumed, (fileId: paused.fileId, status: UploadResult.done));
+      expect(storage.names, [
+        '${paused.fileId}_000001.tvlf',
+        '${paused.fileId}.tvlm',
+      ]);
+    },
+  );
+
   test(
     'worker journals before TDLib send and does not resend after a restart',
     () async {
@@ -88,6 +139,8 @@ final class _Storage implements StorageTransport {
   final names = <String>[];
   String? id;
   bool ambiguous = false;
+  File? staged;
+  Future<StorageDocument> Function(StorageDocument)? delayConfirmation;
 
   @override
   Future<StorageSendReceipt> sendDocument(
@@ -99,6 +152,7 @@ final class _Storage implements StorageTransport {
     final name = staged.uri.pathSegments.last;
     expect(name, startsWith(id!));
     names.add(name);
+    this.staged = staged;
     if (ambiguous) {
       throw const StorageTransportException(
         StorageTransportProblem.outcomeUnknown,
@@ -110,6 +164,14 @@ final class _Storage implements StorageTransport {
       size: await staged.length(),
       sentAt: DateTime.utc(2026),
     );
+    if (delayConfirmation case final delay?) {
+      return StorageSendReceipt((
+        topic: topic,
+        temporaryMessageId: -1,
+        fileName: name,
+        size: document.size!,
+      ), delay(document));
+    }
     return StorageSendReceipt(
       null,
       Future.value(document),

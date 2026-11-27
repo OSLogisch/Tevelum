@@ -85,6 +85,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   String? _status;
   var _busy = false;
   var _finished = false;
+  var _uploadInProgress = false;
+  var _pauseRequested = false;
+  var _restoreInProgress = false;
+  var _restoreCancelled = false;
 
   bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
@@ -196,6 +200,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       final service = TelegramUploadJobs(vault, widget.storage);
       final document = documents.singleOrNull;
       if (loadPending) {
+        _markUploadStarted();
         final pending = await service.resumePending(
           password: password,
           topic: widget.topic.ref,
@@ -209,6 +214,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         result = pending;
         if (mounted) setState(() => _job = pending.fileId);
       } else if (resume != null) {
+        _markUploadStarted();
         result = await service.resume(
           password: password,
           topic: widget.topic.ref,
@@ -219,6 +225,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         final free = _mobile
             ? await const NativeDocumentSources().availableCacheBytes()
             : windowsAvailableBytes(await vault.directory());
+        if (!mounted) return;
         final capacity = min(
           TvlArchive.defaultFragmentBytes,
           free - _cacheReserve,
@@ -234,6 +241,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           if (mounted) setState(() => _job = id);
         }
 
+        _markUploadStarted();
         result = document == null
             ? await service.start(
                 password: password,
@@ -251,6 +259,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               );
       }
     } finally {
+      if (mounted) setState(() => _uploadInProgress = false);
       await _closeDocuments(documents);
     }
     if (!mounted) return;
@@ -273,6 +282,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             'Alle TVL-Dokumente wurden von Telegram bestätigt.',
           UploadResult.waitingRetry =>
             'Telegram verlangt eine Wartezeit. Der Upload bleibt gespeichert.',
+          UploadResult.paused => 'Upload pausiert. Du kannst ihn fortsetzen.',
           UploadResult.needsSource =>
             'Die ursprüngliche Quelldatei ist nicht mehr unverändert verfügbar.',
           UploadResult.uncertain =>
@@ -283,6 +293,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         },
       );
   });
+
+  void _markUploadStarted() {
+    setState(() {
+      _uploadInProgress = true;
+      _pauseRequested = false;
+    });
+  }
 
   static Future<void> _closeDocuments(List<DocumentSource> sources) async {
     for (final source in sources) {
@@ -379,11 +396,23 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final password = await showLocalVaultPassword(context);
     if (!mounted || password == null) return;
     final service = _restoreWorker(vault);
-    final verified = await service.restore(
-      password: password,
-      manifestRef: document.ref,
-      isCancelled: () => !mounted,
-    );
+    setState(() {
+      _restoreInProgress = true;
+      _restoreCancelled = false;
+    });
+    final ProviderArchiveArtifacts verified;
+    try {
+      verified = await service.restore(
+        password: password,
+        manifestRef: document.ref,
+        isCancelled: () => !mounted || _restoreCancelled,
+      );
+    } on TelegramRestoreCancelled {
+      if (mounted) setState(() => _status = 'Wiederherstellung abgebrochen.');
+      return;
+    } finally {
+      if (mounted) setState(() => _restoreInProgress = false);
+    }
     if (!mounted) {
       await _discard(verified);
       return;
@@ -556,6 +585,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
+              if (_restoreInProgress)
+                TextButton.icon(
+                  onPressed: _restoreCancelled
+                      ? null
+                      : () => setState(() => _restoreCancelled = true),
+                  icon: const Icon(Icons.close),
+                  label: Text(
+                    _restoreCancelled
+                        ? 'Wiederherstellung wird beendet …'
+                        : 'Wiederherstellung abbrechen',
+                  ),
+                ),
               if ((widget.canBindBackup || widget.backupBound) &&
                   widget.vault != null)
                 OutlinedButton(
@@ -579,6 +620,21 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     _job == null
                         ? 'Datei verschlüsselt hochladen'
                         : 'Upload fortsetzen',
+                  ),
+                ),
+              if (_uploadInProgress)
+                TextButton.icon(
+                  onPressed: _pauseRequested
+                      ? null
+                      : () {
+                          TelegramUploadJobs.requestPause();
+                          setState(() => _pauseRequested = true);
+                        },
+                  icon: const Icon(Icons.pause),
+                  label: Text(
+                    _pauseRequested
+                        ? 'Laufender Schritt wird abgeschlossen …'
+                        : 'Upload pausieren',
                   ),
                 ),
               if (_canUpload && _job == null)

@@ -141,6 +141,29 @@ final class BackupService {
   final String device;
   bool _mutating = false;
 
+  /// Checks a single envelope without opening a catalog or exposing plaintext.
+  static Future<bool> isCompatibleSnapshot(
+    Stream<List<int>> source, {
+    required TvlCodec codec,
+    required SecureKey masterKey,
+    required String vault,
+    required String chat,
+  }) async {
+    try {
+      await _readSnapshot(
+        source,
+        codec: codec,
+        masterKey: masterKey,
+        vault: vault,
+        chat: chat,
+      );
+      return true;
+    } on TvlException catch (error) {
+      if (error.code == TvlErrorCode.ioFailure) rethrow;
+      return false;
+    }
+  }
+
   Future<BackupHistory> history() async {
     final seenDocuments = <String>{};
     final snapshots = <String, _DecodedBackup>{};
@@ -322,12 +345,32 @@ final class BackupService {
   }
 
   Future<_DecodedBackup> _decode(Stream<List<int>> source) async {
+    late final String fingerprint;
+    final snapshot = await _readSnapshot(
+      source,
+      codec: _codec,
+      masterKey: _masterKey,
+      vault: vault,
+      chat: chat,
+      onVerified: (clear) => fingerprint = _fingerprint(clear),
+    );
+    return (snapshot: snapshot, fingerprint: fingerprint);
+  }
+
+  static Future<BackupSnapshot> _readSnapshot(
+    Stream<List<int>> source, {
+    required TvlCodec codec,
+    required SecureKey masterKey,
+    required String vault,
+    required String chat,
+    void Function(Uint8List)? onVerified,
+  }) async {
     TvlHeader? header;
     final chunks = BytesBuilder();
     try {
-      await for (final chunk in _codec.decode(
+      await for (final chunk in codec.decode(
         source,
-        masterKey: _masterKey,
+        masterKey: masterKey,
         expectedKind: TvlKind.backup,
         onAuthenticatedHeader: (value) => header = value,
       )) {
@@ -347,7 +390,8 @@ final class BackupService {
           expectedVault: vault,
           expectedChat: chat,
         );
-        return (snapshot: snapshot, fingerprint: _fingerprint(clear));
+        onVerified?.call(clear);
+        return snapshot;
       } finally {
         clear.fillRange(0, clear.length, 0);
       }

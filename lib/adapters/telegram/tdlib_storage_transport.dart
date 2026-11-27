@@ -9,7 +9,7 @@ import 'tdlib_client.dart';
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
 final class TdlibStorageTransport
-    implements StorageTransport, BoundedStorageDownloads {
+    implements StorageTransport, StorageTopicLookup, BoundedStorageDownloads {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -317,6 +317,12 @@ final class TdlibStorageTransport
         _permit(group.canDeleteMessages && !topic.isGeneral);
         await _request('deleteForumTopic', _topicIds(ref), expects: 'ok');
       });
+
+  @override
+  Future<StorageTopic> inspectTopic(StorageTopicRef ref) => _mapped(() async {
+    await _loadGroup(ref.scope);
+    return _readTopic(ref);
+  });
 
   Future<StorageTopic> _readTopic(StorageTopicRef ref) async {
     final response = await _request(

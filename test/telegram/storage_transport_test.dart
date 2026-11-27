@@ -235,6 +235,27 @@ void main() {
     expect(page.next, isNull);
   });
 
+  test('resolves a renamed bound topic by its exact scoped ID', () async {
+    const ref = (scope: _scope, topicId: 5);
+    final topic = await transport.inspectTopic(ref);
+    expect(topic.ref, ref);
+    expect(topic.name, 'Documents');
+    wire.responders['getForumTopic'] = (_) => {
+      '@type': 'forumTopic',
+      'info': _topicInfo(id: 6),
+    };
+    await expectLater(
+      transport.inspectTopic(ref),
+      throwsA(
+        isA<StorageTransportException>().having(
+          (error) => error.problem,
+          'problem',
+          StorageTransportProblem.malformedResponse,
+        ),
+      ),
+    );
+  });
+
   test(
     'document pages discard cross-topic, foreign and pending messages',
     () async {

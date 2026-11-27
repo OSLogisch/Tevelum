@@ -202,6 +202,11 @@ abstract interface class StorageTransport {
   });
 }
 
+/// Resolves an already selected forum topic by its stable identifier.
+abstract interface class StorageTopicLookup {
+  Future<StorageTopic> inspectTopic(StorageTopicRef ref);
+}
+
 /// Transport capability for bounding a download before requesting remote bytes.
 abstract interface class BoundedStorageDownloads {
   Future<File> downloadDocumentBounded(

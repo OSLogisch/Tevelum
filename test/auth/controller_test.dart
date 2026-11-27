@@ -222,6 +222,13 @@ void main() {
       expect(await restarted.readBackupTopic(), topic);
       await selectChat(-15);
       expect(await restarted.readBackupTopic(), isNull);
+      await expectLater(
+        restarted.forgetBackupTopic(topic),
+        throwsA(isA<StorageTransportException>()),
+      );
+      await selectChat(-12);
+      await restarted.forgetBackupTopic(topic);
+      expect(await restarted.readBackupTopic(), isNull);
     },
   );
 
