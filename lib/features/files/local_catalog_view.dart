@@ -6,16 +6,20 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
+import '../../services/telegram_workspace.dart';
 import 'change_vault_password_dialog.dart';
+import 'folder_destination_dialog.dart';
 import 'local_file_actions.dart';
 import 'vault_password_dialog.dart';
+import 'virtual_topics.dart';
 
 enum _FolderAction { rename, move, delete }
 
 class LocalCatalogView extends StatefulWidget {
-  const LocalCatalogView({super.key, required this.vault});
+  const LocalCatalogView({super.key, required this.vault, this.telegram});
 
   final LocalVault vault;
+  final TelegramWorkspace? telegram;
 
   @override
   State<LocalCatalogView> createState() => _LocalCatalogViewState();
@@ -194,9 +198,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Future<void> _move(CatalogItem item) async {
     final catalog = _catalog;
     if (_busy || catalog == null) return;
-    final target = await showDialog<({String? parent})>(
-      context: context,
-      builder: (_) => _FolderDestinationDialog(catalog: catalog, moving: item),
+    final target = await showCatalogFolderDestination(
+      context,
+      catalog,
+      excludedId: item.id,
     );
     if (target == null || !mounted || target.parent == item.parent) return;
     await _act(() async {
@@ -407,119 +412,19 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               onPressed: _busy ? null : () => _act(() => _load(next: true)),
               child: const Text('Weitere Einträge'),
             ),
+          if (_search.text.trim().isEmpty &&
+              widget.telegram?.liveApproved == true)
+            VirtualTopics(
+              key: ValueKey(parent),
+              catalog: catalog,
+              vault: widget.vault,
+              workspace: widget.telegram!,
+              parent: parent,
+            ),
         ],
       ],
     );
   }
-}
-
-class _FolderDestinationDialog extends StatefulWidget {
-  const _FolderDestinationDialog({required this.catalog, required this.moving});
-  final LocalCatalog catalog;
-  final CatalogItem moving;
-
-  @override
-  State<_FolderDestinationDialog> createState() => _FolderDestinationState();
-}
-
-class _FolderDestinationState extends State<_FolderDestinationDialog> {
-  final _parents = <CatalogItem>[];
-  final _children = <CatalogItem>[];
-  bool _more = false;
-  bool _busy = false;
-  bool _failed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load({bool more = false}) async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _failed = false;
-      if (!more) _children.clear();
-    });
-    try {
-      final last = more ? _children.lastOrNull : null;
-      final page = await widget.catalog.children(
-        CatalogItemKind.folder,
-        parent: _parents.lastOrNull?.id,
-        after: last == null ? null : (order: last.order, id: last.id),
-      );
-      if (mounted)
-        setState(() {
-          _children.addAll(page);
-          _more = page.length == 50;
-        });
-    } on Object {
-      if (mounted) setState(() => _failed = true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: const Text('Zielordner auswählen'),
-    content: SizedBox(
-      width: 440,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (_busy) const LinearProgressIndicator(),
-          if (_failed) const Text('Ordner konnten nicht geladen werden.'),
-          if (_parents.isNotEmpty)
-            ListTile(
-              leading: const Icon(Icons.arrow_upward),
-              title: Text(_parents.last.name),
-              onTap: _busy
-                  ? null
-                  : () {
-                      _parents.removeLast();
-                      _load();
-                    },
-            ),
-          for (final item in _children)
-            if (item.id != widget.moving.id)
-              ListTile(
-                leading: const Icon(Icons.folder_outlined),
-                title: Text(item.name),
-                onTap: _busy
-                    ? null
-                    : () {
-                        _parents.add(item);
-                        _load();
-                      },
-              ),
-          if (_more)
-            TextButton(
-              onPressed: _busy ? null : () => _load(more: true),
-              child: const Text('Weitere Ordner laden'),
-            ),
-        ],
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Abbrechen'),
-      ),
-      FilledButton(
-        onPressed: _busy || _failed
-            ? null
-            : () => Navigator.pop(context, (parent: _parents.lastOrNull?.id)),
-        child: Text(
-          _parents.isEmpty
-              ? 'In die Wurzel verschieben'
-              : 'Hierher verschieben',
-        ),
-      ),
-    ],
-  );
 }
 
 class _FolderNameDialog extends StatefulWidget {

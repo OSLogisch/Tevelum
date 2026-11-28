@@ -10,14 +10,16 @@ import '../files/vault_password_dialog.dart';
 Future<void> showOfflineRemoteCatalog(
   BuildContext context,
   LocalVault vault,
-  StorageScope scope,
-) async {
+  StorageScope scope, {
+  int? topicId,
+}) async {
   var password = await showLocalVaultPassword(context);
   if (!context.mounted || password == null) return;
   Future<OfflineRemoteCatalog>? unlock;
   await showDialog<void>(
     context: context,
     builder: (_) => _OfflineRemoteCatalogDialog(
+      initialTopic: topicId,
       unlock: () {
         final pending = unlock ??= OfflineRemoteCatalog.unlock(
           vault,
@@ -32,9 +34,10 @@ Future<void> showOfflineRemoteCatalog(
 }
 
 class _OfflineRemoteCatalogDialog extends StatefulWidget {
-  const _OfflineRemoteCatalogDialog({required this.unlock});
+  const _OfflineRemoteCatalogDialog({required this.unlock, this.initialTopic});
 
   final Future<OfflineRemoteCatalog> Function() unlock;
+  final int? initialTopic;
 
   @override
   State<_OfflineRemoteCatalogDialog> createState() =>
@@ -55,6 +58,7 @@ class _OfflineRemoteCatalogDialogState
   @override
   void initState() {
     super.initState();
+    _topic = widget.initialTopic;
     _initialize();
   }
 
@@ -72,7 +76,11 @@ class _OfflineRemoteCatalogDialogState
         return;
       }
       _catalog = catalog;
-      await _loadTopics();
+      if (_topic case final topic?) {
+        await _loadManifests(topic);
+      } else {
+        await _loadTopics();
+      }
     } on TvlException catch (error) {
       if (!mounted) return;
       setState(() {
@@ -139,6 +147,7 @@ class _OfflineRemoteCatalogDialogState
       _manifestCursor = null;
       _error = null;
     });
+    if (_topics.isEmpty && _catalog != null) _loadTopics();
   }
 
   @override

@@ -166,7 +166,10 @@ class _WorkspaceState extends State<_Workspace> {
                 ...switch (_section) {
                   _Section.files => [
                     if (_hasVault && widget.vault != null)
-                      LocalCatalogView(vault: widget.vault!)
+                      LocalCatalogView(
+                        vault: widget.vault!,
+                        telegram: widget.telegram,
+                      )
                     else ...[
                       ListTile(
                         leading: const Icon(Icons.lock_outline),

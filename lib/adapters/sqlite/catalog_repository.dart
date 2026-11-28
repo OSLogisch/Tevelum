@@ -55,6 +55,7 @@ final class CatalogItem {
 
 typedef CatalogCursor = ({int order, String id});
 typedef CatalogSearchCursor = ({CatalogItemKind kind, String id});
+typedef TopicPlacement = ({String? parent, int order});
 
 /// The caller supplies a private database path and runs this synchronous
 /// repository on its catalog worker. Each instance owns one workspace's
@@ -75,6 +76,7 @@ final class CatalogRepository {
   static final _idPattern = RegExp(r'^[0-9a-f]{32}$');
   static final _word = RegExp(r'[\p{L}\p{N}]+', unicode: true);
   static const _pageSize = 50;
+  static const _maxTopicBatch = 500;
   static const _maxDepth = 256;
   static const _maxFolders = 100000;
 
@@ -138,7 +140,7 @@ final class CatalogRepository {
     required int accountId,
     required String chat,
   }) {
-    _validateBackupScope(accountId, chat);
+    _validateScope(accountId, chat);
     return _transaction(_db, () {
       final state = _db
           .select(
@@ -195,7 +197,7 @@ final class CatalogRepository {
     required int accountId,
     required String chat,
   }) {
-    _validateBackupScope(accountId, chat);
+    _validateScope(accountId, chat);
     _validateId(snapshotId);
     return _write(() {
       if (revision != expectedRevision) return false;
@@ -210,7 +212,7 @@ final class CatalogRepository {
     required int accountId,
     required String chat,
   }) {
-    _validateBackupScope(accountId, chat);
+    _validateScope(accountId, chat);
     if (snapshot.vault != workspace || snapshot.chat != chat) {
       throw const CatalogException(CatalogError.conflict);
     }
@@ -277,10 +279,148 @@ final class CatalogRepository {
     );
   }
 
-  static void _validateBackupScope(int accountId, String chat) {
+  static void _validateScope(int accountId, String chat) {
     final id = int.tryParse(chat, radix: 10);
     if (accountId <= 0 || id == null || id == 0 || id.toString() != chat) {
-      throw ArgumentError('Invalid backup scope');
+      throw ArgumentError('Invalid catalog scope');
+    }
+  }
+
+  /// Finds persisted placements for up to 500 refs in one account and chat.
+  /// A ref absent from the result is implicitly at the root.
+  Map<String, TopicPlacement> topicPlacements({
+    required int accountId,
+    required String chat,
+    required List<String> topicIds,
+  }) {
+    _validateScope(accountId, chat);
+    return Map.unmodifiable(
+      _readTopicPlacements(accountId, chat, _validateTopicIds(topicIds)),
+    );
+  }
+
+  Map<String, TopicPlacement> _readTopicPlacements(
+    int accountId,
+    String chat,
+    Set<String> ids,
+  ) {
+    if (ids.isEmpty) return const {};
+    final placeholders = List.filled(ids.length, '?').join(', ');
+    final rows = _db.select(
+      '''
+      SELECT id, parent, sort_order FROM topics
+      WHERE workspace = ? AND account_id = ? AND chat = ?
+        AND id IN ($placeholders)
+      ''',
+      [workspace, accountId, chat, ...ids],
+    );
+    return {
+      for (final row in rows)
+        row['id'] as String: (
+          parent: row['parent'] as String?,
+          order: row['sort_order'] as int,
+        ),
+    };
+  }
+
+  /// Lists a page of persisted refs under [parent] in one account and chat.
+  List<CatalogCursor> topicsInFolder({
+    required int accountId,
+    required String chat,
+    String? parent,
+    CatalogCursor? after,
+  }) {
+    _validateScope(accountId, chat);
+    if (parent != null) _validateId(parent);
+    if (after != null) _validateTopicId(after.id);
+    final rows = _db.select(
+      '''
+      SELECT id, sort_order FROM topics
+      WHERE workspace = ? AND account_id = ? AND chat = ? AND parent IS ?
+        ${after == null ? '' : 'AND (sort_order, id) > (?, ?)'}
+      ORDER BY sort_order, id
+      LIMIT $_pageSize
+      ''',
+      [
+        workspace,
+        accountId,
+        chat,
+        parent,
+        if (after != null) ...[after.order, after.id],
+      ],
+    );
+    return List.unmodifiable(
+      rows.map(
+        (row) => (id: row['id'] as String, order: row['sort_order'] as int),
+      ),
+    );
+  }
+
+  /// Appends up to 500 changed refs to [parent] in one transaction, in input order.
+  void moveTopics({
+    required int accountId,
+    required String chat,
+    required List<String> topicIds,
+    String? parent,
+  }) {
+    _validateScope(accountId, chat);
+    if (parent != null) _validateId(parent);
+    final ids = _validateTopicIds(topicIds);
+    if (ids.isEmpty) return;
+
+    _write(() {
+      if (_parentDepth(parent) >= _maxDepth) {
+        throw const CatalogException(CatalogError.limit);
+      }
+      final existing = _readTopicPlacements(accountId, chat, ids);
+      final moved = ids.where((id) => existing[id]?.parent != parent).toList();
+      if (moved.isEmpty) return;
+      var order =
+          _db
+                  .select(
+                    '''
+                SELECT COALESCE(MAX(sort_order), -1) AS last_order FROM topics
+                WHERE workspace = ? AND account_id = ? AND chat = ? AND parent IS ?
+                ''',
+                    [workspace, accountId, chat, parent],
+                  )
+                  .single['last_order']
+              as int;
+      if (order > 0x7fffffffffffffff - moved.length) {
+        throw const CatalogException(CatalogError.limit);
+      }
+      final upsert = _db.prepare('''
+        INSERT INTO topics (workspace, account_id, chat, id, parent, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace, account_id, chat, id) DO UPDATE SET
+          parent = excluded.parent, sort_order = excluded.sort_order
+        ''');
+      try {
+        for (final id in moved) {
+          upsert.execute([workspace, accountId, chat, id, parent, ++order]);
+        }
+      } finally {
+        upsert.dispose();
+      }
+      _bumpRevision();
+    });
+  }
+
+  static Set<String> _validateTopicIds(List<String> topicIds) {
+    if (topicIds.length > _maxTopicBatch) {
+      throw const CatalogException(CatalogError.limit);
+    }
+    final ids = <String>{...topicIds};
+    for (final id in ids) {
+      _validateTopicId(id);
+    }
+    return ids;
+  }
+
+  static void _validateTopicId(String id) {
+    final value = int.tryParse(id, radix: 10);
+    if (value == null || value < 0 || value.toString() != id) {
+      throw ArgumentError('Invalid catalog topic ID');
     }
   }
 
@@ -350,9 +490,12 @@ final class CatalogRepository {
           FROM folders JOIN subtree ON folders.parent = subtree.id
           WHERE folders.workspace = ? AND subtree.depth <= ?
         )
-        SELECT MAX(depth) AS height FROM subtree
+        SELECT MAX(depth + EXISTS (
+          SELECT 1 FROM topics
+          WHERE topics.workspace = ? AND topics.parent = subtree.id
+        )) AS height FROM subtree
         ''',
-                    [id, workspace, _maxDepth],
+                    [id, workspace, _maxDepth, workspace],
                   )
                   .single['height']
               as int;
@@ -368,8 +511,8 @@ final class CatalogRepository {
     });
   }
 
-  /// Deletes an empty folder. Children and locally organized files are
-  /// protected by restrictive foreign keys.
+  /// Deletes an empty folder. Child folders, files, and topics are protected
+  /// by restrictive foreign keys.
   void deleteFolder(String id) {
     _validateId(id);
     _write(() {
