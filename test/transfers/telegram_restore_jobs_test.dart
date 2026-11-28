@@ -197,6 +197,65 @@ void main() {
   }
 
   test(
+    'rebuilds in durable batches and overlaps the current first page',
+    () async {
+      final jobs = createJobs();
+      storage.rebuildPages = {
+        null: StoragePage([storage._documents[storage.manifest]!], 100),
+        100: const StoragePage([], 90),
+        90: const StoragePage([], 80),
+        80: const StoragePage([], 70),
+        70: const StoragePage([], null),
+      };
+      expect(await jobs.rebuildCatalog(password: _password, topic: _topic), (
+        completed: false,
+        scannedPages: 4,
+      ));
+      expect(storage.rebuildRequests, [null, 100, 90, 80]);
+      storage.rebuildRequests.clear();
+      expect(
+        await createJobs().rebuildCatalog(password: _password, topic: _topic),
+        (completed: true, scannedPages: 1),
+      );
+      expect(storage.rebuildRequests, [null, 70]);
+      storage.rebuildRequests.clear();
+      expect(await jobs.rebuildCatalog(password: _password, topic: _topic), (
+        completed: true,
+        scannedPages: 0,
+      ));
+      expect(storage.rebuildRequests, isEmpty);
+      final page = await jobs.cachedPage(password: _password, topic: _topic);
+      expect(page.items.single.metadata.name, 'fixture.bin');
+    },
+  );
+
+  test('interrupted rebuild resumes at the last committed cursor', () async {
+    final jobs = createJobs();
+    var cancelled = false;
+    storage.rebuildPages = {
+      null: StoragePage([storage._documents[storage.manifest]!], 100),
+      100: const StoragePage([], null),
+    };
+    storage.onListRebuild = (cursor) {
+      if (cursor == 100) cancelled = true;
+    };
+    await expectLater(
+      jobs.rebuildCatalog(
+        password: _password,
+        topic: _topic,
+        isCancelled: () => cancelled,
+      ),
+      throwsA(isA<TelegramRestoreCancelled>()),
+    );
+    storage.rebuildRequests.clear();
+    expect(
+      await createJobs().rebuildCatalog(password: _password, topic: _topic),
+      (completed: true, scannedPages: 1),
+    );
+    expect(storage.rebuildRequests, [null, 100]);
+  });
+
+  test(
     'rechecks the exact cached message and indexes an authenticated edit',
     () async {
       final jobs = createJobs();
@@ -529,6 +588,9 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
   bool rejectListing = false;
   bool rejectDownload = false;
   void Function()? onInspected;
+  Map<int?, StoragePage<StorageDocument, int>>? rebuildPages;
+  final rebuildRequests = <int?>[];
+  void Function(int? cursor)? onListRebuild;
 
   StorageDocumentRef get manifest => _documents.keys.last;
   StorageDocumentRef get fragment => _documents.keys.first;
@@ -575,6 +637,11 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
     bool includeNonstandardNames = false,
   }) async {
     if (rejectListing) throw StateError('Exact recheck requested a page');
+    if (rebuildPages case final pages?) {
+      rebuildRequests.add(cursor);
+      onListRebuild?.call(cursor);
+      return pages[cursor]!;
+    }
     return StoragePage(
       _documents.values
           .where(

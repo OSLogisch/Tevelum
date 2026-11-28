@@ -31,6 +31,7 @@ enum _Operation {
 
 typedef _ManifestMutation = ({RemoteManifestRevision revision, String? name});
 typedef _RestoreProgress = ({int verified, int total});
+typedef TelegramCatalogRebuildStep = ({bool completed, int scannedPages});
 
 typedef _Request = ({
   SendPort reply,
@@ -54,6 +55,7 @@ typedef _WorkerInput = ({
   bool deepScan,
   _ManifestMutation? mutation,
   CachedRemoteManifest? recheck,
+  bool? restartRebuild,
   StorageTopicRef topic,
   int? pageCursor,
   bool readCache,
@@ -138,6 +140,19 @@ final class TelegramRestoreJobs {
     isCancelled: isCancelled,
   );
 
+  /// Rebuilds a bounded batch without clearing previously authenticated data.
+  Future<TelegramCatalogRebuildStep> rebuildCatalog({
+    required String password,
+    required StorageTopicRef topic,
+    bool restart = false,
+    bool Function()? isCancelled,
+  }) => _run(
+    password: password,
+    topic: topic,
+    restartRebuild: restart,
+    isCancelled: isCancelled,
+  );
+
   /// Renames the exact document represented by the selected authenticated row.
   /// Cancellation is accepted only before the owner isolate dispatches the edit.
   Future<RemoteManifestFile> renameManifest({
@@ -178,6 +193,7 @@ final class TelegramRestoreJobs {
     bool deepScan = false,
     _ManifestMutation? mutation,
     CachedRemoteManifest? recheck,
+    bool? restartRebuild,
     int? pageCursor,
     bool readCache = false,
     RemoteCatalogCursor? cacheCursor,
@@ -212,6 +228,7 @@ final class TelegramRestoreJobs {
         deepScan: deepScan,
         mutation: mutation,
         recheck: recheck,
+        restartRebuild: restartRebuild,
         topic: topic,
         pageCursor: pageCursor,
         readCache: readCache,
@@ -270,6 +287,9 @@ final class TelegramRestoreJobs {
           case final RemoteManifestFile file:
             _checkCancellation(cancelled);
             return file as T;
+          case final TelegramCatalogRebuildStep step:
+            _checkCancellation(cancelled);
+            return step as T;
           case final TelegramManifestDeletion deletion:
             return deletion as T;
           case final Exception error:
@@ -432,6 +452,7 @@ final class TelegramRestoreJobs {
           final manifest = input.manifest;
           final mutation = input.mutation;
           final cached = input.recheck;
+          final restartRebuild = input.restartRebuild;
           if (mutation != null) {
             result = await _mutateManifest(
               input,
@@ -442,6 +463,16 @@ final class TelegramRestoreJobs {
               archive,
               master,
               available,
+            );
+          } else if (restartRebuild != null) {
+            result = await _rebuildCatalog(
+              input,
+              wire,
+              sodium,
+              archive,
+              master,
+              available,
+              restart: restartRebuild,
             );
           } else if (cached != null) {
             final row =
@@ -529,6 +560,59 @@ final class TelegramRestoreJobs {
       Isolate.exit(input.events, error);
     } on Object {
       Isolate.exit(input.events, _workerFailure);
+    }
+  }
+
+  static Future<TelegramCatalogRebuildStep> _rebuildCatalog(
+    _WorkerInput input,
+    _RestoreWire wire,
+    Sodium sodium,
+    TvlArchive archive,
+    SecureKey master,
+    Future<int> Function()? available, {
+    required bool restart,
+  }) async {
+    const batchPages = 4;
+    final catalog = await _openCatalog(input, sodium, master);
+    try {
+      final checkpoint = restart ? null : catalog.readRebuildCheckpoint();
+      if (checkpoint?.completed == true)
+        return (completed: true, scannedPages: 0);
+      if (checkpoint == null) {
+        await wire.checkCacheWrite();
+        catalog.writeRebuildCheckpoint((cursor: null, completed: false));
+      }
+      final index = RemoteManifestIndex(
+        wire,
+        archive,
+        sodium,
+        input.topic,
+        availableBytes: available,
+      );
+      var cursor = checkpoint?.cursor;
+      if (cursor != null) {
+        final recent = await index.scanPage(masterKey: master);
+        await wire.checkCacheWrite();
+        catalog.putPage(recent.items);
+      }
+      for (var count = 1; count <= batchPages; count++) {
+        final page = await index.scanPage(masterKey: master, cursor: cursor);
+        final next = page.next;
+        if (cursor != null && next != null && next >= cursor) {
+          throw const StorageTransportException(
+            StorageTransportProblem.malformedResponse,
+          );
+        }
+        await wire.checkCacheWrite();
+        // If interrupted after putPage, replaying the page is safe.
+        catalog.putPage(page.items);
+        catalog.writeRebuildCheckpoint((cursor: next, completed: next == null));
+        if (next == null) return (completed: true, scannedPages: count);
+        cursor = next;
+      }
+      return (completed: false, scannedPages: batchPages);
+    } finally {
+      catalog.close();
     }
   }
 

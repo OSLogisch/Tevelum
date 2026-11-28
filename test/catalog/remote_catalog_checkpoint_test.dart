@@ -1,0 +1,206 @@
+@TestOn('linux')
+library;
+
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sodium/sodium.dart';
+import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
+import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+const _workspace = 'ffffffffffffffffffffffffffffffff';
+const _topic = (scope: (accountId: 3, chatId: -100123), topicId: 11);
+
+void main() {
+  late Sodium sodium;
+  late SecureKey master;
+  late Directory root;
+  late String path;
+  final installationId = Uint8List(16);
+
+  setUpAll(() async {
+    configureNativeSqlite();
+    sodium = await SodiumInit.init(
+      () => DynamicLibrary.open('libsodium.so.23'),
+    );
+  });
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('tvl-remote-checkpoints-');
+    addTearDown(() => root.delete(recursive: true));
+    path = '${root.path}/remote.sqlite3';
+    master = sodium.secureRandom(32);
+    addTearDown(master.dispose);
+  });
+
+  SqliteRemoteCatalog open({
+    String workspace = _workspace,
+    StorageTopicRef topic = _topic,
+    SecureKey? key,
+    bool readOnly = false,
+  }) {
+    final catalog = SqliteRemoteCatalog.open(
+      path: path,
+      sodium: sodium,
+      masterKey: key ?? master,
+      installationId: installationId,
+      workspace: workspace,
+      topic: topic,
+      readOnly: readOnly,
+    );
+    addTearDown(catalog.close);
+    return catalog;
+  }
+
+  final corrupt = throwsA(
+    isA<CatalogException>().having(
+      (error) => error.code,
+      'code',
+      CatalogError.corrupt,
+    ),
+  );
+
+  test('persists the next cursor and distinguishes a completed rebuild', () {
+    final catalog = open();
+    expect(catalog.readRebuildCheckpoint(), isNull);
+    catalog.writeRebuildCheckpoint((cursor: null, completed: false));
+    expect(catalog.readRebuildCheckpoint(), (cursor: null, completed: false));
+    catalog.writeRebuildCheckpoint((cursor: 273, completed: false));
+    catalog.close();
+
+    final reopened = open();
+    expect(reopened.readRebuildCheckpoint(), (cursor: 273, completed: false));
+    expect(
+      () => reopened.writeRebuildCheckpoint((cursor: 0, completed: false)),
+      throwsArgumentError,
+    );
+    expect(
+      () => reopened.writeRebuildCheckpoint((cursor: 273, completed: true)),
+      throwsArgumentError,
+    );
+    expect(reopened.readRebuildCheckpoint(), (cursor: 273, completed: false));
+    reopened.writeRebuildCheckpoint((cursor: null, completed: true));
+    reopened.close();
+
+    final offline = open(readOnly: true);
+    expect(offline.readRebuildCheckpoint(), (cursor: null, completed: true));
+  });
+
+  test('authenticates rebuild cursor against the entire catalog scope', () {
+    final catalog = open();
+    catalog.writeRebuildCheckpoint((cursor: 273, completed: false));
+    final wrongKey = sodium.secureRandom(32);
+    addTearDown(wrongKey.dispose);
+    expect(open(key: wrongKey).readRebuildCheckpoint, corrupt);
+
+    final raw = sqlite3.open(path);
+    addTearDown(raw.dispose);
+    final checkpoint = raw
+        .select('SELECT payload FROM remote_rebuild_checkpoints')
+        .single['payload'];
+    for (final (workspace, accountId, chatId, topicId) in [
+      ('0' * 32, 3, -100123, 11),
+      (_workspace, 4, -100123, 11),
+      (_workspace, 3, -100124, 11),
+      (_workspace, 3, -100123, 12),
+    ]) {
+      final other = open(
+        workspace: workspace,
+        topic: (
+          scope: (accountId: accountId, chatId: chatId),
+          topicId: topicId,
+        ),
+      );
+      expect(other.readRebuildCheckpoint(), isNull);
+      raw.execute(
+        'INSERT INTO remote_rebuild_checkpoints VALUES (?, ?, ?, ?, ?)',
+        [workspace, accountId, chatId, topicId, checkpoint],
+      );
+      expect(other.readRebuildCheckpoint, corrupt);
+    }
+    raw.execute('UPDATE remote_rebuild_checkpoints SET payload = zeroblob(40)');
+    expect(catalog.readRebuildCheckpoint, corrupt);
+  });
+
+  test(
+    'retains v1 manifest evidence from WAL on offline open and migration',
+    () {
+      const objectId = '00000000000000000000000000000000';
+      final digest = 'a' * 64;
+      final key = sodium.secureCopy(
+        sodium.crypto.genericHash(
+          message: TvlKeyDomains.local(installationId, TvlLocalKey.row),
+          key: master,
+          outLen: 32,
+        ),
+      );
+      addTearDown(key.dispose);
+      final nonce = Uint8List(24);
+      final ciphertext = sodium.crypto.aeadXChaCha20Poly1305IETF.encrypt(
+        message: utf8.encode(
+          jsonEncode([digest, 'legacy.txt', 100, null, 0, null, 1]),
+        ),
+        nonce: nonce,
+        key: key,
+        additionalData: utf8.encode(
+          '[1,"remote_manifests","payload",'
+          '["$_workspace","3","-100123","11","17","$objectId"]]',
+        ),
+      );
+      final raw = sqlite3.open(path);
+      addTearDown(raw.dispose);
+      // Keep the v1 connection open so its newest committed pages stay in WAL.
+      raw.execute('''
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        PRAGMA application_id = 0x54564c52;
+        PRAGMA user_version = 1;
+        CREATE TABLE remote_manifests (
+          workspace TEXT, account_id INTEGER, chat_id INTEGER, topic_id INTEGER,
+          message_id INTEGER, object_id TEXT, deleted INTEGER, payload BLOB,
+          PRIMARY KEY (workspace, account_id, chat_id, topic_id, message_id)
+        ) WITHOUT ROWID;
+      ''');
+      raw.execute(
+        'INSERT INTO remote_manifests VALUES (?, 3, -100123, 11, 17, ?, 0, ?)',
+        [
+          _workspace,
+          objectId,
+          Uint8List.fromList([...nonce, ...ciphertext]),
+        ],
+      );
+
+      final offline = open(readOnly: true);
+      expect(offline.readRebuildCheckpoint(), isNull);
+      expect(offline.readPage().items.single.metadata.name, 'legacy.txt');
+      offline.close();
+
+      final migrated = open();
+      expect(migrated.readRebuildCheckpoint(), isNull);
+      migrated.writeRebuildCheckpoint((cursor: null, completed: true));
+      expect(migrated.readPage().items.single.fingerprint, digest);
+      migrated.close();
+
+      final backupDir = root.listSync().whereType<Directory>().single;
+      final backup = sqlite3.open(
+        backupDir.listSync().whereType<File>().single.path,
+        mode: OpenMode.readOnly,
+      );
+      addTearDown(backup.dispose);
+      expect(backup.userVersion, 1);
+      expect(
+        backup
+            .select('SELECT message_id FROM remote_manifests')
+            .single['message_id'],
+        17,
+      );
+    },
+  );
+}
