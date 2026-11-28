@@ -65,6 +65,7 @@ void main() {
 
   TelegramRestore restore({
     int? availableBytes,
+    SecureKey? resumeRowKey,
     int maxDeepScanDownloads = 128,
     int maxDeepScanExtraBytes = TelegramRestore.defaultMaxDeepScanExtraBytes,
   }) => TelegramRestore(
@@ -73,8 +74,72 @@ void main() {
     sodium,
     staging,
     availableBytes: availableBytes == null ? null : () async => availableBytes,
+    resumeRowKey: resumeRowKey,
+    resumeLockDirectory: staging.parent,
     maxDeepScanDownloads: maxDeepScanDownloads,
     maxDeepScanExtraBytes: maxDeepScanExtraBytes,
+  );
+
+  test(
+    'resumes after an interrupted download and drops its uncommitted tail',
+    () async {
+      final key = sodium.secureRandom(32);
+      addTearDown(key.dispose);
+      final manifest = documents.last.ref;
+      final first = documents.first.ref;
+      storage.unavailable = documents[1].ref;
+      await expectLater(
+        restore(
+          resumeRowKey: key,
+        ).restore(manifestRef: manifest, masterKey: master),
+        throwsA(isA<StorageTransportException>()),
+      );
+      final pending = await staging.list().single;
+      expect(pending.path, contains('tvl-resume-'));
+      await File(
+        '${pending.path}/payload',
+      ).writeAsBytes([0xaa], mode: FileMode.append);
+      storage.unavailable = null;
+      storage.released.clear();
+      final result = await restore(
+        resumeRowKey: key,
+      ).restore(manifestRef: manifest, masterKey: master);
+      expect(await result.files.single.readAsBytes(), original);
+      expect(storage.released, isNot(contains(first)));
+      expect(await Directory(pending.path).exists(), isFalse);
+      expect((await staging.list().single).path, result.directory.path);
+    },
+  );
+
+  test(
+    'rejects a manipulated prefix before borrowing another fragment',
+    () async {
+      final key = sodium.secureRandom(32);
+      addTearDown(key.dispose);
+      final manifest = documents.last.ref;
+      storage.unavailable = documents[1].ref;
+      await expectLater(
+        restore(
+          resumeRowKey: key,
+        ).restore(manifestRef: manifest, masterKey: master),
+        throwsA(isA<StorageTransportException>()),
+      );
+      final pending = await staging.list().single;
+      final payload = File('${pending.path}/payload');
+      final bytes = await payload.readAsBytes();
+      bytes[0] ^= 1;
+      await payload.writeAsBytes(bytes, flush: true);
+      storage.unavailable = null;
+      storage.released.clear();
+      await expectLater(
+        restore(
+          resumeRowKey: key,
+        ).restore(manifestRef: manifest, masterKey: master),
+        throwsA(isA<TvlException>()),
+      );
+      expect(storage.released, [manifest]);
+      expect(await staging.list().isEmpty, isTrue);
+    },
   );
 
   test(
@@ -361,6 +426,7 @@ final class _Storage implements StorageTransport {
   final deepScanPages = <int?, StoragePage<StorageDocument, int>>{};
   final deepScanCursors = <int?>[];
   final released = <StorageDocumentRef>[];
+  StorageDocumentRef? unavailable;
   StorageDocumentRef? _cached;
 
   StorageDocument add(
@@ -415,6 +481,11 @@ final class _Storage implements StorageTransport {
   }) async {
     expect(_cached, isNull);
     expect(ref.topic, _topic);
+    if (ref == unavailable) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
     if (!includeNonstandardName) {
       expect(
         records[ref]!.name,

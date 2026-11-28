@@ -525,25 +525,47 @@ final class TelegramRestoreJobs {
             }
             result = page;
           } else {
-            result =
-                await TelegramRestore(
-                  wire,
-                  archive,
-                  sodium,
-                  Directory(input.cachePath),
-                  availableBytes: available,
-                ).restore(
-                  manifestRef: manifest,
-                  masterKey: master,
-                  deepScan: input.deepScan,
-                  onProgress: (verified, total) {
-                    final _RestoreProgress progress = (
-                      verified: verified,
-                      total: total,
-                    );
-                    input.events.send(progress);
-                  },
-                );
+            final root = Directory(input.rootPath);
+            final installation = await LocalCatalog.installationId(
+              root,
+              sodium.randombytes.buf(16),
+            );
+            final derived = sodium.crypto.genericHash(
+              message: TvlKeyDomains.local(installation, TvlLocalKey.row),
+              key: master,
+              outLen: 32,
+            );
+            final SecureKey rowKey;
+            try {
+              rowKey = sodium.secureCopy(derived);
+            } finally {
+              derived.fillRange(0, derived.length, 0);
+            }
+            try {
+              result =
+                  await TelegramRestore(
+                    wire,
+                    archive,
+                    sodium,
+                    Directory(input.cachePath),
+                    availableBytes: available,
+                    resumeRowKey: rowKey,
+                    resumeLockDirectory: root,
+                  ).restore(
+                    manifestRef: manifest,
+                    masterKey: master,
+                    deepScan: input.deepScan,
+                    onProgress: (verified, total) {
+                      final _RestoreProgress progress = (
+                        verified: verified,
+                        total: total,
+                      );
+                      input.events.send(progress);
+                    },
+                  );
+            } finally {
+              rowKey.dispose();
+            }
           }
         }
       } finally {

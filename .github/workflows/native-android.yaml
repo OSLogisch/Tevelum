@@ -50,8 +50,9 @@ jobs:
           df -h .
       - name: Build unsigned per-ABI release APKs
         run: |
-          flutter build apk --release --split-per-abi --no-pub \
+          flutter build apk --release --split-per-abi \
             --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.lock
       - name: Verify APK contents and 16 KiB ZIP alignment
         run: |
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"

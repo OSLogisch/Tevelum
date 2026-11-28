@@ -8,6 +8,7 @@ import 'package:tvl_core/tvl_core.dart';
 import 'local_archive_inputs.dart';
 import 'provider_archive.dart';
 import 'storage_transport.dart';
+import 'telegram_restore_scratch.dart';
 
 /// Restore one explicitly selected Telegram manifest. The transport must
 /// validate that downloaded files belong to its controlled cache directory.
@@ -18,11 +19,15 @@ final class TelegramRestore {
     this._sodium,
     this._privateCache, {
     Future<int> Function()? availableBytes,
+    SecureKey? resumeRowKey,
+    Directory? resumeLockDirectory,
     this.maxSearchPages = 20,
     this.maxCandidatesPerPart = 16,
     this.maxDeepScanDownloads = 128,
     this.maxDeepScanExtraBytes = defaultMaxDeepScanExtraBytes,
-  }) : _availableBytes = availableBytes {
+  }) : _availableBytes = availableBytes,
+       _resumeRowKey = resumeRowKey,
+       _resumeLockDirectory = resumeLockDirectory ?? _privateCache {
     if (maxSearchPages < 1 ||
         maxCandidatesPerPart < 1 ||
         maxDeepScanDownloads < 1 ||
@@ -36,6 +41,8 @@ final class TelegramRestore {
   final Sodium _sodium;
   final Directory _privateCache;
   final Future<int> Function()? _availableBytes;
+  final SecureKey? _resumeRowKey;
+  final Directory _resumeLockDirectory;
   final int maxSearchPages;
   final int maxCandidatesPerPart;
   final int maxDeepScanDownloads;
@@ -70,10 +77,23 @@ final class TelegramRestore {
       throw _limit;
     }
     await _checkSpace(storedBytes, 0);
-    final manifest = await _archive.readManifest(
-      _downloadManifest(manifestRef, storedBytes),
-      masterKey,
-    );
+    final resumeKey = _resumeRowKey;
+    final digest = resumeKey == null
+        ? null
+        : _sodium.crypto.genericHash.createConsumer(outLen: 32);
+    final TvlManifest manifest;
+    final Uint8List? fingerprint;
+    try {
+      manifest = await _archive.readManifest(
+        _downloadManifest(manifestRef, storedBytes).map((chunk) {
+          digest?.add(chunk);
+          return chunk;
+        }),
+        masterKey,
+      );
+    } finally {
+      fingerprint = await digest?.close();
+    }
     if (selected.name != '${manifest.objectId}.tvlm') throw _conflict;
     final scan = deepScan
         ? _DeepScan(
@@ -85,30 +105,54 @@ final class TelegramRestore {
             maxDeepScanExtraBytes,
           )
         : null;
-    // The cache retains at most one TDLib fragment while plaintext grows.
-    final largest = manifest.parts.fold<int>(
-      0,
-      (maxPart, part) => max(maxPart, part.storedBytes),
-    );
-    await _checkSpace(manifest.size, largest);
-    onProgress?.call(0, manifest.size);
-
     TvlManifest.checkName(manifest.name);
-    final stage = await _privateCache.createTemp('tvl-stage-');
+    final scratch = resumeKey == null
+        ? null
+        : await TelegramRestoreScratch.open(
+            cache: _privateCache,
+            lockDirectory: _resumeLockDirectory,
+            sodium: _sodium,
+            rowKey: resumeKey,
+            ref: manifestRef,
+            fingerprint: fingerprint!,
+          );
+    Directory? stage;
+    var preserve = false;
+    var scratchClosed = false;
     try {
+      final checkpoint = scratch?.checkpoint;
+      final completed = checkpoint?.completedParts ?? 0;
+      final prefixBytes = checkpoint?.plainBytes ?? 0;
+      if (completed > manifest.parts.length || prefixBytes > manifest.size)
+        throw _conflict;
+      // The cache retains at most one TDLib fragment while plaintext grows.
+      final largest = manifest.parts
+          .skip(completed)
+          .fold<int>(0, (maxPart, part) => max(maxPart, part.storedBytes));
+      await _checkSpace(manifest.size - prefixBytes, largest);
+      onProgress?.call(0, manifest.size);
+      stage = await _privateCache.createTemp('tvl-stage-');
       final file = File(
         '${stage.path}${Platform.pathSeparator}${manifest.name}',
       );
-      await file.create(exclusive: true);
-      final output = await file.open(mode: FileMode.writeOnly);
+      if (scratch == null) await file.create(exclusive: true);
+      final output =
+          await (scratch?.openOutput() ?? file.open(mode: FileMode.writeOnly));
+      RandomAccessFile? reader;
       try {
-        var verified = 0;
+        if (checkpoint != null) reader = await scratch!.openPrefix();
+        var verified = prefixBytes;
         await _archive.restore(
           masterKey: masterKey,
           manifest: manifest,
           open: (part) =>
               _fragment(manifestRef.topic, manifest.objectId, part, scan),
           stage: (bytes) => output.writeFrom(bytes),
+          resumeFrom: checkpoint,
+          readPrefix: reader?.read,
+          onCheckpoint: scratch == null
+              ? null
+              : (next) => scratch.save(output, next),
           onFragmentVerified: (part) {
             verified += part.plainBytes;
             onProgress?.call(verified, manifest.size);
@@ -116,12 +160,29 @@ final class TelegramRestore {
         );
         await output.flush();
       } finally {
-        await output.close();
+        try {
+          await reader?.close();
+        } finally {
+          await output.close();
+        }
+      }
+      if (scratch != null) {
+        await scratch.publish(file.path);
+        scratchClosed = true;
+        await scratch.close(preserve: false);
       }
       return (directory: stage, files: [file], manifest: manifest);
-    } catch (_) {
-      await stage.delete(recursive: true);
+    } catch (error) {
+      preserve =
+          error is ProviderSpaceException ||
+          error is StorageTransportException &&
+              (error.problem == StorageTransportProblem.unavailable ||
+                  error.problem == StorageTransportProblem.rateLimited ||
+                  error.problem == StorageTransportProblem.outcomeUnknown);
+      await stage?.delete(recursive: true);
       rethrow;
+    } finally {
+      if (!scratchClosed) await scratch?.close(preserve: preserve);
     }
   }
 

@@ -186,6 +186,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     });
     try {
       await action();
+    } on ProviderSpaceException {
+      if (mounted)
+        setState(
+          () => _status = 'Im privaten Zwischenspeicher ist zu wenig Platz.',
+        );
     } on StorageTransportException catch (error) {
       if (mounted)
         setState(
@@ -589,6 +594,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       );
     } on TelegramRestoreCancelled {
       if (mounted) setState(() => _status = 'Wiederherstellung abgebrochen.');
+      return;
+    } on StorageTransportException catch (error) {
+      if (error.problem != StorageTransportProblem.unavailable &&
+          error.problem != StorageTransportProblem.outcomeUnknown)
+        rethrow;
+      if (mounted)
+        setState(
+          () => _status =
+              'Die Übertragung wurde unterbrochen. Öffne dieselbe Datei erneut, sobald Telegram erreichbar ist. Gespeicherte Fragmente werden vorher geprüft.',
+        );
       return;
     } finally {
       if (mounted) setState(() => _restoreInProgress = false);

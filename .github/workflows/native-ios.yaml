@@ -102,7 +102,8 @@ jobs:
           (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
       - name: Build and verify the unsigned device app
         run: |
-          flutter build ios --release --no-codesign --no-pub
+          flutter build ios --release --no-codesign
+          git diff --exit-code -- pubspec.lock
           app=build/ios/iphoneos/Runner.app
           python3 native/ios/build.py --verify-app "$app"
           package=build/tevelum-ios-arm64-unsigned

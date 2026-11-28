@@ -14,6 +14,22 @@ typedef TvlReadChunk = Future<Uint8List> Function(int maxBytes);
 typedef TvlWriteDocument =
     Future<void> Function(String name, Stream<Uint8List> bytes);
 
+/// Evidence for the verified, unpublished plaintext ending at a part boundary.
+/// Store this value in an authenticated journal bound to the restore operation.
+final class TvlRestoreCheckpoint {
+  const TvlRestoreCheckpoint({
+    required this.completedParts,
+    required this.plainBytes,
+    required this.prefixHash,
+    required this.compression,
+  });
+
+  final int completedParts;
+  final int plainBytes;
+  final String prefixHash;
+  final TvlCompression compression;
+}
+
 /// Coordinates one complete TVL document set on a worker isolate.
 /// Callers own the source, destinations and any transaction around the set.
 final class TvlArchive {
@@ -166,20 +182,74 @@ final class TvlArchive {
   /// Writes only authenticated records to [stage]. Publish the stage only
   /// when this method returns successfully, and discard it on any error.
   /// [onFragmentVerified] reports a fragment after its length and hash match.
+  /// [onCheckpoint] is awaited before opening the next fragment. The caller
+  /// can flush the stage and persist the new checkpoint in that order.
+  /// To resume, [readPrefix] must read exactly the staged prefix from offset
+  /// zero, honor its byte limit and return empty at EOF. Replay completes
+  /// before [open] or [stage] is called.
   Future<void> restore({
     required SecureKey masterKey,
     required TvlManifest manifest,
     required Stream<List<int>> Function(TvlManifestPart part) open,
     required Future<void> Function(Uint8List chunk) stage,
     void Function(TvlManifestPart part)? onFragmentVerified,
+    TvlRestoreCheckpoint? resumeFrom,
+    TvlReadChunk? readPrefix,
+    Future<void> Function(TvlRestoreCheckpoint checkpoint)? onCheckpoint,
   }) async {
+    if ((resumeFrom == null) != (readPrefix == null)) {
+      throw ArgumentError(
+        'resumeFrom and readPrefix must be supplied together',
+      );
+    }
     final codecs = <TvlRecordCodec>{};
+    var chain = '';
+    var completedBytes = 0;
     final content = _hash();
     String contentHash;
     try {
-      for (final part in manifest.parts) {
+      if (resumeFrom != null) {
+        final count = resumeFrom.completedParts;
+        if (count < 1 || count > manifest.parts.length) throw _mismatch;
+        final parts = manifest.parts.take(count);
+        completedBytes = parts.fold<int>(0, (n, part) => n + part.plainBytes);
+        if (completedBytes != resumeFrom.plainBytes) throw _mismatch;
+        final read = readPrefix!;
+        for (final part in parts) {
+          final plainHash = _hash();
+          late Uint8List digest;
+          try {
+            var remaining = part.plainBytes;
+            while (remaining > 0) {
+              final limit = min(remaining, TvlRecords.maxPlaintextBytes);
+              final bytes = await read(limit);
+              if (bytes.isEmpty || bytes.length > limit) throw _mismatch;
+              plainHash.add(bytes);
+              content.add(bytes);
+              remaining -= bytes.length;
+            }
+          } finally {
+            digest = await plainHash.close();
+          }
+          chain = _extendPrefix(manifest, part, chain, digest);
+        }
+        if (_checkpointHash(chain, resumeFrom.compression) !=
+                resumeFrom.prefixHash ||
+            (await read(1)).isNotEmpty) {
+          throw _mismatch;
+        }
+        if (resumeFrom.compression != TvlCompression.zstd) {
+          codecs.add(TvlRecordCodec.raw);
+        }
+        if (resumeFrom.compression != TvlCompression.raw) {
+          codecs.add(TvlRecordCodec.zstd);
+        }
+      }
+      for (final part in manifest.parts.skip(resumeFrom?.completedParts ?? 0)) {
         final partHash = _hash();
         var stored = 0;
+        final plainHash = onCheckpoint == null ? null : _hash();
+        Uint8List? digest;
         var plain = 0;
         String hash;
         try {
@@ -208,11 +278,13 @@ final class TvlArchive {
             onRecord: codecs.add,
           );
           await for (final bytes in decoded) {
+            plainHash?.add(bytes);
             plain += bytes.length;
             content.add(bytes);
             await stage(bytes);
           }
         } finally {
+          digest = await plainHash?.close();
           hash = _hex(await partHash.close());
         }
         if (stored != part.storedBytes ||
@@ -221,6 +293,19 @@ final class TvlArchive {
           throw _mismatch;
         }
         onFragmentVerified?.call(part);
+        if (onCheckpoint != null) {
+          chain = _extendPrefix(manifest, part, chain, digest!);
+          completedBytes += plain;
+          final compression = _compression(codecs);
+          await onCheckpoint(
+            TvlRestoreCheckpoint(
+              completedParts: part.number,
+              plainBytes: completedBytes,
+              prefixHash: _checkpointHash(chain, compression),
+              compression: compression,
+            ),
+          );
+        }
       }
     } finally {
       contentHash = _hex(await content.close());
@@ -230,6 +315,24 @@ final class TvlArchive {
       throw _mismatch;
     }
   }
+
+  // All fields are canonical decimal, lowercase hex or fixed enum names.
+  // Domains and field separators keep the transcripts unambiguous.
+  String _extendPrefix(
+    TvlManifest manifest,
+    TvlManifestPart part,
+    String previous,
+    Uint8List digest,
+  ) => _hashText(
+    'tvl.restore.part.v1|${manifest.objectId}|${manifest.contentHash}|'
+    '${part.number}|${part.plainBytes}|${part.hash}|$previous|${_hex(digest)}',
+  );
+
+  String _checkpointHash(String chain, TvlCompression compression) =>
+      _hashText('tvl.restore.checkpoint.v1|$chain|${compression.name}');
+
+  String _hashText(String value) =>
+      _hex(_sodium.crypto.genericHash(message: utf8.encode(value), outLen: 32));
 
   /// TVL Auto mode uses one bounded sample and skips common compressed formats.
   bool shouldCompressAutomatically(Uint8List bytes) {
