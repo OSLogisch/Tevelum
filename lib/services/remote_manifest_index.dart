@@ -196,10 +196,8 @@ final class RemoteManifestIndex {
         maxBytes: size,
       );
     } on StorageTransportException catch (error) {
-      if (error.problem == StorageTransportProblem.notFound) {
-        return RemoteManifestFile._(id, candidate, const [], false);
-      }
-      if (error.problem == StorageTransportProblem.invalidDocument) {
+      if (error.problem == StorageTransportProblem.notFound ||
+          error.problem == StorageTransportProblem.invalidDocument) {
         return RemoteManifestFile._(id, candidate, const [], true);
       }
       rethrow;

@@ -1,10 +1,12 @@
 @TestOn('linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
@@ -167,6 +169,153 @@ void main() {
     final result = await jobs.inspectPage(password: _password, topic: _topic);
     return result.items.single.revisions.single;
   }
+
+  Future<CachedRemoteManifest> cacheManifest(TelegramRestoreJobs jobs) async {
+    await selectManifest(jobs);
+    return (await jobs.cachedPage(
+      password: _password,
+      topic: _topic,
+    )).items.single;
+  }
+
+  test(
+    'rechecks the exact cached message and indexes an authenticated edit',
+    () async {
+      final jobs = createJobs();
+      final prior = await cacheManifest(jobs);
+      final sodium = await LocalVault.openSodium();
+      final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
+      final key = TvlVaultCrypto(
+        sodium,
+      ).unwrap(await vault.readWrapper(), _password);
+      try {
+        final old = storage._data[prior.ref]!;
+        final header = TvlHeader.decode(old.sublist(0, TvlHeader.length));
+        final plaintext = await codec
+            .decode(
+              Stream.value(old),
+              masterKey: key,
+              expectedKind: TvlKind.manifest,
+            )
+            .expand((chunk) => chunk)
+            .toList();
+        final json = jsonDecode(utf8.decode(plaintext)) as Map<String, dynamic>;
+        json['name'] = 'updated.bin';
+        final renewed = await codec
+            .encode(
+              Stream.value(utf8.encode(jsonEncode(json))),
+              masterKey: key,
+              kind: TvlKind.manifest,
+              objectId: header.objectId,
+            )
+            .expand((chunk) => chunk)
+            .toList();
+        storage.replaceBytes(prior.ref, Uint8List.fromList(renewed));
+      } finally {
+        key.dispose();
+      }
+      storage.released.clear();
+      storage.downloadBounds.clear();
+      storage.rejectListing = true;
+
+      final changed = await jobs.recheckCachedManifest(
+        password: _password,
+        cached: prior,
+      );
+      expect(changed.revisions.single.document.ref, prior.ref);
+      expect(changed.revisions.single.manifest.name, 'updated.bin');
+      final persisted = (await jobs.cachedPage(
+        password: _password,
+        topic: _topic,
+      )).items.single;
+      expect(persisted.metadata.name, 'updated.bin');
+      expect(persisted.fingerprint, isNot(prior.fingerprint));
+      expect(storage.released, [prior.ref]);
+      expect(storage.downloadBounds, [storage._data[prior.ref]!.length]);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test('tombstones a cached row when its scoped message is gone', () async {
+    final jobs = createJobs();
+    final prior = await cacheManifest(jobs);
+    storage._documents.remove(prior.ref);
+    storage._data.remove(prior.ref);
+    storage.rejectListing = true;
+
+    final gone = await jobs.recheckCachedManifest(
+      password: _password,
+      cached: prior,
+    );
+    expect(gone.status, RemoteManifestStatus.missing);
+    expect(gone.revisions, isEmpty);
+    expect(
+      (await jobs.cachedPage(password: _password, topic: _topic)).items,
+      isEmpty,
+    );
+  });
+
+  test(
+    'preserves cached evidence when the current envelope is unverified',
+    () async {
+      final jobs = createJobs();
+      final prior = await cacheManifest(jobs);
+      final corrupt = Uint8List.fromList(storage._data[prior.ref]!)
+        ..[TvlHeader.length + 10] ^= 1;
+      storage.replaceBytes(prior.ref, corrupt);
+
+      final unverified = await jobs.recheckCachedManifest(
+        password: _password,
+        cached: prior,
+      );
+      expect(unverified.status, RemoteManifestStatus.unverified);
+      expect(unverified.revisions, isEmpty);
+      expect(
+        (await jobs.cachedPage(
+          password: _password,
+          topic: _topic,
+        )).items.single,
+        prior,
+      );
+    },
+  );
+
+  test('a missing download alone cannot tombstone a cached row', () async {
+    final jobs = createJobs();
+    final prior = await cacheManifest(jobs);
+    storage.rejectDownload = true;
+
+    final result = await jobs.recheckCachedManifest(
+      password: _password,
+      cached: prior,
+    );
+    expect(result.status, RemoteManifestStatus.unverified);
+    expect(
+      (await jobs.cachedPage(password: _password, topic: _topic)).items.single,
+      prior,
+    );
+  });
+
+  test('cancelled recheck does not publish a tombstone', () async {
+    final jobs = createJobs();
+    final prior = await cacheManifest(jobs);
+    storage._documents.remove(prior.ref);
+    var cancelled = false;
+    storage.onInspected = () => cancelled = true;
+
+    await expectLater(
+      jobs.recheckCachedManifest(
+        password: _password,
+        cached: prior,
+        isCancelled: () => cancelled,
+      ),
+      throwsA(isA<TelegramRestoreCancelled>()),
+    );
+    expect(
+      (await jobs.cachedPage(password: _password, topic: _topic)).items.single,
+      prior,
+    );
+  });
 
   test('renames in the worker and refreshes the encrypted cache', () async {
     final jobs = createJobs();
@@ -359,6 +508,9 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
   void Function(StorageDocumentRef)? onReleased;
   void Function()? afterReplace;
   void Function()? afterDelete;
+  bool rejectListing = false;
+  bool rejectDownload = false;
+  void Function()? onInspected;
 
   StorageDocumentRef get manifest => _documents.keys.last;
   StorageDocumentRef get fragment => _documents.keys.first;
@@ -374,13 +526,28 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
     _data[ref] = bytes;
   }
 
+  void replaceBytes(StorageDocumentRef ref, Uint8List bytes) {
+    final previous = _documents[ref]!;
+    _documents[ref] = StorageDocument(
+      ref: ref,
+      name: previous.name,
+      size: bytes.length,
+      sentAt: previous.sentAt,
+    );
+    _data[ref] = bytes;
+  }
+
   @override
   Future<StorageDocument> inspectDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
-  }) async =>
-      _documents[ref] ??
-      (throw const StorageTransportException(StorageTransportProblem.notFound));
+  }) async {
+    onInspected?.call();
+    return _documents[ref] ??
+        (throw const StorageTransportException(
+          StorageTransportProblem.notFound,
+        ));
+  }
 
   @override
   Future<StoragePage<StorageDocument, int>> listDocuments(
@@ -388,16 +555,19 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
     int? cursor,
     String? fileName,
     bool includeNonstandardNames = false,
-  }) async => StoragePage(
-    _documents.values
-        .where(
-          (item) =>
-              item.ref.topic == topic &&
-              (fileName == null || item.name == fileName),
-        )
-        .toList(),
-    null,
-  );
+  }) async {
+    if (rejectListing) throw StateError('Exact recheck requested a page');
+    return StoragePage(
+      _documents.values
+          .where(
+            (item) =>
+                item.ref.topic == topic &&
+                (fileName == null || item.name == fileName),
+          )
+          .toList(),
+      null,
+    );
+  }
 
   @override
   Future<File> downloadDocument(
@@ -415,6 +585,8 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
     required int maxBytes,
     bool includeNonstandardName = false,
   }) {
+    if (rejectDownload)
+      throw const StorageTransportException(StorageTransportProblem.notFound);
     expect(_data[ref]!.length, lessThanOrEqualTo(maxBytes));
     downloadBounds.add(maxBytes);
     return downloadDocument(

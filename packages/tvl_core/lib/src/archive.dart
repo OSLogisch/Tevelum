@@ -165,11 +165,13 @@ final class TvlArchive {
 
   /// Writes only authenticated records to [stage]. Publish the stage only
   /// when this method returns successfully, and discard it on any error.
+  /// [onFragmentVerified] reports a fragment after its length and hash match.
   Future<void> restore({
     required SecureKey masterKey,
     required TvlManifest manifest,
     required Stream<List<int>> Function(TvlManifestPart part) open,
     required Future<void> Function(Uint8List chunk) stage,
+    void Function(TvlManifestPart part)? onFragmentVerified,
   }) async {
     final codecs = <TvlRecordCodec>{};
     final content = _hash();
@@ -218,6 +220,7 @@ final class TvlArchive {
             hash != part.hash) {
           throw _mismatch;
         }
+        onFragmentVerified?.call(part);
       }
     } finally {
       contentHash = _hex(await content.close());

@@ -242,6 +242,37 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     }
   }
 
+  Future<void> _showDetails(CatalogItem item) => showDialog<void>(
+    context: context,
+    builder: (dialog) {
+      final labelStyle = Theme.of(dialog).textTheme.labelLarge;
+      final mime = item.mime?.trim();
+      return AlertDialog(
+        scrollable: true,
+        title: const Text('Dateidetails'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Dateiname', style: labelStyle),
+            Text(item.name),
+            if (mime != null && mime.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              Text('MIME-Typ', style: labelStyle),
+              Text(mime),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Schließen'),
+          ),
+        ],
+      );
+    },
+  );
+
   @override
   Widget build(BuildContext context) {
     final catalog = _catalog;
@@ -329,8 +360,12 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               onTap: item.kind != CatalogItemKind.folder || _busy
                   ? null
                   : () => _navigate(item),
-              trailing: item.kind != CatalogItemKind.folder
-                  ? null
+              trailing: item.kind == CatalogItemKind.file
+                  ? IconButton(
+                      tooltip: 'Dateidetails',
+                      onPressed: _busy ? null : () => _showDetails(item),
+                      icon: const Icon(Icons.info_outline),
+                    )
                   : PopupMenuButton<_FolderAction>(
                       tooltip: 'Ordneraktionen',
                       enabled: !_busy,

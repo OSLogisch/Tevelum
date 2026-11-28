@@ -81,11 +81,19 @@ void main() {
         storage.add(5, firstPart.name, bad),
         firstPart,
       ];
+      final progress = <int>[];
       final result = await restore().restore(
         manifestRef: documents.last.ref,
         masterKey: master,
+        onProgress: (verified, total) {
+          expect(total, original.length);
+          progress.add(verified);
+        },
       );
       expect(await result.files.single.readAsBytes(), original);
+      expect(progress.first, 0);
+      expect(progress.last, original.length);
+      expect(progress, hasLength(documents.length));
       expect(storage.released.map((item) => item.messageId), [
         documents.last.ref.messageId,
         5,
@@ -103,8 +111,13 @@ void main() {
       final lastPart = documents[documents.length - 2].ref;
       final bytes = storage.data[lastPart]!;
       bytes[bytes.length - 1] ^= 23;
+      final progress = <int>[];
       await expectLater(
-        restore().restore(manifestRef: documents.last.ref, masterKey: master),
+        restore().restore(
+          manifestRef: documents.last.ref,
+          masterKey: master,
+          onProgress: (verified, _) => progress.add(verified),
+        ),
         throwsA(
           isA<TvlException>().having(
             (error) => error.code,
@@ -114,6 +127,7 @@ void main() {
         ),
       );
       expect(storage.released, contains(lastPart));
+      expect(progress.last, lessThan(original.length));
       expect(await staging.list().isEmpty, isTrue);
       expect(await cache.list().isEmpty, isTrue);
     },
