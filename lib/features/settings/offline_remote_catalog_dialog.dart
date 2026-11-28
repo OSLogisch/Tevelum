@@ -5,20 +5,26 @@ import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/offline_remote_catalog.dart';
 import '../../services/storage_transport.dart';
+import '../../services/telegram_workspace.dart';
 import '../files/vault_password_dialog.dart';
+import 'telegram_group_dialog.dart';
 
 Future<void> showOfflineRemoteCatalog(
   BuildContext context,
   LocalVault vault,
   StorageScope scope, {
+  required TelegramWorkspace workspace,
   int? topicId,
 }) async {
+  if (!workspace.canReadGroup(scope)) return;
   var password = await showLocalVaultPassword(context);
   if (!context.mounted || password == null) return;
   Future<OfflineRemoteCatalog>? unlock;
-  await showDialog<void>(
-    context: context,
-    builder: (_) => _OfflineRemoteCatalogDialog(
+  await showTelegramGroupDialog(
+    context,
+    workspace,
+    scope,
+    (_) => _OfflineRemoteCatalogDialog(
       initialTopic: topicId,
       unlock: () {
         final pending = unlock ??= OfflineRemoteCatalog.unlock(

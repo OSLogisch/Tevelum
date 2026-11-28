@@ -293,12 +293,17 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 child: const Text('Nur von diesem Gerät entfernen'),
               ),
             ],
-            if (_scope case final scope?)
+            if (_scope case final scope? when workspace.canReadGroup(scope))
               if (widget.vault case final vault?)
                 OutlinedButton.icon(
                   onPressed: _working
                       ? null
-                      : () => showOfflineRemoteCatalog(context, vault, scope),
+                      : () => showOfflineRemoteCatalog(
+                          context,
+                          vault,
+                          scope,
+                          workspace: workspace,
+                        ),
                   icon: const Icon(Icons.inventory_2_outlined),
                   label: const Text('Gespeicherten Telegram-Katalog öffnen'),
                 ),

@@ -7,20 +7,26 @@ import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_backup_jobs.dart';
 import '../files/vault_password_dialog.dart';
+import '../../services/telegram_workspace.dart';
+import 'telegram_group_dialog.dart';
 
 Future<void> showTopicBackups(
   BuildContext context,
   StorageTransport storage,
   StorageTopic topic,
   LocalVault vault, {
+  required TelegramWorkspace workspace,
   required bool alreadyBound,
   required Future<void> Function() bind,
-}) => showDialog<void>(
-  context: context,
-  builder: (_) => _BackupDialog(
+}) => showTelegramGroupDialog(
+  context,
+  workspace,
+  topic.ref.scope,
+  (_) => _BackupDialog(
     storage: storage,
     topic: topic,
     vault: vault,
+    workspace: workspace,
     alreadyBound: alreadyBound,
     bind: bind,
   ),
@@ -31,6 +37,7 @@ class _BackupDialog extends StatefulWidget {
     required this.storage,
     required this.topic,
     required this.vault,
+    required this.workspace,
     required this.alreadyBound,
     required this.bind,
   });
@@ -38,6 +45,7 @@ class _BackupDialog extends StatefulWidget {
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault vault;
+  final TelegramWorkspace workspace;
   final bool alreadyBound;
   final Future<void> Function() bind;
 
@@ -188,9 +196,11 @@ class _BackupDialogState extends State<_BackupDialog> {
   });
 
   Future<bool> _confirm(String title, String message) async =>
-      (await showDialog<bool>(
-        context: context,
-        builder: (dialog) => AlertDialog(
+      (await showTelegramGroupDialog<bool>(
+        context,
+        widget.workspace,
+        widget.topic.ref.scope,
+        (dialog) => AlertDialog(
           title: Text(title),
           content: Text(message),
           actions: [

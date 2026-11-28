@@ -6,6 +6,7 @@ import '../../services/telegram_backup_jobs.dart';
 import '../../services/telegram_workspace.dart';
 import '../files/vault_password_dialog.dart';
 import 'backup_dialog.dart';
+import 'telegram_group_dialog.dart';
 import 'topic_files_dialog.dart';
 
 Future<void> showStorageTopics(
@@ -14,9 +15,11 @@ Future<void> showStorageTopics(
   StorageScope group,
   LocalVault? vault,
   TelegramWorkspace workspace,
-) => showDialog<void>(
-  context: context,
-  builder: (_) => _StorageTopicsDialog(
+) => showTelegramGroupDialog(
+  context,
+  workspace,
+  group,
+  (_) => _StorageTopicsDialog(
     storage: storage,
     group: group,
     vault: vault,
@@ -112,9 +115,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
 
   Future<void> _name([StorageTopic? topic]) async {
     var name = topic?.name ?? '';
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final selected = await showTelegramGroupDialog<String>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
         title: Text(topic == null ? 'Neues Thema' : 'Thema umbenennen'),
         content: TextFormField(
           initialValue: name,
@@ -152,9 +157,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   });
 
   Future<void> _delete(StorageTopic topic) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final confirmed = await showTelegramGroupDialog<bool>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
         title: Text('„${topic.name}“ löschen'),
         content: const Text(
           'Telegram löscht das Thema mit den darin gespeicherten Dokumenten.',
@@ -187,6 +194,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
         widget.storage,
         topic,
         widget.vault,
+        workspace: widget.workspace,
         canSend: _group?.canSendDocuments == true,
         connectivity: widget.workspace.connectivityFor(widget.storage),
         backupBound: backup == topic.ref,
@@ -222,6 +230,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       storage,
       topic,
       vault,
+      workspace: widget.workspace,
       alreadyBound: true,
       bind: () => widget.workspace.bindBackupTopic(ref),
     );
@@ -246,9 +255,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       );
       return;
     }
-    final chosen = await showDialog<StorageTopic>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final chosen = await showTelegramGroupDialog<StorageTopic>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
         title: const Text('Backup-Thema auswählen'),
         scrollable: true,
         content: Column(
@@ -305,9 +316,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   });
 
   Future<bool> _confirmBackupAction(String title, String message) async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (dialog) => AlertDialog(
+      await showTelegramGroupDialog<bool>(
+        context,
+        widget.workspace,
+        widget.group,
+        (dialog) => AlertDialog(
           title: Text(title),
           content: Text(message),
           actions: [

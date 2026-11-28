@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/features/settings/telegram_group_dialog.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_workspace.dart';
 
@@ -169,6 +171,81 @@ void main() {
 
   tearDown(() => auth.dispose());
 
+  testWidgets('an open group dialog hides its content on account switch', (
+    tester,
+  ) async {
+    const scope = (accountId: 42, chatId: -12);
+    final (workspace, wire) = (await tester.runAsync(() async {
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      );
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      final ready = workspace.auth.states.firstWhere(
+        (state) => state.onlineReady,
+      );
+      wire.connection('Ready');
+      wire.replies['getMe'] = {'@type': 'user', 'id': scope.accountId};
+      wire.auth('Ready');
+      await ready.timeout(const Duration(seconds: 2));
+      return (workspace, wire);
+    }))!;
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showTelegramGroupDialog(
+                context,
+                workspace,
+                scope,
+                (_) =>
+                    const AlertDialog(content: Text('Privater Katalogeintrag')),
+              ),
+              child: const Text('Katalog öffnen'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Katalog öffnen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Privater Katalogeintrag'), findsOneWidget);
+
+      Future<void> switchAccount(int id) async {
+        await tester.runAsync(() async {
+          final ready = workspace.auth.states.firstWhere(
+            (state) => state.accountId == id,
+          );
+          wire.auth('WaitPhoneNumber');
+          wire.replies['getMe'] = {'@type': 'user', 'id': id};
+          wire.auth('Ready');
+          await ready.timeout(const Duration(seconds: 2));
+        });
+        await tester.pumpAndSettle();
+        expect(workspace.auth.state.accountId, id);
+      }
+
+      await switchAccount(43);
+      expect(find.text('Privater Katalogeintrag'), findsNothing);
+      expect(find.textContaining('anderen Telegram-Konto'), findsOneWidget);
+      await switchAccount(42);
+      expect(find.text('Privater Katalogeintrag'), findsNothing);
+      await tester.tap(find.text('Schließen'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(workspace.auth.dispose);
+    }
+  });
+
   test(
     'offline preference survives restart and can be changed without reconfiguring',
     () async {
@@ -256,6 +333,24 @@ void main() {
         workspace.bindBackupTopic((scope: topic.scope, topicId: 8)),
         throwsA(isA<StorageTransportException>()),
       );
+      expect(await workspace.readGroup(), topic.scope);
+      expect(await workspace.readBackupTopic(), topic);
+
+      wire.auth('WaitPhoneNumber');
+      await Future<void>.delayed(Duration.zero);
+      wire.replies['getMe'] = {'@type': 'user', 'id': 43};
+      final switched = workspace.auth.states.firstWhere(
+        (state) => state.accountId == 43,
+      );
+      wire.auth('Ready');
+      await switched.timeout(const Duration(seconds: 2));
+      expect(await workspace.readGroup(), isNull);
+      expect(await workspace.readBackupTopic(), isNull);
+      await expectLater(
+        workspace.forgetBackupTopic(topic),
+        throwsA(isA<StorageTransportException>()),
+      );
+
       await workspace.auth.close();
       final restarted = TelegramWorkspace(
         liveApproved: true,

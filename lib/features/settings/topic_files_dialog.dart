@@ -15,6 +15,7 @@ import '../../services/remote_manifest_index.dart';
 import '../../services/remote_manifest_updates.dart';
 import '../../services/telegram_restore.dart';
 import '../../services/telegram_restore_jobs.dart';
+import '../../services/telegram_workspace.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_upload_jobs.dart';
@@ -23,23 +24,28 @@ import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
 import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
+import 'telegram_group_dialog.dart';
 
 Future<void> showTopicFiles(
   BuildContext context,
   StorageTransport storage,
   StorageTopic topic,
   LocalVault? vault, {
+  required TelegramWorkspace workspace,
   required bool canSend,
   required Stream<bool> connectivity,
   required bool backupBound,
   required bool canBindBackup,
   required Future<void> Function(StorageTopicRef) bindBackup,
-}) => showDialog<void>(
-  context: context,
-  builder: (_) => _TopicFilesDialog(
+}) => showTelegramGroupDialog(
+  context,
+  workspace,
+  topic.ref.scope,
+  (_) => _TopicFilesDialog(
     storage: storage,
     topic: topic,
     vault: vault,
+    workspace: workspace,
     canSend: canSend,
     connectivity: connectivity,
     backupBound: backupBound,
@@ -53,6 +59,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.storage,
     required this.topic,
     required this.vault,
+    required this.workspace,
     required this.canSend,
     required this.connectivity,
     required this.backupBound,
@@ -63,6 +70,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault? vault;
+  final TelegramWorkspace workspace;
   final bool canSend;
   final Stream<bool> connectivity;
   final bool backupBound;
@@ -633,9 +641,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final name = revision.manifest.name;
     final form = GlobalKey<FormState>();
     String value = name;
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final selected = await showTelegramGroupDialog<String>(
+      context,
+      widget.workspace,
+      widget.topic.ref.scope,
+      (dialog) => AlertDialog(
         title: Text(remove ? '„$name“ löschen' : 'Datei umbenennen'),
         content: remove
             ? const Text(
@@ -823,6 +833,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                           widget.storage,
                           widget.topic,
                           widget.vault!,
+                          workspace: widget.workspace,
                           alreadyBound: widget.backupBound,
                           bind: () => widget.bindBackup(widget.topic.ref),
                         ),

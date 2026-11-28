@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
+import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
@@ -86,6 +87,8 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       _loaded = true;
       _ids.clear();
       _names.clear();
+      _selection.clear();
+      _selecting = false;
       _localCursor = null;
       _onlineCursor = null;
       _localMore = false;
@@ -150,13 +153,18 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   Future<void> _open(String id) => _run(() async {
     final scope = _scope;
     final topicId = int.tryParse(id);
-    if (scope == null || topicId == null || topicId <= 0) return;
+    if (scope == null ||
+        !widget.workspace.canReadGroup(scope) ||
+        topicId == null ||
+        topicId <= 0)
+      return;
     final storage = _storage(scope);
     if (storage == null) {
       await showOfflineRemoteCatalog(
         context,
         widget.vault,
         scope,
+        workspace: widget.workspace,
         topicId: topicId,
       );
       return;
@@ -170,13 +178,14 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     }
     final group = await storage.inspectGroup(scope);
     final backup = await widget.workspace.readBackupTopic();
-    if (!mounted) return;
+    if (!mounted || !widget.workspace.canReadGroup(scope)) return;
     setState(() => _names[id] = topic);
     await showTopicFiles(
       context,
       storage,
       topic,
       widget.vault,
+      workspace: widget.workspace,
       canSend: group.canSendDocuments,
       connectivity: widget.workspace.connectivityFor(storage),
       backupBound: backup == ref,
@@ -187,9 +196,14 @@ class _VirtualTopicsState extends State<VirtualTopics> {
 
   Future<void> _move() => _run(() async {
     final scope = _scope;
-    if (scope == null || _selection.isEmpty) return;
+    if (scope == null ||
+        !widget.workspace.canReadGroup(scope) ||
+        _selection.isEmpty)
+      return;
     final target = await showCatalogFolderDestination(context, widget.catalog);
-    if (target == null || !mounted) return;
+    if (target == null || !mounted || !widget.workspace.canReadGroup(scope)) {
+      return;
+    }
     await widget.catalog.moveTopics(
       accountId: scope.accountId,
       chat: '${scope.chatId}',
@@ -210,8 +224,31 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => StreamBuilder<TelegramAuthState>(
+    stream: widget.workspace.auth.states,
+    builder: _buildTopics,
+  );
+
+  Widget _buildTopics(
+    BuildContext context,
+    AsyncSnapshot<TelegramAuthState> _,
+  ) {
     final scope = _scope;
+    if (scope != null && !widget.workspace.canReadGroup(scope)) {
+      return Column(
+        children: [
+          const ListTile(
+            title: Text(
+              'Wähle eine Speichergruppe für das aktuelle Telegram-Konto.',
+            ),
+          ),
+          TextButton(
+            onPressed: _busy ? null : () => _run(_reload),
+            child: const Text('Themen aktualisieren'),
+          ),
+        ],
+      );
+    }
     return ExpansionTile(
       leading: const Icon(Icons.forum_outlined),
       title: const Text('Telegram-Themen'),

@@ -97,6 +97,16 @@ final class TelegramWorkspace {
         controller.add(isReady());
       }).distinct();
 
+  bool canReadGroup(StorageScope scope) =>
+      _groupMatchesAccount(scope, auth.state.accountId);
+
+  Stream<bool> groupVisibility(StorageScope scope) => auth.states
+      .map((state) => _groupMatchesAccount(scope, state.accountId))
+      .distinct();
+
+  bool _groupMatchesAccount(StorageScope scope, int? account) =>
+      liveApproved && (account == null || account == scope.accountId);
+
   Future<StorageScope?> readGroup() async {
     if (!liveApproved) return null;
     final value = await _secrets.read(_groupPointer);
@@ -115,7 +125,8 @@ final class TelegramWorkspace {
           TelegramProfileError.corruptRecord,
         );
       }
-      return (accountId: accountId, chatId: chatId);
+      final scope = (accountId: accountId, chatId: chatId);
+      return canReadGroup(scope) ? scope : null;
     } finally {
       value.fillRange(0, value.length, 0);
     }
@@ -167,7 +178,9 @@ final class TelegramWorkspace {
           TelegramProfileError.corruptRecord,
         );
       }
-      return scope == group ? (scope: scope, topicId: topicId) : null;
+      return scope == group && canReadGroup(scope)
+          ? (scope: scope, topicId: topicId)
+          : null;
     } finally {
       raw.fillRange(0, raw.length, 0);
     }
