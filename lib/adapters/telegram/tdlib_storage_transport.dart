@@ -413,14 +413,24 @@ final class TdlibStorageTransport
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
   }) => _mapped(() async {
-    await _loadGroup(ref.topic.scope);
-    return (await _loadDocument(ref, includeNonstandardName)).document;
+    try {
+      await _loadGroup(ref.topic.scope);
+    } on TdlibRequestError catch (error) {
+      if (error.code != 404) rethrow;
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    return (await _loadDocument(
+      ref,
+      includeNonstandardName,
+      exact: true,
+    )).document;
   });
 
   Future<({StorageDocument document, int fileId})> _loadDocument(
     StorageDocumentRef ref,
-    bool includeNonstandardName,
-  ) async {
+    bool includeNonstandardName, {
+    bool exact = false,
+  }) async {
     final message = await _request('getMessage', {
       'chat_id': ref.topic.scope.chatId,
       'message_id': ref.messageId,
@@ -431,7 +441,11 @@ final class TdlibStorageTransport
       includeNonstandardName: includeNonstandardName,
     );
     if (candidate == null || candidate.document.ref != ref) {
-      throw const StorageTransportException(StorageTransportProblem.notFound);
+      throw StorageTransportException(
+        exact
+            ? StorageTransportProblem.invalidDocument
+            : StorageTransportProblem.notFound,
+      );
     }
     return candidate;
   }

@@ -256,6 +256,30 @@ void main() {
     );
   });
 
+  test('document inspection separates absence from invalid identity', () async {
+    const ref = (topic: _topic, messageId: 44);
+    wire.responders['getMessage'] = (_) => _message(44, topicId: 2);
+    await expectLater(
+      transport.inspectDocument(ref),
+      throwsA(_problem(StorageTransportProblem.invalidDocument)),
+    );
+    wire.responders['getMessage'] = (_) => _message(44, name: 'changed.bin');
+    await expectLater(
+      transport.inspectDocument(ref),
+      throwsA(_problem(StorageTransportProblem.invalidDocument)),
+    );
+    wire.responders['getMessage'] = (_) => {'@type': 'error', 'code': 404};
+    await expectLater(
+      transport.inspectDocument(ref),
+      throwsA(_problem(StorageTransportProblem.notFound)),
+    );
+    wire.responders['getChat'] = (_) => {'@type': 'error', 'code': 404};
+    await expectLater(
+      transport.inspectDocument(ref),
+      throwsA(_problem(StorageTransportProblem.outOfScope)),
+    );
+  });
+
   test(
     'document pages discard cross-topic, foreign and pending messages',
     () async {

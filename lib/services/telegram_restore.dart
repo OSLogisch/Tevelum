@@ -44,6 +44,7 @@ final class TelegramRestore {
   Future<ProviderArchiveArtifacts> restore({
     required StorageDocumentRef manifestRef,
     required SecureKey masterKey,
+    void Function(int verified, int total)? onProgress,
   }) async {
     final selected = await _transport.inspectDocument(manifestRef);
     if (selected.ref != manifestRef ||
@@ -69,6 +70,7 @@ final class TelegramRestore {
       (maxPart, part) => max(maxPart, part.storedBytes),
     );
     await _checkSpace(manifest.size, largest);
+    onProgress?.call(0, manifest.size);
 
     TvlManifest.checkName(manifest.name);
     final stage = await _privateCache.createTemp('tvl-stage-');
@@ -79,11 +81,16 @@ final class TelegramRestore {
       await file.create(exclusive: true);
       final output = await file.open(mode: FileMode.writeOnly);
       try {
+        var verified = 0;
         await _archive.restore(
           masterKey: masterKey,
           manifest: manifest,
           open: (part) => _fragment(manifestRef.topic, manifest.objectId, part),
           stage: (bytes) => output.writeFrom(bytes),
+          onFragmentVerified: (part) {
+            verified += part.plainBytes;
+            onProgress?.call(verified, manifest.size);
+          },
         );
         await output.flush();
       } finally {

@@ -24,11 +24,13 @@ enum _Operation {
   download,
   release,
   availableBytes,
+  checkCacheWrite,
   replaceManifest,
   deleteManifest,
 }
 
 typedef _ManifestMutation = ({RemoteManifestRevision revision, String? name});
+typedef _RestoreProgress = ({int verified, int total});
 
 typedef _Request = ({
   SendPort reply,
@@ -50,6 +52,7 @@ typedef _WorkerInput = ({
   String password,
   StorageDocumentRef? manifest,
   _ManifestMutation? mutation,
+  CachedRemoteManifest? recheck,
   StorageTopicRef topic,
   int? pageCursor,
   bool readCache,
@@ -120,6 +123,18 @@ final class TelegramRestoreJobs {
     isCancelled: isCancelled,
   );
 
+  /// Checks one cached reference directly against its current Telegram message.
+  Future<RemoteManifestFile> recheckCachedManifest({
+    required String password,
+    required CachedRemoteManifest cached,
+    bool Function()? isCancelled,
+  }) => _run(
+    password: password,
+    topic: cached.ref.topic,
+    recheck: cached,
+    isCancelled: isCancelled,
+  );
+
   /// Renames the exact document represented by the selected authenticated row.
   /// Cancellation is accepted only before the owner isolate dispatches the edit.
   Future<RemoteManifestFile> renameManifest({
@@ -158,6 +173,7 @@ final class TelegramRestoreJobs {
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     _ManifestMutation? mutation,
+    CachedRemoteManifest? recheck,
     int? pageCursor,
     bool readCache = false,
     RemoteCatalogCursor? cacheCursor,
@@ -190,6 +206,7 @@ final class TelegramRestoreJobs {
         password: password,
         manifest: manifestRef,
         mutation: mutation,
+        recheck: recheck,
         topic: topic,
         pageCursor: pageCursor,
         readCache: readCache,
@@ -216,6 +233,15 @@ final class TelegramRestoreJobs {
               mutation,
               () => mutationDispatched = true,
             );
+          case final _RestoreProgress progress:
+            if (transfer != null) {
+              activity.report(
+                transfer,
+                TransferPhase.transferring,
+                bytes: progress.verified,
+                totalBytes: progress.total,
+              );
+            }
           case final ProviderArchiveArtifacts artifacts:
             if (isCancelled?.call() == true) {
               await artifacts.directory.delete(recursive: true);
@@ -338,6 +364,8 @@ final class TelegramRestoreJobs {
           result = null;
         case _Operation.availableBytes:
           result = await _availableBytes!.call();
+        case _Operation.checkCacheWrite:
+          result = null;
         case _Operation.replaceManifest:
           if (mutation?.name == null ||
               ref != mutation?.revision.document.ref) {
@@ -398,6 +426,7 @@ final class TelegramRestoreJobs {
           final available = input.checkSpace ? wire.availableBytes : null;
           final manifest = input.manifest;
           final mutation = input.mutation;
+          final cached = input.recheck;
           if (mutation != null) {
             result = await _mutateManifest(
               input,
@@ -409,6 +438,41 @@ final class TelegramRestoreJobs {
               master,
               available,
             );
+          } else if (cached != null) {
+            final row =
+                await RemoteManifestIndex(
+                  wire,
+                  archive,
+                  sodium,
+                  input.topic,
+                  availableBytes: available,
+                ).inspect(
+                  StorageDocument(
+                    ref: cached.ref,
+                    name: '${cached.objectId}.tvlm',
+                    size: null,
+                    sentAt: cached.metadata.uploaded,
+                  ),
+                  masterKey: master,
+                );
+            if (row.status == RemoteManifestStatus.authenticated ||
+                row.status == RemoteManifestStatus.missing) {
+              final catalog = await _openCatalog(input, sodium, master);
+              try {
+                await wire.checkCacheWrite();
+                if (row.status == RemoteManifestStatus.missing) {
+                  catalog.recordVerifiedDeletion(
+                    cached.ref,
+                    expectedFingerprint: cached.fingerprint,
+                  );
+                } else {
+                  catalog.putPage([row]);
+                }
+              } finally {
+                catalog.close();
+              }
+            }
+            result = row;
           } else if (manifest == null) {
             final page = await RemoteManifestIndex(
               wire,
@@ -425,13 +489,24 @@ final class TelegramRestoreJobs {
             }
             result = page;
           } else {
-            result = await TelegramRestore(
-              wire,
-              archive,
-              sodium,
-              Directory(input.cachePath),
-              availableBytes: available,
-            ).restore(manifestRef: manifest, masterKey: master);
+            result =
+                await TelegramRestore(
+                  wire,
+                  archive,
+                  sodium,
+                  Directory(input.cachePath),
+                  availableBytes: available,
+                ).restore(
+                  manifestRef: manifest,
+                  masterKey: master,
+                  onProgress: (verified, total) {
+                    final _RestoreProgress progress = (
+                      verified: verified,
+                      total: total,
+                    );
+                    input.events.send(progress);
+                  },
+                );
           }
         }
       } finally {
@@ -609,6 +684,8 @@ final class _RestoreWire implements StorageTransport, BoundedStorageDownloads {
   }
 
   Future<int> availableBytes() => _call(_Operation.availableBytes);
+
+  Future<void> checkCacheWrite() => _call<void>(_Operation.checkCacheWrite);
 
   @override
   Future<StorageDocument> inspectDocument(

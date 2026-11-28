@@ -83,6 +83,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   bool _cacheEnd = false;
   bool _showCache = false;
   final _cached = <(String, String), CachedRemoteManifest>{};
+  final _rechecked = <StorageDocumentRef, RemoteManifestFile>{};
   int? _manifestCursor;
   var _manifestEnd = false;
   final _logicalFiles = <String, RemoteManifestFile>{};
@@ -150,6 +151,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       _changeSequence++;
       _recheckAll = true;
       _invalidated.clear();
+      _rechecked.clear();
     });
   }
 
@@ -161,6 +163,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       if (update.reloadRequired || _invalidated.length > 64) {
         _recheckAll = true;
         _invalidated.clear();
+        _rechecked.clear();
+      } else {
+        for (final id in update.messageIds) {
+          _rechecked.remove((topic: widget.topic.ref, messageId: id));
+        }
       }
     });
   }
@@ -392,6 +399,63 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       });
   });
 
+  Future<void> _recheckCached(CachedRemoteManifest cached) => _run(() async {
+    final vault = widget.vault;
+    if (!_online || vault == null) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final requestedAt = _changeSequence;
+    final file = await _restoreWorker(vault).recheckCachedManifest(
+      password: password,
+      cached: cached,
+      isCancelled: () => !mounted,
+    );
+    if (!mounted) return;
+    setState(() {
+      if (requestedAt == _changeSequence) _rechecked[cached.ref] = file;
+      final key = (cached.objectId, cached.fingerprint);
+      if (file.status == RemoteManifestStatus.missing) {
+        _cached.remove(key);
+        _rechecked.remove(cached.ref);
+        _status =
+            'Die gespeicherte Nachricht wurde in Telegram nicht gefunden.';
+      } else if (file.revisions.singleOrNull case final revision?) {
+        _cached.remove(key);
+        _cached[(cached.objectId, revision.fingerprint)] = (
+          objectId: cached.objectId,
+          ref: cached.ref,
+          metadata: revision.manifest,
+          fingerprint: revision.fingerprint,
+        );
+      }
+    });
+  });
+
+  Widget _cachedEntry(CachedRemoteManifest row) {
+    final checked = _rechecked[row.ref];
+    final revision = checked?.revisions.singleOrNull;
+    final subtitle = !_online || checked == null
+        ? 'Gespeichert · Telegram-Stand ungeprüft'
+        : revision == null
+        ? 'Aktuelles Manifest konnte nicht verifiziert werden'
+        : 'Manifest geprüft · Fragmente noch ungeprüft';
+    return ListTile(
+      leading: const Icon(Icons.history),
+      title: Text(row.metadata.name),
+      subtitle: Text(subtitle),
+      trailing: !_online
+          ? null
+          : IconButton(
+              onPressed: _busy ? null : () => _recheckCached(row),
+              tooltip: 'Telegram-Stand prüfen',
+              icon: const Icon(Icons.refresh),
+            ),
+      onTap: !_online || _busy || revision == null
+          ? null
+          : () => _restore(revision.document),
+    );
+  }
+
   Future<void> _inspectPage({bool refresh = false}) => _run(() async {
     final vault = widget.vault;
     if (!_canRestore || !_online || vault == null) return;
@@ -566,6 +630,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _indexedMessages.clear();
           _files.clear();
           _cached.clear();
+          _rechecked.clear();
           _showCache = false;
           _cacheCursor = null;
           _cacheEnd = false;
@@ -657,6 +722,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   child: const Text('Telegram-Stand erneut prüfen.'),
                 ),
               if (_restoreInProgress)
+                const TransferList(activeKind: TransferKind.telegramRestore),
+              if (_restoreInProgress)
                 TextButton.icon(
                   onPressed: _restoreCancelled
                       ? null
@@ -730,14 +797,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
                 if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in _cached.values)
-                  ListTile(
-                    leading: const Icon(Icons.history),
-                    title: Text(row.metadata.name),
-                    subtitle: const Text(
-                      'Gespeichert · Telegram-Stand ungeprüft',
-                    ),
-                  ),
+                for (final row in _cached.values) _cachedEntry(row),
               ],
               if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
