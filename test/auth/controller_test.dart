@@ -8,6 +8,7 @@ import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/features/settings/storage_group_dialog.dart';
 import 'package:tevelum/features/settings/telegram_group_dialog.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_workspace.dart';
@@ -119,6 +120,22 @@ class _Wire implements TdlibWire {
   }
 }
 
+final class _GroupList implements StorageTransport {
+  const _GroupList(this.group);
+  final StorageGroup group;
+
+  @override
+  Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
+    StorageGroupCursor? cursor,
+  }) async => StoragePage([group], null);
+
+  @override
+  Future<StorageGroup> inspectGroup(StorageScope scope) async => group;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _Fixture {
   final secrets = _Secrets();
   final directories = _Directories();
@@ -171,7 +188,7 @@ void main() {
 
   tearDown(() => auth.dispose());
 
-  testWidgets('an open group dialog hides its content on account switch', (
+  testWidgets('group views close access after their authorization changes', (
     tester,
   ) async {
     const scope = (accountId: 42, chatId: -12);
@@ -201,15 +218,40 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Builder(
-            builder: (context) => TextButton(
-              onPressed: () => showTelegramGroupDialog(
-                context,
-                workspace,
-                scope,
-                (_) =>
-                    const AlertDialog(content: Text('Privater Katalogeintrag')),
-              ),
-              child: const Text('Katalog öffnen'),
+            builder: (context) => Column(
+              children: [
+                TextButton(
+                  onPressed: () => showTelegramGroupDialog(
+                    context,
+                    workspace,
+                    scope,
+                    (_) => const AlertDialog(
+                      content: Text('Privater Katalogeintrag'),
+                    ),
+                  ),
+                  child: const Text('Katalog öffnen'),
+                ),
+                TextButton(
+                  onPressed: () => showStorageGroups(
+                    context,
+                    const _GroupList(
+                      StorageGroup(
+                        scope: scope,
+                        title: 'Private Testgruppe',
+                        memberCount: 1,
+                        autoDelete: Duration.zero,
+                        canSendDocuments: true,
+                        canCreateTopics: true,
+                        canManageTopics: true,
+                        canDeleteMessages: true,
+                      ),
+                    ),
+                    workspace,
+                    workspace.auth.readyAuthorization!,
+                  ),
+                  child: const Text('Gruppenliste öffnen'),
+                ),
+              ],
             ),
           ),
         ),
@@ -240,6 +282,50 @@ void main() {
       await tester.tap(find.text('Schließen'));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
+
+      await tester.tap(find.text('Gruppenliste öffnen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Private Testgruppe'), findsOneWidget);
+      await tester.tap(find.text('Private Testgruppe'));
+      await tester.pumpAndSettle();
+      final confirm = find.widgetWithText(FilledButton, 'Auswählen');
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+      Future<void> connection(
+        String native,
+        TelegramConnection expected,
+      ) async {
+        await tester.runAsync(() async {
+          final changed = workspace.auth.states.firstWhere(
+            (state) => state.connection == expected,
+          );
+          wire.connection(native);
+          await changed.timeout(const Duration(seconds: 2));
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await connection('WaitingForNetwork', TelegramConnection.offline);
+      expect(find.text('Private Testgruppe'), findsOneWidget);
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await connection('Ready', TelegramConnection.online);
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+
+      final authorization = workspace.auth.readyAuthorization!;
+      await switchAccount(42);
+      expect(find.text('Private Testgruppe'), findsNothing);
+      expect(confirm, findsNothing);
+      final previousRequestCount = wire.requests.length;
+      await expectLater(
+        workspace.selectGroup(scope, authorization: authorization),
+        throwsA(
+          isA<StorageTransportException>().having(
+            (error) => error.problem,
+            'problem',
+            StorageTransportProblem.outOfScope,
+          ),
+        ),
+      );
+      expect(wire.requests, hasLength(previousRequestCount));
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(workspace.auth.dispose);

@@ -105,10 +105,18 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _selectGroup(TelegramWorkspace workspace) async {
     final storage = workspace.storage;
-    if (storage == null) return;
-    final scope = await showStorageGroups(context, storage);
+    final authorization = workspace.auth.readyAuthorization;
+    if (storage == null || authorization == null) return;
+    final scope = await showStorageGroups(
+      context,
+      storage,
+      workspace,
+      authorization,
+    );
     if (scope != null && mounted) {
-      await _run(() => workspace.selectGroup(scope));
+      await _run(
+        () => workspace.selectGroup(scope, authorization: authorization),
+      );
     }
   }
 

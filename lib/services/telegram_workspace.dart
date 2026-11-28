@@ -132,13 +132,20 @@ final class TelegramWorkspace {
     }
   }
 
-  Future<void> selectGroup(StorageScope scope) async {
+  Future<void> selectGroup(
+    StorageScope scope, {
+    required Object authorization,
+  }) async {
+    bool canSelect() =>
+        auth.state.onlineReady &&
+        auth.state.accountId == scope.accountId &&
+        identical(auth.readyAuthorization, authorization);
     final active = storage;
-    if (active == null || auth.state.accountId != scope.accountId) {
+    if (active == null || !canSelect()) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     final verified = await active.inspectGroup(scope);
-    if (verified.scope != scope || auth.state.accountId != scope.accountId) {
+    if (verified.scope != scope || !canSelect()) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     final raw = Uint8List(16);

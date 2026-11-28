@@ -40,7 +40,14 @@ void main() {
         final root = await Directory.systemTemp.createTemp(
           'tevelum-split-view-',
         );
-        addTearDown(() => root.delete(recursive: true));
+        addTearDown(() async {
+          try {
+            await root.delete(recursive: true);
+          } on PathNotFoundException {
+            // The catalog worker can remove a SQLite sidecar during disposal.
+            if (await root.exists()) await root.delete(recursive: true);
+          }
+        });
         final vault = LocalVault(directory: () async => root);
         await vault.create((await vault.prepare(password)).wrapper);
         return vault;
