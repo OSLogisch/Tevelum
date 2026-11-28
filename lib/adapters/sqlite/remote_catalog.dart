@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:sodium/sodium.dart';
@@ -10,6 +11,10 @@ import '../../services/storage_transport.dart';
 import 'catalog_repository.dart';
 
 typedef RemoteCatalogCursor = ({String objectId, int messageId});
+
+/// The next document page for an in-progress rebuild. A null cursor starts
+/// at the beginning. A completed rebuild has no remaining cursor.
+typedef RemoteCatalogRebuildCheckpoint = ({int? cursor, bool completed});
 
 /// Cached evidence about a previously authenticated manifest. A caller must
 /// recheck the remote revision before a restore or destructive operation.
@@ -31,7 +36,11 @@ final class SqliteRemoteCatalog {
     this.topic,
   );
 
-  static const _version = 1;
+  static const _legacySchemaVersion = 1;
+  static const _schemaVersion = 2;
+  // A new SQLite schema must preserve the AEAD domains of existing rows.
+  static const _manifestRowVersion = 1;
+  static const _checkpointRowVersion = 2;
   static const _applicationId = 0x54564c52;
   static const _pageSize = 50;
   static const _maximumPayload = 16 * 1024;
@@ -72,7 +81,7 @@ final class SqliteRemoteCatalog {
       key = sodium.secureCopy(derived);
       db = _connect(path, readOnly: readOnly);
       final catalog = SqliteRemoteCatalog._(db, sodium, key, workspace, topic);
-      if (!readOnly) catalog._initialize();
+      if (!readOnly) catalog._initialize(path);
       return catalog;
     } catch (_) {
       db?.dispose();
@@ -125,7 +134,10 @@ final class SqliteRemoteCatalog {
     try {
       db.execute('PRAGMA busy_timeout = 1500');
       db.execute('PRAGMA trusted_schema = OFF');
-      if (readOnly && !_hasCurrentSchema(db)) {
+      if (readOnly &&
+          (_readApplicationId(db) != _applicationId ||
+              (db.userVersion != _legacySchemaVersion &&
+                  db.userVersion != _schemaVersion))) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
       return db;
@@ -134,6 +146,54 @@ final class SqliteRemoteCatalog {
       rethrow;
     }
   }
+
+  /// Returns null if a rebuild has never been recorded for this exact topic.
+  RemoteCatalogRebuildCheckpoint? readRebuildCheckpoint() {
+    if (_db.userVersion == _legacySchemaVersion) return null;
+    final rows = _db.select(
+      'SELECT $_payloadProjection FROM remote_rebuild_checkpoints '
+      'WHERE $_where',
+      _scope,
+    );
+    if (rows.isEmpty) return null;
+    final data = _unseal(rows.single['payload'], _checkpointAd());
+    if (data case [
+      final int? cursor,
+      final bool completed,
+    ] when _validCheckpoint(cursor, completed)) {
+      return (cursor: cursor, completed: completed);
+    }
+    throw _corrupt;
+  }
+
+  /// Advance only after the corresponding manifest page has been committed.
+  void writeRebuildCheckpoint(RemoteCatalogRebuildCheckpoint checkpoint) {
+    final (:cursor, :completed) = checkpoint;
+    if (!_validCheckpoint(cursor, completed)) {
+      throw ArgumentError('Invalid remote catalog rebuild checkpoint');
+    }
+    final payload = _seal(_checkpointAd(), [cursor, completed]);
+    _write(() {
+      _db.execute(
+        'INSERT INTO remote_rebuild_checkpoints '
+        '(workspace, account_id, chat_id, topic_id, payload) '
+        'VALUES (?, ?, ?, ?, ?) '
+        'ON CONFLICT(workspace, account_id, chat_id, topic_id) '
+        'DO UPDATE SET payload = excluded.payload',
+        [..._scope, payload],
+      );
+    });
+  }
+
+  static bool _validCheckpoint(int? cursor, bool completed) =>
+      cursor == null || (!completed && cursor > 0);
+
+  Uint8List _checkpointAd() => _ad(
+    _checkpointRowVersion,
+    'remote_rebuild_checkpoints',
+    'payload',
+    _scope,
+  );
 
   /// Index at most one transport page. The caller should apply overlapping
   /// scans in order. Hints and failed authentication never create evidence.
@@ -180,7 +240,7 @@ final class SqliteRemoteCatalog {
             ..._scope,
             ref.messageId,
             evidence.objectId,
-            _seal(evidence.objectId, ref.messageId, false, [
+            _seal(_manifestAd(evidence.objectId, ref.messageId, false), [
               evidence.fingerprint,
               evidence.metadata.name,
               evidence.metadata.size,
@@ -248,7 +308,9 @@ final class SqliteRemoteCatalog {
         'UPDATE remote_manifests SET deleted = 1, payload = ? '
         'WHERE $_where AND message_id = ?',
         [
-          _seal(prior.objectId, ref.messageId, true, [expectedFingerprint]),
+          _seal(_manifestAd(prior.objectId, ref.messageId, true), [
+            expectedFingerprint,
+          ]),
           ..._scope,
           ref.messageId,
         ],
@@ -278,7 +340,8 @@ final class SqliteRemoteCatalog {
       'workspace = ? AND account_id = ? AND chat_id = ? AND topic_id = ?';
   static const _corrupt = CatalogException(CatalogError.corrupt);
   static const _rowProjection =
-      'object_id, message_id, deleted, '
+      'object_id, message_id, deleted, $_payloadProjection';
+  static const _payloadProjection =
       'CASE WHEN length(payload) BETWEEN 40 AND ${_maximumPayload + 40} '
       'THEN payload END AS payload';
 
@@ -301,26 +364,18 @@ final class SqliteRemoteCatalog {
     final objectId = row['object_id'];
     final id = row['message_id'];
     final deleted = row['deleted'];
-    final blob = row['payload'];
     if (objectId is! String ||
         !_matches(_objectId, objectId) ||
         id is! int ||
         id <= 0 ||
-        (deleted != 0 && deleted != 1) ||
-        blob is! Uint8List ||
-        blob.length < 40 ||
-        blob.length > _maximumPayload + 40) {
+        (deleted != 0 && deleted != 1)) {
       throw _corrupt;
     }
-    Uint8List? plaintext;
+    final metadata = _unseal(
+      row['payload'],
+      _manifestAd(objectId, id, deleted == 1),
+    );
     try {
-      plaintext = _sodium.crypto.aeadXChaCha20Poly1305IETF.decrypt(
-        cipherText: Uint8List.sublistView(blob, 24),
-        nonce: Uint8List.sublistView(blob, 0, 24),
-        key: _key,
-        additionalData: _ad(objectId, id, deleted == 1),
-      );
-      final metadata = jsonDecode(utf8.decode(plaintext));
       if (deleted == 1) {
         if (metadata case [
           final String digest,
@@ -358,18 +413,36 @@ final class SqliteRemoteCatalog {
         );
       }
       throw _corrupt;
+    } on RangeError {
+      throw _corrupt;
+    }
+  }
+
+  Object? _unseal(Object? blob, Uint8List additionalData) {
+    if (blob is! Uint8List ||
+        blob.length < 40 ||
+        blob.length > _maximumPayload + 40) {
+      throw _corrupt;
+    }
+    Uint8List? plaintext;
+    try {
+      plaintext = _sodium.crypto.aeadXChaCha20Poly1305IETF.decrypt(
+        cipherText: Uint8List.sublistView(blob, 24),
+        nonce: Uint8List.sublistView(blob, 0, 24),
+        key: _key,
+        additionalData: additionalData,
+      );
+      return jsonDecode(utf8.decode(plaintext));
     } on SodiumException {
       throw _corrupt;
     } on FormatException {
-      throw _corrupt;
-    } on RangeError {
       throw _corrupt;
     } finally {
       plaintext?.fillRange(0, plaintext.length, 0);
     }
   }
 
-  Uint8List _seal(String objectId, int id, bool deleted, List<Object?> data) {
+  Uint8List _seal(Uint8List additionalData, List<Object?> data) {
     if (data.whereType<String>().any((text) => text.length > _maximumPayload)) {
       throw const CatalogException(CatalogError.limit);
     }
@@ -383,7 +456,7 @@ final class SqliteRemoteCatalog {
         message: plaintext,
         nonce: nonce,
         key: _key,
-        additionalData: _ad(objectId, id, deleted),
+        additionalData: additionalData,
       );
       return Uint8List.fromList([...nonce, ...ciphertext]);
     } finally {
@@ -391,12 +464,24 @@ final class SqliteRemoteCatalog {
     }
   }
 
-  Uint8List _ad(String objectId, int id, bool deleted) => utf8.encode(
+  Uint8List _manifestAd(String objectId, int id, bool deleted) => _ad(
+    _manifestRowVersion,
+    'remote_manifests',
+    deleted ? 'tombstone' : 'payload',
+    [..._scope, id, objectId],
+  );
+
+  static Uint8List _ad(
+    int version,
+    String table,
+    String column,
+    List<Object> primaryKey,
+  ) => utf8.encode(
     jsonEncode([
-      _version,
-      'remote_manifests',
-      deleted ? 'tombstone' : 'payload',
-      [..._scope.map((v) => '$v'), '$id', objectId],
+      version,
+      table,
+      column,
+      primaryKey.map((value) => '$value').toList(),
     ]),
   );
 
@@ -412,17 +497,24 @@ final class SqliteRemoteCatalog {
     }
   }
 
-  static bool _hasCurrentSchema(Database db) =>
-      db.userVersion == _version && _readApplicationId(db) == _applicationId;
-
   static Object? _readApplicationId(Database db) =>
       db.select('PRAGMA application_id').single.values.single;
 
-  void _initialize() {
+  void _initialize(String path) {
     _write(() {
-      if (_hasCurrentSchema(_db)) return;
-      if (_db.userVersion != 0 ||
-          _readApplicationId(_db) != 0 ||
+      final version = _db.userVersion;
+      final applicationId = _readApplicationId(_db);
+      if (applicationId == _applicationId) {
+        if (version == _schemaVersion) return;
+        if (version == _legacySchemaVersion) {
+          _backupBeforeMigration(path);
+          _db.execute(_checkpointSchema);
+          _db.userVersion = _schemaVersion;
+          return;
+        }
+      }
+      if (version != 0 ||
+          applicationId != 0 ||
           _db.select('SELECT name FROM sqlite_master LIMIT 1').isNotEmpty) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
@@ -442,12 +534,62 @@ final class SqliteRemoteCatalog {
           workspace, account_id, chat_id, topic_id, object_id, message_id
         ) WHERE deleted = 0;
       ''');
+      _db.execute(_checkpointSchema);
       _db.execute('PRAGMA application_id = $_applicationId');
-      _db.userVersion = _version;
+      _db.userVersion = _schemaVersion;
     });
     _db.execute('PRAGMA journal_mode = WAL');
     _db.execute('PRAGMA synchronous = FULL');
     _db.execute('PRAGMA wal_autocheckpoint = 256');
+  }
+
+  static const _checkpointSchema =
+      '''
+    CREATE TABLE remote_rebuild_checkpoints (
+      workspace TEXT NOT NULL,
+      account_id INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL,
+      topic_id INTEGER NOT NULL,
+      payload BLOB NOT NULL CHECK (length(payload) BETWEEN 40 AND ${_maximumPayload + 40}),
+      PRIMARY KEY (workspace, account_id, chat_id, topic_id)
+    ) WITHOUT ROWID;
+  ''';
+
+  static void _backupBeforeMigration(String path) {
+    // The migration transaction holds the write lock while a separate
+    // connection takes a consistent copy, including committed WAL pages.
+    final location = File(path).absolute;
+    final folder = location.parent.createTempSync('.remote-catalog-v1-');
+    final target =
+        '${folder.path}${Platform.pathSeparator}remote-catalog.sqlite3';
+    try {
+      final source = _connect(location.path, readOnly: true);
+      try {
+        source.execute('VACUUM INTO ?', [target]);
+      } finally {
+        source.dispose();
+      }
+      final backupFile = File(target).openSync(mode: FileMode.append);
+      try {
+        backupFile.flushSync();
+      } finally {
+        backupFile.closeSync();
+      }
+      final backup = _connect(target, readOnly: true);
+      try {
+        final check = backup.select('PRAGMA quick_check');
+        if (backup.userVersion != _legacySchemaVersion ||
+            check.length != 1 ||
+            check.single.values.single != 'ok') {
+          throw _corrupt;
+        }
+      } finally {
+        backup.dispose();
+      }
+    } catch (_) {
+      folder.deleteSync(recursive: true);
+      rethrow;
+    }
   }
 
   static bool _matches(RegExp pattern, String value) =>

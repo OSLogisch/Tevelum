@@ -106,6 +106,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _restoreInProgress = false;
   var _restoreCancelled = false;
   var _deepScan = false;
+  var _rebuilding = false;
+  var _pauseRebuild = false;
+  var _rebuildStarted = false;
+  TelegramCatalogRebuildStep? _rebuildStep;
 
   bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
@@ -405,6 +409,51 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _cacheEnd = result.next == null;
         _showCache = true;
       });
+  });
+
+  Future<void> _rebuildCache() => _run(() async {
+    final vault = widget.vault;
+    if (!_online || vault == null) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    setState(() {
+      _rebuilding = true;
+      _pauseRebuild = false;
+    });
+    final restart = _rebuildStep?.completed == true;
+    try {
+      final result = await _restoreWorker(vault).rebuildCatalog(
+        password: password,
+        topic: widget.topic.ref,
+        restart: restart,
+        isCancelled: () => !mounted || _pauseRebuild,
+      );
+      if (!mounted) return;
+      setState(() {
+        _rebuildStep = result;
+        _rebuildStarted = true;
+        _status = result.completed
+            ? 'Der Katalogscan ist abgeschlossen.'
+            : '${result.scannedPages} Seiten geprüft. Der Scan kann fortgesetzt werden.';
+      });
+    } on TelegramRestoreCancelled {
+      if (mounted)
+        setState(() {
+          _rebuildStep = null;
+          _rebuildStarted = true;
+          _status = 'Katalogscan pausiert. Geprüfte Seiten sind gespeichert.';
+        });
+    } finally {
+      if (mounted)
+        setState(() {
+          _rebuilding = false;
+          _cached.clear();
+          _rechecked.clear();
+          _cacheCursor = null;
+          _cacheEnd = false;
+          _showCache = false;
+        });
+    }
   });
 
   Future<void> _recheckCached(CachedRemoteManifest cached) => _run(() async {
@@ -804,6 +853,30 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     _showCache
                         ? 'Weitere gespeicherte Namen laden'
                         : 'Gespeicherte Namen öffnen',
+                  ),
+                ),
+              if (_canRestore && _online && !_rebuilding)
+                TextButton.icon(
+                  onPressed: _busy ? null : _rebuildCache,
+                  icon: const Icon(Icons.manage_search),
+                  label: Text(
+                    _rebuildStep?.completed == true
+                        ? 'Neuen Katalogscan starten'
+                        : _rebuildStarted
+                        ? 'Katalogscan fortsetzen'
+                        : 'Katalog aufbauen oder fortsetzen',
+                  ),
+                ),
+              if (_rebuilding)
+                TextButton.icon(
+                  onPressed: _pauseRebuild
+                      ? null
+                      : () => setState(() => _pauseRebuild = true),
+                  icon: const Icon(Icons.pause),
+                  label: Text(
+                    _pauseRebuild
+                        ? 'Katalogscan wird beendet …'
+                        : 'Katalogscan pausieren',
                   ),
                 ),
               if (_canRestore && _online)
