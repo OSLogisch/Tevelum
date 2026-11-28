@@ -166,6 +166,46 @@ void main() {
   tearDown(() => auth.dispose());
 
   test(
+    'offline preference survives restart and can be changed without reconfiguring',
+    () async {
+      final wires = <_Wire>[];
+      TelegramWorkspace workspace() => TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () {
+          final wire = _Wire();
+          wires.add(wire);
+          return TdlibClient(() => wire);
+        },
+      );
+      final first = workspace();
+      addTearDown(first.auth.dispose);
+      await first.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: true,
+      );
+      expect(wires, hasLength(1));
+      await first.workOffline();
+      expect(await first.autoOpen(), isFalse);
+
+      final restarted = workspace();
+      addTearDown(restarted.auth.dispose);
+      await restarted.start(onlyAutoOpen: true);
+      expect(wires, hasLength(1));
+      await restarted.start();
+      expect(wires, hasLength(2));
+      expect(await restarted.autoOpen(), isFalse);
+
+      await restarted.setAutoOpen(true);
+      await restarted.auth.close();
+      await restarted.start(onlyAutoOpen: true);
+      expect(wires, hasLength(3));
+    },
+  );
+
+  test(
     'retains the explicitly bound backup topic in the selected scope',
     () async {
       final wire = _Wire();

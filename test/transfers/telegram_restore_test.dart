@@ -63,12 +63,18 @@ void main() {
     );
   });
 
-  TelegramRestore restore({int? availableBytes}) => TelegramRestore(
+  TelegramRestore restore({
+    int? availableBytes,
+    int maxDeepScanDownloads = 128,
+    int maxDeepScanExtraBytes = TelegramRestore.defaultMaxDeepScanExtraBytes,
+  }) => TelegramRestore(
     storage,
     archive,
     sodium,
     staging,
     availableBytes: availableBytes == null ? null : () async => availableBytes,
+    maxDeepScanDownloads: maxDeepScanDownloads,
+    maxDeepScanExtraBytes: maxDeepScanExtraBytes,
   );
 
   test(
@@ -167,6 +173,182 @@ void main() {
     expect(storage.released, isEmpty);
     expect(await staging.list().isEmpty, isTrue);
   });
+
+  test('the default restore does not scan for renamed fragments', () async {
+    final part = documents.first;
+    storage.add(part.ref.messageId, 'renamed', storage.data[part.ref]!);
+    await expectLater(
+      restore().restore(manifestRef: documents.last.ref, masterKey: master),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.missingPart,
+        ),
+      ),
+    );
+    expect(storage.deepScanCursors, isEmpty);
+    expect(storage.released, [documents.last.ref]);
+  });
+
+  test('canonical fragments skip the topic scan even when enabled', () async {
+    final result = await restore().restore(
+      manifestRef: documents.last.ref,
+      masterKey: master,
+      deepScan: true,
+    );
+    expect(await result.files.single.readAsBytes(), original);
+    expect(storage.deepScanCursors, isEmpty);
+  });
+
+  test(
+    'one deep scan recovers renamed fragments using the manifest hash',
+    () async {
+      final first = documents.first;
+      final stored = storage.data[first.ref]!;
+      final wrongIdentity = Uint8List.fromList(stored)..[12] ^= 1;
+      final wrongHash = Uint8List.fromList(stored)..[stored.length - 1] ^= 1;
+      final unrelated = storage.add(5, 'wrong-size', Uint8List(3));
+      final wrongHeader = storage.add(6, 'wrong-identity', wrongIdentity);
+      final corrupt = storage.add(7, 'corrupt', wrongHash);
+      final renamed = documents.take(documents.length - 1).map((part) {
+        return storage.add(
+          part.ref.messageId,
+          'renamed-${part.ref.messageId}.bin',
+          storage.data[part.ref]!,
+        );
+      }).toList();
+      storage.deepScanPages[null] = StoragePage([
+        unrelated,
+        wrongHeader,
+        corrupt,
+      ], 1);
+      storage.deepScanPages[1] = StoragePage(renamed, null);
+
+      final result = await restore().restore(
+        manifestRef: documents.last.ref,
+        masterKey: master,
+        deepScan: true,
+      );
+      expect(await result.files.single.readAsBytes(), original);
+      expect(storage.deepScanCursors, [null, 1]);
+      expect(storage.released, [
+        documents.last.ref,
+        wrongHeader.ref,
+        corrupt.ref,
+        ...renamed.map((document) => document.ref),
+      ]);
+      expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test('the deep scan stops when its download budget is exhausted', () async {
+    final first = documents.first;
+    final bytes = storage.data[first.ref]!;
+    final impostor = storage.add(5, 'impostor', Uint8List(bytes.length));
+    final renamed = storage.add(first.ref.messageId, 'renamed', bytes);
+    storage.deepScanPages[null] = StoragePage([impostor, renamed], null);
+
+    await expectLater(
+      restore(maxDeepScanDownloads: 1).restore(
+        manifestRef: documents.last.ref,
+        masterKey: master,
+        deepScan: true,
+      ),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.limitExceeded,
+        ),
+      ),
+    );
+    expect(storage.released, [documents.last.ref, impostor.ref]);
+    expect(await staging.list().isEmpty, isTrue);
+    expect(await cache.list().isEmpty, isTrue);
+  });
+
+  test('the deep scan stops at the topic page limit', () async {
+    final part = documents.first;
+    storage.add(part.ref.messageId, 'renamed', storage.data[part.ref]!);
+    final service = restore();
+    final requested = List.generate(service.maxSearchPages, (index) => index);
+    for (final page in requested) {
+      storage.deepScanPages[page == 0 ? null : page] = StoragePage(
+        [],
+        page + 1,
+      );
+    }
+
+    await expectLater(
+      service.restore(
+        manifestRef: documents.last.ref,
+        masterKey: master,
+        deepScan: true,
+      ),
+      throwsA(
+        isA<TvlException>().having(
+          (error) => error.code,
+          'code',
+          TvlErrorCode.limitExceeded,
+        ),
+      ),
+    );
+    expect(storage.deepScanCursors, [null, ...requested.skip(1)]);
+    expect(storage.released, [documents.last.ref]);
+    expect(await staging.list().isEmpty, isTrue);
+  });
+
+  test(
+    'the deep scan stops before exceeding its additional byte budget',
+    () async {
+      final first = documents.first;
+      final bytes = storage.data[first.ref]!;
+      final impostor = storage.add(5, 'impostor', Uint8List(bytes.length));
+      final renamed = storage.add(first.ref.messageId, 'renamed', bytes);
+      storage.deepScanPages[null] = StoragePage([impostor, renamed], null);
+
+      await expectLater(
+        restore(maxDeepScanExtraBytes: bytes.length).restore(
+          manifestRef: documents.last.ref,
+          masterKey: master,
+          deepScan: true,
+        ),
+        throwsA(
+          isA<TvlException>().having(
+            (error) => error.code,
+            'code',
+            TvlErrorCode.limitExceeded,
+          ),
+        ),
+      );
+      expect(storage.released, [documents.last.ref, impostor.ref]);
+      expect(await staging.list().isEmpty, isTrue);
+    },
+  );
+
+  test('verified fragments replenish the deep scan byte budget', () async {
+    final renamed = documents.take(documents.length - 1).map((part) {
+      return storage.add(
+        part.ref.messageId,
+        'renamed-${part.ref.messageId}',
+        storage.data[part.ref]!,
+      );
+    }).toList();
+    storage.deepScanPages[null] = StoragePage(renamed, null);
+    final largest = renamed.map((item) => item.size!).reduce(max);
+
+    final result = await restore(maxDeepScanExtraBytes: largest).restore(
+      manifestRef: documents.last.ref,
+      masterKey: master,
+      deepScan: true,
+    );
+    expect(await result.files.single.readAsBytes(), original);
+    expect(storage.released, [
+      documents.last.ref,
+      ...renamed.map((document) => document.ref),
+    ]);
+  });
 }
 
 final class _Storage implements StorageTransport {
@@ -176,6 +358,8 @@ final class _Storage implements StorageTransport {
   final records = <StorageDocumentRef, StorageDocument>{};
   final data = <StorageDocumentRef, Uint8List>{};
   final candidates = <String, List<StorageDocument>>{};
+  final deepScanPages = <int?, StoragePage<StorageDocument, int>>{};
+  final deepScanCursors = <int?>[];
   final released = <StorageDocumentRef>[];
   StorageDocumentRef? _cached;
 
@@ -213,6 +397,11 @@ final class _Storage implements StorageTransport {
     bool includeNonstandardNames = false,
   }) async {
     expect(topic, _topic);
+    if (includeNonstandardNames) {
+      expect(fileName, isNull);
+      deepScanCursors.add(cursor);
+      return deepScanPages[cursor]!;
+    }
     final selected =
         candidates[fileName] ??
         records.values.where((document) => document.name == fileName).toList();
@@ -226,6 +415,12 @@ final class _Storage implements StorageTransport {
   }) async {
     expect(_cached, isNull);
     expect(ref.topic, _topic);
+    if (!includeNonstandardName) {
+      expect(
+        records[ref]!.name,
+        matches(r'^[0-9a-f]{32}(?:\.tvlm|_\d{6}\.tvlf)$'),
+      );
+    }
     _cached = ref;
     return File('${cache.path}/download').writeAsBytes(data[ref]!);
   }

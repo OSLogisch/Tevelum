@@ -14,6 +14,7 @@ import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
 import '../../services/remote_manifest_updates.dart';
+import '../../services/telegram_restore.dart';
 import '../../services/telegram_restore_jobs.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
@@ -104,6 +105,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _pauseRequested = false;
   var _restoreInProgress = false;
   var _restoreCancelled = false;
+  var _deepScan = false;
 
   bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
@@ -201,6 +203,12 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               'Das Tresorpasswort ist falsch oder das Manifest ist beschädigt.',
             TvlErrorCode.conflict =>
               'Der Telegram-Stand hat sich geändert. Lade die Manifeste erneut.',
+            TvlErrorCode.missingPart =>
+              _deepScan
+                  ? 'Mindestens ein benötigtes Fragment wurde in Telegram nicht gefunden.'
+                  : 'Mindestens ein Fragment fehlt. Die erweiterte Suche prüft auch umbenannte Dokumente.',
+            TvlErrorCode.limitExceeded =>
+              'Ein Such- oder Dateilimit wurde erreicht.',
             _ => 'Die Datei konnte nicht vorbereitet werden.',
           },
         );
@@ -527,6 +535,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       verified = await service.restore(
         password: password,
         manifestRef: document.ref,
+        deepScan: _deepScan,
         isCancelled: () => !mounted || _restoreCancelled,
       );
     } on TelegramRestoreCancelled {
@@ -690,6 +699,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
+    const extraGiB =
+        TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
     return PopScope(
       canPop: !_busy,
       child: AlertDialog(
@@ -793,6 +804,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     _showCache
                         ? 'Weitere gespeicherte Namen laden'
                         : 'Gespeicherte Namen öffnen',
+                  ),
+                ),
+              if (_canRestore && _online)
+                CheckboxListTile(
+                  value: _deepScan,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _deepScan = value == true),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Umbenannte Fragmente mitprüfen'),
+                  subtitle: const Text(
+                    'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
                   ),
                 ),
               if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[

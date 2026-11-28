@@ -51,6 +51,7 @@ typedef _WorkerInput = ({
   Uint8List wrapper,
   String password,
   StorageDocumentRef? manifest,
+  bool deepScan,
   _ManifestMutation? mutation,
   CachedRemoteManifest? recheck,
   StorageTopicRef topic,
@@ -90,11 +91,13 @@ final class TelegramRestoreJobs {
   Future<ProviderArchiveArtifacts> restore({
     required String password,
     required StorageDocumentRef manifestRef,
+    bool deepScan = false,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
     topic: manifestRef.topic,
     manifestRef: manifestRef,
+    deepScan: deepScan,
     isCancelled: isCancelled,
   );
 
@@ -172,6 +175,7 @@ final class TelegramRestoreJobs {
     required String password,
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
+    bool deepScan = false,
     _ManifestMutation? mutation,
     CachedRemoteManifest? recheck,
     int? pageCursor,
@@ -205,6 +209,7 @@ final class TelegramRestoreJobs {
         wrapper: wrapper,
         password: password,
         manifest: manifestRef,
+        deepScan: deepScan,
         mutation: mutation,
         recheck: recheck,
         topic: topic,
@@ -499,6 +504,7 @@ final class TelegramRestoreJobs {
                 ).restore(
                   manifestRef: manifest,
                   masterKey: master,
+                  deepScan: input.deepScan,
                   onProgress: (verified, total) {
                     final _RestoreProgress progress = (
                       verified: verified,

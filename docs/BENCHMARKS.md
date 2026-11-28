@@ -68,12 +68,12 @@ während der Katalogmessung wurden keine TVL-Fragmente gelesen.
 
 | Durchlauf | Tresorentsperrung | Erste Seite | Wiederholte Seite, Median aus 10 Messungen |
 | ---: | ---: | ---: | ---: |
-| 1 | 95,64 ms | 5,16 ms | 3,69 ms |
-| 2 | 85,67 ms | 4,66 ms | 4,47 ms |
-| 3 | 83,76 ms | 3,67 ms | 3,88 ms |
+| 1 | 79,54 ms | 5,94 ms | 3,51 ms |
+| 2 | 78,85 ms | 7,92 ms | 4,16 ms |
+| 3 | 83,18 ms | 3,68 ms | 4,41 ms |
 
-Die SQLite-Datei belegte 39.120.896 Byte. Über alle 30 Wiederholungen
-lag der Median bei 4,08 ms, bei einer Spanne von 3,12 bis 16,55 ms.
+Mit den erweiterten verschlüsselten Dateimetadaten belegte die SQLite-Datei 39.526.400 Byte. Über alle 30 Wiederholungen
+lag der Median bei 3,90 ms, bei einer Spanne von 3,17 bis 14,38 ms.
 Die erste Abfrage lag in allen drei Linux-Durchläufen unter 300 ms. Die
 Messung auf einem Zielgerät einschließlich Darstellung und Scrollen
 steht noch aus.

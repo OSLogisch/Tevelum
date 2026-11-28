@@ -13,6 +13,8 @@ void main() {
     'opens details for local files without archive documents',
     (tester) async {
       const password = 'synthetic passphrase';
+      final uploaded = DateTime.utc(2025, 3, 9, 12);
+      final modified = DateTime.utc(2024, 12, 2, 14);
       final vault = (await tester.runAsync(() async {
         final root = await Directory.systemTemp.createTemp('tevelum-details-');
         addTearDown(() => root.delete(recursive: true));
@@ -37,6 +39,8 @@ void main() {
               name: entry.key,
               mime: entry.value,
               size: 0,
+              uploaded: uploaded,
+              modified: entry.value == null ? null : modified,
               read: (_) async => Uint8List(0),
               write: (_, bytes) => bytes.drain<void>(),
             );
@@ -74,6 +78,9 @@ void main() {
 
       final detailsAction = find.byTooltip('Dateidetails');
       final dialog = find.byType(AlertDialog);
+      final localizations = MaterialLocalizations.of(
+        tester.element(find.byType(LocalCatalogView)),
+      );
       Finder inDialog(String text) =>
           find.descendant(of: dialog, matching: find.text(text));
       Finder actionFor(String name) => find.descendant(
@@ -87,6 +94,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(inDialog('Bericht.txt'), findsOneWidget);
       expect(inDialog('text/plain'), findsOneWidget);
+      expect(inDialog('Dateigröße'), findsOneWidget);
+      expect(inDialog('0 Bytes'), findsOneWidget);
+      expect(inDialog('Hochgeladen'), findsOneWidget);
+      expect(
+        inDialog(localizations.formatMediumDate(uploaded.toLocal())),
+        findsOneWidget,
+      );
+      expect(inDialog('Geändert'), findsOneWidget);
+      expect(
+        inDialog(localizations.formatMediumDate(modified.toLocal())),
+        findsOneWidget,
+      );
 
       await tester.tap(inDialog('Schließen'));
       await tester.pumpAndSettle();
@@ -95,6 +114,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(inDialog('Unbekannt.bin'), findsOneWidget);
       expect(inDialog('MIME-Typ'), findsNothing);
+      expect(inDialog('Geändert'), findsNothing);
 
       await tester.runAsync(() async {
         await tester.pumpWidget(const SizedBox.shrink());

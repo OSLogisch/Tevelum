@@ -48,6 +48,10 @@ final class TelegramWorkspace {
     DeviceSecretNamespace.telegramProfile,
     'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
   );
+  static const _startupPreference = DeviceSecretId(
+    DeviceSecretNamespace.telegramProfile,
+    'dddddddddddddddddddddddddddddddd',
+  );
   static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
 
   final DeviceSecretStore _secrets;
@@ -197,7 +201,8 @@ final class TelegramWorkspace {
           !_profileShape.hasMatch(id) ||
           id == _pointer.scope ||
           id == _groupPointer.scope ||
-          id == _backupPointer.scope) {
+          id == _backupPointer.scope ||
+          id == _startupPreference.scope) {
         throw const TelegramProfileException(
           TelegramProfileError.corruptRecord,
         );
@@ -214,12 +219,71 @@ final class TelegramWorkspace {
     return id != null && await _profiles.getProfile(id) != null;
   }
 
+  Future<bool?> autoOpen() async {
+    if (!liveApproved) return null;
+    final id = await _selected();
+    if (id == null) return null;
+    final profile = await _profiles.getProfile(id);
+    if (profile == null) return null;
+    return await _autoOpenOverride(id) ?? profile.autoOpen;
+  }
+
+  Future<bool?> _autoOpenOverride(String id) async {
+    final raw = await _secrets.read(_startupPreference);
+    if (raw == null) return null;
+    try {
+      if (raw.length != 33 || raw.last > 1) {
+        throw const TelegramProfileException(
+          TelegramProfileError.corruptRecord,
+        );
+      }
+      final storedId = ascii.decode(Uint8List.sublistView(raw, 0, 32));
+      if (!_profileShape.hasMatch(storedId)) {
+        throw const TelegramProfileException(
+          TelegramProfileError.corruptRecord,
+        );
+      }
+      return storedId == id ? raw.last == 1 : null;
+    } finally {
+      raw.fillRange(0, raw.length, 0);
+    }
+  }
+
+  Future<void> setAutoOpen(bool enabled) async {
+    if (!liveApproved) return;
+    final id = await _selected();
+    if (id == null || await _profiles.getProfile(id) == null) {
+      throw const TelegramProfileException(TelegramProfileError.missingProfile);
+    }
+    final raw = Uint8List.fromList([...ascii.encode(id), enabled ? 1 : 0]);
+    try {
+      await _secrets.write(
+        _startupPreference,
+        raw,
+        access: DeviceSecretAccess.deviceBound,
+      );
+    } finally {
+      raw.fillRange(0, raw.length, 0);
+    }
+  }
+
+  Future<void> workOffline() async {
+    try {
+      await setAutoOpen(false);
+    } finally {
+      await auth.close();
+    }
+  }
+
   Future<void> start({bool offline = false, bool onlyAutoOpen = false}) async {
     if (!liveApproved || offline) return;
     final id = await _selected();
-    if (id != null && await _profiles.getProfile(id) != null) {
-      await auth.start(id, onlyAutoOpen: onlyAutoOpen);
-    }
+    if (id == null) return;
+    final profile = await _profiles.getProfile(id);
+    if (profile == null) return;
+    if (onlyAutoOpen && !(await _autoOpenOverride(id) ?? profile.autoOpen))
+      return;
+    await auth.start(id);
   }
 
   Future<void> configure({
@@ -234,7 +298,8 @@ final class TelegramWorkspace {
         id = _profiles.newProfileId();
       } while (id == _pointer.scope ||
           id == _groupPointer.scope ||
-          id == _backupPointer.scope);
+          id == _backupPointer.scope ||
+          id == _startupPreference.scope);
       final raw = Uint8List.fromList(ascii.encode(id));
       try {
         await _secrets.write(
@@ -261,6 +326,7 @@ final class TelegramWorkspace {
     if (id == null) return;
     await auth.removeLocalSession(id, forgetConfiguration: forgetConfiguration);
     if (forgetConfiguration) {
+      await _secrets.delete(_startupPreference);
       await _secrets.delete(_backupPointer);
       await _secrets.delete(_groupPointer);
       await _secrets.delete(_pointer);

@@ -46,10 +46,17 @@ void main() {
         (await jobs.history(password: password)).versions.single.id,
         saved.snapshot.id,
       );
+      final clean = await jobs.overview(password: password);
+      expect(clean.dirty, isFalse);
+      expect(clean.baseline, saved.snapshot.id);
+      expect(clean.history.versions.single.id, saved.snapshot.id);
 
       final edited = await LocalCatalog.unlock(vault, password);
       await edited.createFolder('More recent');
       await edited.close();
+      final dirty = await jobs.overview(password: password);
+      expect(dirty.dirty, isTrue);
+      expect(dirty.baseline, saved.snapshot.id);
       late final int revision;
       try {
         await jobs.load(password: password);

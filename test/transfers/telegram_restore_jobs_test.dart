@@ -110,6 +110,24 @@ void main() {
     },
   );
 
+  test('passes explicit renamed-fragment search to the worker', () async {
+    final ref = storage.fragment;
+    final document = storage._documents[ref]!;
+    storage._documents[ref] = StorageDocument(
+      ref: ref,
+      name: 'Renamed document.bin',
+      size: document.size,
+      sentAt: document.sentAt,
+    );
+    final restored = await createJobs().restore(
+      password: _password,
+      manifestRef: storage.manifest,
+      deepScan: true,
+    );
+    expect(await restored.files.single.readAsBytes(), original);
+    expect(storage.released, [storage.manifest, ref]);
+  });
+
   test(
     'route loss after the final release discards a completed result',
     () async {

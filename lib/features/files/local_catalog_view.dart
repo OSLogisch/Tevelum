@@ -246,7 +246,21 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     context: context,
     builder: (dialog) {
       final labelStyle = Theme.of(dialog).textTheme.labelLarge;
+      final localizations = MaterialLocalizations.of(dialog);
       final mime = item.mime?.trim();
+      final size = item.size;
+      final uploaded = item.uploaded;
+      final modified = item.modified;
+      final details = [
+        ('Dateiname', item.name),
+        if (mime != null && mime.isNotEmpty) ('MIME-Typ', mime),
+        if (size != null)
+          ('Dateigröße', '${localizations.formatDecimal(size)} Bytes'),
+        if (uploaded != null)
+          ('Hochgeladen', localizations.formatMediumDate(uploaded.toLocal())),
+        if (modified != null)
+          ('Geändert', localizations.formatMediumDate(modified.toLocal())),
+      ];
       return AlertDialog(
         scrollable: true,
         title: const Text('Dateidetails'),
@@ -254,12 +268,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Dateiname', style: labelStyle),
-            Text(item.name),
-            if (mime != null && mime.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              Text('MIME-Typ', style: labelStyle),
-              Text(mime),
+            for (final (index, (label, value)) in details.indexed) ...[
+              if (index > 0) const SizedBox(height: 16),
+              Text(label, style: labelStyle),
+              Text(value),
             ],
           ],
         ),

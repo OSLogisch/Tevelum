@@ -47,6 +47,8 @@ class _BackupDialog extends StatefulWidget {
 
 class _BackupDialogState extends State<_BackupDialog> {
   BackupHistory? _history;
+  bool? _dirty;
+  String? _baseline;
   String? _status;
   var _running = false;
   late var _accepted = widget.alreadyBound;
@@ -98,8 +100,13 @@ class _BackupDialogState extends State<_BackupDialog> {
   }
 
   Future<void> _reload(TelegramBackupJobs jobs, String password) async {
-    final history = await jobs.history(password: password);
-    if (mounted) setState(() => _history = history);
+    final overview = await jobs.overview(password: password);
+    if (mounted)
+      setState(() {
+        _history = overview.history;
+        _dirty = overview.dirty;
+        _baseline = overview.baseline;
+      });
   }
 
   Future<void> _save(TelegramBackupJobs jobs, String password) async {
@@ -172,7 +179,12 @@ class _BackupDialogState extends State<_BackupDialog> {
         confirmedDirtyRevision: revision,
       );
     }
-    if (mounted) setState(() => _status = 'Ordnerstand wiederhergestellt.');
+    if (mounted)
+      setState(() {
+        _dirty = false;
+        _baseline = snapshot.id;
+        _status = 'Ordnerstand wiederhergestellt.';
+      });
   });
 
   Future<bool> _confirm(String title, String message) async =>
@@ -199,6 +211,14 @@ class _BackupDialogState extends State<_BackupDialog> {
   Widget build(BuildContext context) {
     final history = _history;
     final localizations = MaterialLocalizations.of(context);
+    final baseline = history?.versions
+        .where((snapshot) => snapshot.id == _baseline)
+        .firstOrNull;
+    String describeDate(DateTime value) {
+      final date = value.toLocal();
+      return '${localizations.formatMediumDate(date)}, ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date))}';
+    }
+
     return PopScope(
       canPop: !_running,
       child: AlertDialog(
@@ -209,19 +229,32 @@ class _BackupDialogState extends State<_BackupDialog> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              CheckboxListTile(
-                value: _accepted,
-                onChanged: _running
-                    ? null
-                    : (value) => setState(() => _accepted = value == true),
-                title: Text(
-                  '„${widget.topic.name}“ als Backup-Thema verwenden',
+              if (_bound)
+                Text('Backup-Thema „${widget.topic.name}“')
+              else
+                CheckboxListTile(
+                  value: _accepted,
+                  onChanged: _running
+                      ? null
+                      : (value) => setState(() => _accepted = value == true),
+                  title: Text(
+                    '„${widget.topic.name}“ als Backup-Thema verwenden',
+                  ),
                 ),
-              ),
               if (_running) const LinearProgressIndicator(),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
               if (history != null) ...[
+                if (_dirty case final dirty?)
+                  Text(
+                    dirty
+                        ? 'Ungesicherte lokale Änderungen'
+                        : 'Lokaler Ordnerstand gesichert',
+                  ),
+                if (baseline != null)
+                  Text(
+                    'Lokaler Basisstand vom ${describeDate(baseline.created)}',
+                  ),
                 if (history.graph.hasConflict)
                   const Text('Mehrere unabhängige Sicherungsstände.'),
                 if (history.skipped > 0)
@@ -234,9 +267,7 @@ class _BackupDialogState extends State<_BackupDialog> {
                       'Generation ${snapshot.generation} · ${snapshot.id.substring(0, 8)}',
                     ),
                     subtitle: Text(
-                      localizations.formatMediumDate(
-                        snapshot.created.toLocal(),
-                      ),
+                      '${describeDate(snapshot.created)} · Gerät ${snapshot.device.substring(0, 8)}',
                     ),
                     onTap: _running || !_accepted
                         ? null

@@ -36,11 +36,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _refreshProfile() async {
     try {
-      final configured = await widget.workspace?.hasProfile() ?? false;
+      final autoOpen = await widget.workspace?.autoOpen();
       final group = await widget.workspace?.readGroup();
       if (mounted) {
         setState(() {
-          _configured = configured;
+          _configured = autoOpen != null;
+          if (autoOpen != null) _autoOpen = autoOpen;
           _scope = group;
         });
       }
@@ -266,8 +267,16 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             ],
             if (_configured) ...[
               const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _autoOpen,
+                onChanged: _working
+                    ? null
+                    : (value) => _run(() => workspace.setAutoOpen(value)),
+                title: const Text('Telegram beim Start öffnen'),
+              ),
               OutlinedButton(
-                onPressed: _working ? null : () => _run(auth.close),
+                onPressed: _working ? null : () => _run(workspace.workOffline),
                 child: const Text('Offline arbeiten'),
               ),
               if (step == TelegramAuthStep.ready)
