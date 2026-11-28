@@ -17,7 +17,7 @@ void main() {
         fail('Provide a synthetic restart probe and a valid phase.');
       }
       const store = NativeDeviceSecretStore();
-      const id = DeviceSecretId(DeviceSecretNamespace.vaultQuickAccess, probe);
+      const id = DeviceSecretId(DeviceSecretNamespace.telegramDatabase, probe);
       final fixture = Uint8List.fromList([
         for (var i = 0; i < probe.length; i += 2)
           int.parse(probe.substring(i, i + 2), radix: 16),

@@ -10,7 +10,7 @@ enum DeviceSecretAccess {
   /// The current OS user on this installation. Never synced or backed up.
   deviceBound,
 
-  /// The secret operation must require OS-verified user presence.
+  /// Reading the stored secret must require OS-verified user presence.
   userPresence,
 }
 

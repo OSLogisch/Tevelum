@@ -167,6 +167,26 @@ Datensatz. Für den separaten Neustart des Geräts denselben Ablauf mit
 einem neuen Prüfbezeichner durchführen und zwischen `seed` und `verify`
 neu starten. Telegram bleibt für beide Prüfungen deaktiviert.
 
+### iOS-Keychain mit Gerätecode oder Biometrie
+
+Die Tresor-Schnellentsperrung bleibt in der App ausgeblendet, bis der native
+Schlüsselzugriff abgenommen ist. Auf einem signierten iPhone und iPad kann
+ein synthetischer Datensatz separat geprüft werden.
+
+```bash
+flutter test integration_test/ios_keychain_presence_test.dart -d <device-id> --dart-define=TEVELUM_IOS_PRESENCE_PROBE=read-then-cancel
+```
+
+Beim ersten Lesezugriff die iOS-Prüfung bestätigen und beim zweiten abbrechen.
+Die Wiederholung muss erneut eine Freigabe verlangen. In einem weiteren
+Lauf den Gerätecode als alternative Freigabe verwenden. Der Modus `replace`
+prüft die Aktualisierung desselben Datensatzes. In diesem Modus alle
+angezeigten Freigaben bestätigen. `no-passcode` prüft auf einem bereits
+ohne Code eingerichteten Testgerät, dass kein Schlüssel geschrieben wird.
+Face ID, Touch ID und Code gemäß Ausstattung prüfen und das Ergebnis je
+Gerät festhalten. Die Regel erlaubt den Gerätecode. Eine Änderung der
+Biometrie allein bedeutet bei dieser Regel keinen Widerruf.
+
 ## Telegram in privaten Installationen
 
 Der Masterplan verlangt eine dokumentierte Freigabe vor Live-Betrieb.
