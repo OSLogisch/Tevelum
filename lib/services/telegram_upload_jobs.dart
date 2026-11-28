@@ -121,6 +121,7 @@ final class TelegramUploadJobs {
     final transfer = activity.begin(TransferKind.telegramUpload);
     var bytesConfirmed = 0;
     int? totalBytes;
+    DateTime? retryAt;
     var phase = TransferPhase.preparing;
     final events = ReceivePort();
     Isolate? worker;
@@ -159,6 +160,8 @@ final class TelegramUploadJobs {
         switch (event) {
           case (_Signal.checkPause, final SendPort reply):
             reply.send(_pauseRequested);
+          case final DateTime deadline:
+            retryAt = deadline;
           case final _Progress progress:
             bytesConfirmed = progress.confirmed;
             totalBytes = progress.total;
@@ -171,7 +174,9 @@ final class TelegramUploadJobs {
           case final _WireRequest request:
             final (reply, sending, plan, part) = request;
             try {
-              phase = TransferPhase.transferring;
+              phase = sending
+                  ? TransferPhase.transferring
+                  : TransferPhase.confirming;
               activity.report(
                 transfer,
                 phase,
@@ -204,6 +209,7 @@ final class TelegramUploadJobs {
               phase,
               bytes: phase == TransferPhase.done ? totalBytes : bytesConfirmed,
               totalBytes: totalBytes,
+              retryAt: retryAt,
             );
             return result;
           case _Signal.noPending:
@@ -328,27 +334,32 @@ final class TelegramUploadJobs {
               staging,
               _WorkerWire(input.events),
             );
-            return (
-              fileId: id,
-              status: await coordinator.resume(
-                id,
-                shouldPause: () => _shouldPause(input.events),
-                onCheckpoint: (checkpoint) {
-                  final plan = checkpoint.plan;
-                  final capacity = TvlArchive.fragmentCapacity(
-                    plan.fragmentBytes,
-                  );
-                  final _Progress progress = (
-                    confirmed: min(
-                      plan.sourceBytes,
-                      (checkpoint.nextOrdinal - 1) * capacity,
-                    ),
-                    total: plan.sourceBytes,
-                  );
-                  input.events.send(progress);
-                },
-              ),
+            final status = await coordinator.resume(
+              id,
+              shouldPause: () => _shouldPause(input.events),
+              onCheckpoint: (checkpoint) {
+                final plan = checkpoint.plan;
+                final capacity = TvlArchive.fragmentCapacity(
+                  plan.fragmentBytes,
+                );
+                final _Progress progress = (
+                  confirmed: min(
+                    plan.sourceBytes,
+                    (checkpoint.nextOrdinal - 1) * capacity,
+                  ),
+                  total: plan.sourceBytes,
+                );
+                input.events.send(progress);
+              },
             );
+            if (status == UploadResult.waitingRetry) {
+              final checkpoint = journal.checkpoint(id);
+              final retryAt = journal
+                  .readPart(id, checkpoint.nextOrdinal)
+                  ?.retryAt;
+              if (retryAt != null) input.events.send(retryAt);
+            }
+            return (fileId: id, status: status);
           } finally {
             await staging.close();
           }

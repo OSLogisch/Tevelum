@@ -19,7 +19,7 @@ class TransferList extends StatelessWidget {
                   (entry) =>
                       entry.kind == kind &&
                       (entry.phase == TransferPhase.preparing ||
-                          entry.phase == TransferPhase.transferring),
+                          entry.phase.measuresProgress),
                 )
                 .take(1)
                 .toList();
@@ -32,7 +32,7 @@ class TransferList extends StatelessWidget {
               leading: Icon(_icon(entry.phase)),
               title: Text(_title(entry.kind)),
               subtitle: Text(_description(context, entry)),
-              trailing: entry.phase == TransferPhase.transferring
+              trailing: entry.phase.measuresProgress
                   ? SizedBox(
                       width: 36,
                       height: 36,
@@ -57,20 +57,26 @@ class TransferList extends StatelessWidget {
   };
 
   static String _description(BuildContext context, TransferEntry entry) {
+    final localizations = MaterialLocalizations.of(context);
+    final retry = entry.retryAt?.toLocal();
     final phase = switch (entry.phase) {
       TransferPhase.preparing => 'Wird vorbereitet',
       TransferPhase.transferring => 'Läuft',
+      TransferPhase.confirming => 'Telegram bestätigt die Übertragung',
       TransferPhase.verified => 'Verifiziert und zum Export bereit',
       TransferPhase.done => 'Abgeschlossen',
       TransferPhase.paused => 'Pausiert',
-      TransferPhase.waiting => 'Wartet auf Fortsetzung',
+      TransferPhase.waiting =>
+        retry == null
+            ? 'Wartet auf Fortsetzung'
+            : 'Fortsetzen ab ${localizations.formatMediumDate(retry)}, ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(retry))}',
       TransferPhase.needsSource => 'Quelldatei erneut auswählen',
       TransferPhase.failed => 'Fehlgeschlagen',
       TransferPhase.cancelled => 'Abgebrochen',
     };
     final total = entry.totalBytes;
     if (total == null) return phase;
-    final format = MaterialLocalizations.of(context).formatDecimal;
+    final format = localizations.formatDecimal;
     final confirmed =
         '$phase · ${format(entry.bytes)} von ${format(total)} Bytes bestätigt';
     final rate = entry.bytesPerSecond;
@@ -88,6 +94,7 @@ class TransferList extends StatelessWidget {
   static IconData _icon(TransferPhase phase) => switch (phase) {
     TransferPhase.preparing => Icons.more_horiz,
     TransferPhase.transferring => Icons.sync,
+    TransferPhase.confirming => Icons.pending_actions,
     TransferPhase.done || TransferPhase.verified => Icons.check_circle_outline,
     TransferPhase.waiting => Icons.schedule_outlined,
     TransferPhase.needsSource => Icons.find_in_page_outlined,

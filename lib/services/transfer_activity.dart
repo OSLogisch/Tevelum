@@ -12,13 +12,16 @@ enum TransferKind {
 enum TransferPhase {
   preparing,
   transferring,
+  confirming,
   verified,
   done,
   paused,
   waiting,
   needsSource,
   failed,
-  cancelled,
+  cancelled;
+
+  bool get measuresProgress => this == transferring || this == confirming;
 }
 
 final class TransferEntry {
@@ -29,6 +32,7 @@ final class TransferEntry {
     this.bytes = 0,
     this.totalBytes,
     this.bytesPerSecond,
+    this.retryAt,
   });
 
   final int id;
@@ -37,6 +41,7 @@ final class TransferEntry {
   final int bytes;
   final int? totalBytes;
   final double? bytesPerSecond;
+  final DateTime? retryAt;
 }
 
 typedef _RateStart = ({int at, int bytes, int increments});
@@ -85,7 +90,13 @@ final class TransferActivity {
     report(id, exported ? TransferPhase.done : TransferPhase.cancelled);
   }
 
-  void report(int id, TransferPhase phase, {int? bytes, int? totalBytes}) {
+  void report(
+    int id,
+    TransferPhase phase, {
+    int? bytes,
+    int? totalBytes,
+    DateTime? retryAt,
+  }) {
     final current = _entries.value.where((entry) => entry.id == id).firstOrNull;
     if (current == null) return;
     final previous = _pending[id]?.update ?? current;
@@ -97,6 +108,7 @@ final class TransferActivity {
       phase: phase,
       bytes: confirmedBytes,
       totalBytes: totalBytes ?? previous.totalBytes,
+      retryAt: retryAt,
       bytesPerSecond: _confirmedRate(
         id,
         phase,
@@ -106,7 +118,8 @@ final class TransferActivity {
       ),
     );
     final last = _lastReport[id];
-    if (phase == TransferPhase.transferring &&
+    if (phase.measuresProgress &&
+        current.phase == phase &&
         last != null &&
         now - last < _intervalMs) {
       final timer =
@@ -120,7 +133,7 @@ final class TransferActivity {
     }
     _pending.remove(id)?.timer.cancel();
     _publish(update);
-    if (phase != TransferPhase.transferring) _lastReport.remove(id);
+    if (!phase.measuresProgress) _lastReport.remove(id);
   }
 
   double? _confirmedRate(
@@ -130,7 +143,7 @@ final class TransferActivity {
     int previous,
     int current,
   ) {
-    if (phase != TransferPhase.transferring) {
+    if (!phase.measuresProgress) {
       _rateStarts.remove(id);
       return null;
     }

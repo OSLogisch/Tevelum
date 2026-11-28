@@ -30,5 +30,20 @@ void main() {
       find.text('Abgeschlossen · 8 von 8 Bytes bestätigt'),
       findsOneWidget,
     );
+
+    final upload = activity.begin(TransferKind.telegramUpload);
+    activity.report(upload, TransferPhase.confirming, bytes: 3, totalBytes: 10);
+    await tester.pump();
+    expect(
+      find.textContaining('Telegram bestätigt die Übertragung'),
+      findsOneWidget,
+    );
+    activity.report(
+      upload,
+      TransferPhase.waiting,
+      retryAt: DateTime.utc(2026, 12, 1, 12),
+    );
+    await tester.pump();
+    expect(find.textContaining('Fortsetzen ab'), findsOneWidget);
   });
 }
