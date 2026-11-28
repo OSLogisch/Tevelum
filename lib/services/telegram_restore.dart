@@ -71,6 +71,7 @@ final class TelegramRestore {
     required SecureKey masterKey,
     bool deepScan = false,
     void Function(int verified, int total)? onProgress,
+    Directory? leasedExportStage,
   }) async {
     final selected = await _transport.inspectDocument(manifestRef);
     if (selected.ref != manifestRef ||
@@ -140,9 +141,11 @@ final class TelegramRestore {
       onProgress?.call(0, manifest.size);
       final RandomAccessFile output;
       if (scratch == null) {
-        stage = await _privateCache.createTemp('tvl-stage-');
+        final initialDirectory =
+            leasedExportStage ??
+            (stage = await _privateCache.createTemp('tvl-stage-'));
         final file = File(
-          '${stage.path}${Platform.pathSeparator}${manifest.name}',
+          '${initialDirectory.path}${Platform.pathSeparator}${manifest.name}',
         );
         await file.create(exclusive: true);
         output = await file.open(mode: FileMode.writeOnly);
@@ -177,9 +180,9 @@ final class TelegramRestore {
           await output.close();
         }
       }
-      final resultDirectory = stage ??= await _privateCache.createTemp(
-        'tvl-stage-',
-      );
+      final resultDirectory =
+          leasedExportStage ??
+          (stage ??= await _privateCache.createTemp('tvl-stage-'));
       final file = File(
         '${resultDirectory.path}${Platform.pathSeparator}${manifest.name}',
       );

@@ -3,6 +3,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +12,7 @@ import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_restore_export_stage.dart';
 import 'package:tevelum/services/telegram_restore_jobs.dart';
 import 'package:tevelum/services/transfer_activity.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -82,11 +84,52 @@ void main() {
           return checks.last;
         },
       ).restore(password: _password, manifestRef: storage.manifest);
+      addTearDown(restored.discard);
       expect(await restored.files.single.readAsBytes(), original);
       expect(restored.manifest.name, 'fixture.bin');
       expect(storage.released, [storage.manifest, storage.fragment]);
       expect(checks, hasLength(2));
       expect(await cache.list().isEmpty, isTrue);
+    },
+  );
+
+  test(
+    'reclaims an abandoned export while retaining another verified file',
+    () async {
+      final abandoned = await staging.createTemp(
+        'tvl-stage-telegram-${pid + 1}-',
+      );
+      await File('${abandoned.path}.lease').writeAsBytes([1]);
+      await File('${abandoned.path}/fixture.bin').writeAsBytes([42]);
+      final unrelated = await staging.createTemp('tvl-stage-');
+      final first = await createJobs().restore(
+        password: _password,
+        manifestRef: storage.manifest,
+      );
+      addTearDown(first.discard);
+      expect(await abandoned.exists(), isFalse);
+      expect(await File('${abandoned.path}.lease').exists(), isFalse);
+      expect(await unrelated.exists(), isTrue);
+
+      final stagePath = staging.path;
+      await Isolate.run(() async {
+        final stage = await TelegramRestoreExportStage.create(
+          Directory(stagePath),
+        );
+        await stage.discard();
+      });
+
+      final second = await createJobs().restore(
+        password: _password,
+        manifestRef: storage.manifest,
+      );
+      addTearDown(second.discard);
+      expect(await first.files.single.readAsBytes(), original);
+      expect(await second.files.single.readAsBytes(), original);
+      await second.discard();
+      expect(await second.directory.exists(), isFalse);
+      expect(await File('${second.directory.path}.lease').exists(), isFalse);
+      expect(await first.files.single.readAsBytes(), original);
     },
   );
 
@@ -125,6 +168,7 @@ void main() {
       manifestRef: storage.manifest,
       deepScan: true,
     );
+    addTearDown(restored.discard);
     expect(await restored.files.single.readAsBytes(), original);
     expect(storage.released, [storage.manifest, ref]);
   });

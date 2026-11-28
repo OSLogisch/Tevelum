@@ -18,6 +18,7 @@ import 'remote_manifest_index.dart';
 import 'storage_transport.dart';
 import 'telegram_manifest_mutations.dart';
 import 'telegram_restore.dart';
+import 'telegram_restore_export_stage.dart';
 import 'transfer_activity.dart';
 
 enum _Operation {
@@ -51,6 +52,7 @@ typedef _WorkerInput = ({
   SendPort events,
   String cachePath,
   String rootPath,
+  String? exportPath,
   Uint8List wrapper,
   String password,
   StorageDocumentRef? manifest,
@@ -68,6 +70,20 @@ typedef _WorkerInput = ({
 /// Signals that the requesting route no longer needs the result.
 final class TelegramRestoreCancelled implements Exception {
   const TelegramRestoreCancelled();
+}
+
+/// Verified private files remain leased until export finishes or is discarded.
+final class VerifiedTelegramRestore {
+  const VerifiedTelegramRestore._(this._artifacts, this._stage);
+
+  final ProviderArchiveArtifacts _artifacts;
+  final TelegramRestoreExportStage _stage;
+
+  Directory get directory => _artifacts.directory;
+  List<File> get files => _artifacts.files;
+  TvlManifest get manifest => _artifacts.manifest;
+
+  Future<void> discard() => _stage.discard();
 }
 
 /// Decrypts and verifies a Telegram archive on a worker isolate. TDLib and
@@ -97,7 +113,7 @@ final class TelegramRestoreJobs {
   /// the requesting isolate, so it can safely check widget lifecycle state.
   ///
   /// After success, the caller owns the returned private staging directory.
-  Future<ProviderArchiveArtifacts> restore({
+  Future<VerifiedTelegramRestore> restore({
     required String password,
     required StorageDocumentRef manifestRef,
     bool deepScan = false,
@@ -220,15 +236,21 @@ final class TelegramRestoreJobs {
     var mutationDispatched = false;
     bool cancelled() => !mutationDispatched && isCancelled?.call() == true;
     Isolate? worker;
+    TelegramRestoreExportStage? exportStage;
     try {
       final root = await _vault.directory();
       final cache = readCache ? root : await _temporaryDirectory();
       final wrapper = await _vault.readWrapper();
       _checkCancellation(isCancelled);
+      if (manifestRef != null) {
+        exportStage = await TelegramRestoreExportStage.create(cache);
+        _checkCancellation(isCancelled);
+      }
       final _WorkerInput input = (
         events: events.sendPort,
         cachePath: cache.path,
         rootPath: root.path,
+        exportPath: exportStage?.directory.path,
         wrapper: wrapper,
         password: password,
         manifest: manifestRef,
@@ -272,10 +294,11 @@ final class TelegramRestoreJobs {
               );
             }
           case final ProviderArchiveArtifacts artifacts:
-            if (isCancelled?.call() == true) {
-              await artifacts.directory.delete(recursive: true);
-              throw const TelegramRestoreCancelled();
-            }
+            _checkCancellation(isCancelled);
+            final stage = exportStage;
+            if (stage == null ||
+                stage.directory.path != artifacts.directory.path)
+              throw _workerFailure;
             if (transfer != null) {
               activity.readyForExport(
                 artifacts.directory,
@@ -283,7 +306,8 @@ final class TelegramRestoreJobs {
                 artifacts.manifest.size,
               );
             }
-            return artifacts as T;
+            exportStage = null;
+            return VerifiedTelegramRestore._(artifacts, stage) as T;
           case final StoragePage<RemoteManifestFile, int> page:
             _checkCancellation(isCancelled);
             return page as T;
@@ -326,6 +350,7 @@ final class TelegramRestoreJobs {
       events.close();
       worker?.kill();
       try {
+        await exportStage?.discard();
         // A failed worker may still hold a native file lease. Only release
         // downloads that this job obtained successfully.
         for (final ref in leases) {
@@ -571,6 +596,7 @@ final class TelegramRestoreJobs {
                     manifestRef: manifest,
                     masterKey: master,
                     deepScan: input.deepScan,
+                    leasedExportStage: Directory(input.exportPath!),
                     onProgress: (verified, total) {
                       final _RestoreProgress progress = (
                         verified: verified,

@@ -94,7 +94,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _changeSequence = 0;
   var _recheckAll = false;
   var _online = true;
-  ProviderArchiveArtifacts? _verified;
+  VerifiedTelegramRestore? _verified;
   var _exporting = false;
   String? _job;
   String? _status;
@@ -587,7 +587,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       _restoreInProgress = true;
       _restoreCancelled = false;
     });
-    final ProviderArchiveArtifacts verified;
+    final VerifiedTelegramRestore verified;
     try {
       verified = await service.restore(
         password: password,
@@ -720,7 +720,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     });
   }
 
-  Future<void> _export(ProviderArchiveArtifacts verified) => _run(() async {
+  Future<void> _export(VerifiedTelegramRestore verified) => _run(() async {
     _exporting = true;
     try {
       if (Platform.isWindows) {
@@ -754,10 +754,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     }
   });
 
-  static Future<void> _discard(ProviderArchiveArtifacts result) async {
+  static Future<void> _discard(VerifiedTelegramRestore result) async {
     TransferActivity.instance.finishExport(result.directory, exported: false);
     try {
-      await result.directory.delete(recursive: true);
+      await result.discard();
     } on Object {
       // The private cache can be reclaimed by the platform.
     }

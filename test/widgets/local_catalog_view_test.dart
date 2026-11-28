@@ -10,6 +10,57 @@ import 'package:tevelum/services/local_vault.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 void main() {
+  testWidgets('Ctrl+F focuses the unlocked catalog search', (tester) async {
+    const password = 'synthetic passphrase';
+    final vault = (await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('tevelum-search-');
+      addTearDown(() => root.delete(recursive: true));
+      final vault = LocalVault(directory: () async => root);
+      final setup = await vault.prepare(password);
+      await vault.create(setup.wrapper);
+      return vault;
+    }))!;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListView(children: [LocalCatalogView(vault: vault)]),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Lokaler Tresor'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), password);
+
+    final search = find.widgetWithText(TextField, 'Dateien und Ordner suchen');
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Entsperren'));
+      final timeout = Stopwatch()..start();
+      while (find.text('Keine Einträge').evaluate().isEmpty &&
+          timeout.elapsed < const Duration(seconds: 10)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+
+    final searchInput = find.descendant(
+      of: search,
+      matching: find.byType(EditableText),
+    );
+    final focus = tester.widget<EditableText>(searchInput).focusNode;
+    expect(focus.hasFocus, isFalse);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(focus.hasPrimaryFocus, isTrue);
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }, skip: !Platform.isLinux);
+
   testWidgets(
     'sorts folders across pages and keeps the order in search',
     (tester) async {

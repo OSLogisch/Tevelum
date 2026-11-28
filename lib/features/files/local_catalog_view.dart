@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
@@ -60,6 +61,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   LocalCatalog? _catalog;
   final _folders = <CatalogItem>[];
   final _search = TextEditingController();
+  final _searchFocus = FocusNode();
   final _rows = <CatalogItem>[];
   Timer? _searchDebounce;
   var _searchPending = false;
@@ -79,6 +81,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   void dispose() {
     _searchDebounce?.cancel();
     _search.dispose();
+    _searchFocus.dispose();
     final catalog = _catalog;
     if (catalog != null) unawaited(_closeCatalog(catalog));
     super.dispose();
@@ -390,7 +393,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final catalog = _catalog;
     final parent = _parent;
     final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
-    return Column(
+    final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (_problem case final problem?)
@@ -424,6 +427,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           const Divider(),
           TextField(
             controller: _search,
+            focusNode: _searchFocus,
             decoration: const InputDecoration(
               prefixIcon: Icon(Icons.search),
               labelText: 'Dateien und Ordner suchen',
@@ -552,6 +556,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
         ],
       ],
+    );
+    if (catalog == null) return content;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _searchFocus.requestFocus,
+      },
+      child: Focus(autofocus: true, skipTraversal: true, child: content),
     );
   }
 }
