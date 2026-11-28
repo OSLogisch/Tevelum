@@ -107,6 +107,38 @@ void main() {
     expect(repository.search('prax').single.id, _id(2));
   });
 
+  test('reads encrypted file details alongside legacy metadata', () {
+    const size = 123456789123;
+    final uploaded = DateTime.utc(2025, 3, 9, 12);
+    final modified = DateTime.utc(2024, 12, 2, 14);
+    repository.putFile(id: _id(2), name: 'Legacy', mime: 'text/plain');
+    repository.putFile(
+      id: _id(3),
+      name: 'Detailed',
+      size: size,
+      uploaded: uploaded,
+      modified: modified,
+    );
+    repository.close();
+    repository = open();
+
+    final [legacy, detailed] = repository.listChildren(CatalogItemKind.file);
+    expect(legacy.mime, 'text/plain');
+    expect(legacy.size, isNull);
+    expect(legacy.uploaded, isNull);
+    expect(legacy.modified, isNull);
+    expect(detailed.size, size);
+    expect(detailed.uploaded, uploaded);
+    expect(detailed.modified, modified);
+    expect(repository.search('detail').single.size, size);
+    for (final file in directory.listSync().whereType<File>()) {
+      final contents = String.fromCharCodes(file.readAsBytesSync());
+      expect(contents, isNot(contains(size.toString())));
+      expect(contents, isNot(contains(uploaded.toIso8601String())));
+      expect(contents, isNot(contains(modified.toIso8601String())));
+    }
+  });
+
   test('paginates children and search stably across equal sort values', () {
     for (var index = 2; index < 54; index++) {
       repository.putFile(id: _id(index), name: 'Shared $index');

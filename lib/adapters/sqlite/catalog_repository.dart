@@ -37,6 +37,9 @@ final class CatalogItem {
     required this.parent,
     required this.order,
     this.mime,
+    this.size,
+    this.uploaded,
+    this.modified,
   });
 
   final String id;
@@ -45,6 +48,9 @@ final class CatalogItem {
   final String? parent;
   final int order;
   final String? mime;
+  final int? size;
+  final DateTime? uploaded;
+  final DateTime? modified;
 }
 
 typedef CatalogCursor = ({int order, String id});
@@ -393,6 +399,9 @@ final class CatalogRepository {
     required String id,
     required String name,
     String? mime,
+    int? size,
+    DateTime? uploaded,
+    DateTime? modified,
     String? parent,
     int order = 0,
   }) {
@@ -400,6 +409,18 @@ final class CatalogRepository {
     if (mime != null && mime.runes.length > 255) {
       throw const CatalogException(CatalogError.limit);
     }
+    if (size != null && size < 0) {
+      throw ArgumentError.value(size, 'size', 'Expected a nonnegative size');
+    }
+    final metadata = jsonEncode([
+      name,
+      mime,
+      if (size != null || uploaded != null || modified != null) ...[
+        size,
+        uploaded?.toUtc().toIso8601String(),
+        modified?.toUtc().toIso8601String(),
+      ],
+    ]);
     _write(() {
       if (parent != null) _requireFolder(parent);
       _db.execute(
@@ -415,7 +436,7 @@ final class CatalogRepository {
           id,
           parent,
           order,
-          _encrypt('files', 'metadata', id, jsonEncode([name, mime])),
+          _encrypt('files', 'metadata', id, metadata),
         ],
       );
       _replaceTerms(CatalogItemKind.file, id, name);
@@ -548,17 +569,30 @@ final class CatalogRepository {
     );
     String name = value;
     String? mime;
+    int? size;
+    DateTime? uploaded;
+    DateTime? modified;
     if (kind == CatalogItemKind.file) {
       try {
         final metadata = jsonDecode(value);
         if (metadata is! List ||
-            metadata.length != 2 ||
+            (metadata.length != 2 && metadata.length != 5) ||
             metadata[0] is! String ||
             (metadata[1] != null && metadata[1] is! String)) {
           throw const CatalogException(CatalogError.corrupt);
         }
         name = metadata[0] as String;
         mime = metadata[1] as String?;
+        // Older file rows store only the name and MIME type.
+        if (metadata.length == 5) {
+          final bytes = metadata[2];
+          if (bytes != null && (bytes is! int || bytes < 0)) {
+            throw const CatalogException(CatalogError.corrupt);
+          }
+          size = bytes as int?;
+          uploaded = _metadataDate(metadata[3]);
+          modified = _metadataDate(metadata[4]);
+        }
       } on FormatException {
         throw const CatalogException(CatalogError.corrupt);
       }
@@ -568,9 +602,21 @@ final class CatalogRepository {
       kind: kind,
       name: name,
       mime: mime,
+      size: size,
+      uploaded: uploaded,
+      modified: modified,
       parent: row['parent'] as String?,
       order: row['sort_order'] as int,
     );
+  }
+
+  static DateTime? _metadataDate(Object? value) {
+    if (value == null) return null;
+    final date = value is String ? DateTime.tryParse(value) : null;
+    if (date == null || !date.isUtc || date.toIso8601String() != value) {
+      throw const CatalogException(CatalogError.corrupt);
+    }
+    return date;
   }
 
   Uint8List _encrypt(String table, String column, String? id, String value) {

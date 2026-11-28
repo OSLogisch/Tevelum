@@ -16,7 +16,7 @@ import 'local_catalog.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
 
-enum _Action { history, save, load }
+enum _Action { history, overview, save, load }
 
 enum _Remote { topics, list, inspect, download, release, send }
 
@@ -42,6 +42,12 @@ typedef _Input = ({
   int? confirmedDirtyRevision,
 });
 
+typedef TelegramBackupOverview = ({
+  BackupHistory history,
+  bool dirty,
+  String? baseline,
+});
+
 /// Keeps catalog transactions, local staging and crypto in a worker. Telegram
 /// requests stay on the isolate that owns the authenticated storage transport.
 final class TelegramBackupJobs {
@@ -61,6 +67,9 @@ final class TelegramBackupJobs {
 
   Future<BackupHistory> history({required String password}) =>
       _run(password, _Action.history);
+
+  Future<TelegramBackupOverview> overview({required String password}) =>
+      _run(password, _Action.overview);
 
   Future<BackupSaveResult> save({
     required String password,
@@ -150,12 +159,13 @@ final class TelegramBackupJobs {
       );
       try {
         final chat = '${input.topic.scope.chatId}';
+        final catalog = SqliteBackupCatalog(
+          repository,
+          accountId: input.topic.scope.accountId,
+          chat: chat,
+        );
         final service = BackupService(
-          catalog: SqliteBackupCatalog(
-            repository,
-            accountId: input.topic.scope.accountId,
-            chat: chat,
-          ),
+          catalog: catalog,
           transport: TdlibBackupTransport(
             _WorkerStorage(input.events, input.topic),
             input.topic,
@@ -171,6 +181,7 @@ final class TelegramBackupJobs {
         );
         return switch (input.action) {
           _Action.history => await service.history(),
+          _Action.overview => await _overview(service, catalog),
           _Action.save => await service.save(
             acceptedHeads: input.acceptedHeads,
           ),
@@ -185,6 +196,19 @@ final class TelegramBackupJobs {
     } finally {
       master.dispose();
     }
+  }
+
+  static Future<TelegramBackupOverview> _overview(
+    BackupService service,
+    BackupCatalog catalog,
+  ) async {
+    final history = await service.history();
+    final tree = await catalog.readTree();
+    return (
+      history: history,
+      dirty: tree.dirty,
+      baseline: tree.remoteBaselineId,
+    );
   }
 
   static Future<Directory> _subdirectory(Directory root, String name) async {

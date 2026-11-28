@@ -78,6 +78,9 @@ final class LocalCatalog {
         'id': manifest.objectId,
         'name': manifest.name,
         'mime': manifest.mime,
+        'size': manifest.size,
+        'uploaded': manifest.uploaded,
+        'modified': manifest.modified,
         'parent': parent,
       });
 
@@ -194,6 +197,9 @@ final class LocalCatalog {
                 id: data['id']! as String,
                 name: data['name']! as String,
                 mime: data['mime'] as String?,
+                size: data['size'] as int?,
+                uploaded: data['uploaded'] as DateTime?,
+                modified: data['modified'] as DateTime?,
                 parent: data['parent'] as String?,
               );
               result = null;
