@@ -23,6 +23,12 @@ import UIKit
   }
 }
 
+enum PrivateStoragePaths {
+  static let rootName = "TevelumPrivateStorage-v1"
+  static let restoreScratchName = "restore-scratch"
+  static let restoreScratchComponents = [rootName, restoreScratchName]
+}
+
 private enum StorageFailure: String, Error {
   case accessDenied, unavailable, unlockCancelled, sessionInUse
 }
@@ -67,7 +73,7 @@ private final class PrivateStorage {
       try deleteSecret(recordID(arguments))
       return nil
     case "backupDirectory", "restoreScratchDirectory":
-      let name = call.method == "backupDirectory" ? "backups" : "restore-scratch"
+      let name = call.method == "backupDirectory" ? "backups" : PrivateStoragePaths.restoreScratchName
       let directory = try storageRoot().appendingPathComponent(name, isDirectory: true)
       try ensureDirectory(directory)
       return directory.path
@@ -256,7 +262,7 @@ private final class PrivateStorage {
   private func storageRoot() throws -> URL {
     var root = try manager
       .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-      .appendingPathComponent("TevelumPrivateStorage-v1", isDirectory: true)
+      .appendingPathComponent(PrivateStoragePaths.rootName, isDirectory: true)
     try ensureDirectory(root)
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true

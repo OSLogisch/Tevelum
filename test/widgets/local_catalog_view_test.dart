@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/features/files/local_catalog_view.dart';
 import 'package:tevelum/services/local_catalog.dart';
@@ -9,6 +10,119 @@ import 'package:tevelum/services/local_vault.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 void main() {
+  testWidgets(
+    'sorts folders across pages and keeps the order in search',
+    (tester) async {
+      const password = 'synthetic passphrase';
+      final vault = (await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('tevelum-sort-');
+        addTearDown(() => root.delete(recursive: true));
+        final vault = LocalVault(directory: () async => root);
+        final setup = await vault.prepare(password);
+        await vault.create(setup.wrapper);
+        final catalog = await LocalCatalog.unlock(vault, password);
+        try {
+          for (var index = 0; index < 50; index++) {
+            await catalog.createFolder(
+              'Projekt Z${index.toString().padLeft(2, '0')}',
+            );
+          }
+          await catalog.createFolder('projekt Alpha');
+          await catalog.createFolder('Ablage');
+          for (final query in ['Alpha', 'Ablage']) {
+            final folder = (await catalog.search(query)).single;
+            await catalog.moveFolder(folder.id, order: 1);
+          }
+        } finally {
+          await catalog.close();
+        }
+        return vault;
+      }))!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(children: [LocalCatalogView(vault: vault)]),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Lokaler Tresor'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), password);
+
+      Future<void> waitFor(Finder finder) => tester.runAsync(() async {
+        final timeout = Stopwatch()..start();
+        while (finder.evaluate().isEmpty &&
+            timeout.elapsed < const Duration(seconds: 10)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await tester.pump();
+        }
+        expect(finder, findsOneWidget);
+      });
+
+      await tester.runAsync(() async => tester.tap(find.text('Entsperren')));
+      await waitFor(find.text('Projekt Z00'));
+      await tester.pumpAndSettle();
+      expect(find.text('projekt Alpha'), findsNothing);
+
+      final search = find.widgetWithText(
+        TextField,
+        'Dateien und Ordner suchen',
+      );
+      await tester.tap(search);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      final ascending = find.text('Name A–Z');
+      expect(ascending, findsOneWidget);
+      final ascendingItem = find.ancestor(
+        of: ascending,
+        matching: find.byWidgetPredicate(
+          (widget) => widget is CheckedPopupMenuItem<Object>,
+        ),
+      );
+      await tester.runAsync(() async => tester.tap(ascendingItem));
+      await waitFor(find.text('projekt Alpha'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.text('Ablage')).dy,
+        lessThan(tester.getTopLeft(find.text('projekt Alpha')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('projekt Alpha')).dy,
+        lessThan(tester.getTopLeft(find.text('Projekt Z00')).dy),
+      );
+      expect(find.text('Projekt Z49'), findsNothing);
+
+      await tester.runAsync(() async {
+        await tester.enterText(search, 'projekt');
+        await tester.pump();
+        final more = find.widgetWithText(TextButton, 'Weitere Einträge');
+        expect(tester.widget<TextButton>(more).onPressed, isNull);
+        await tester.pump(const Duration(milliseconds: 181));
+      });
+      final timeout = Stopwatch()..start();
+      await tester.runAsync(() async {
+        while (find.text('Ablage').evaluate().isNotEmpty &&
+            timeout.elapsed < const Duration(seconds: 10)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await tester.pump();
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Ablage'), findsNothing);
+      expect(
+        tester.getTopLeft(find.text('projekt Alpha')).dy,
+        lessThan(tester.getTopLeft(find.text('Projekt Z00')).dy),
+      );
+
+      await tester.runAsync(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    },
+    skip: !Platform.isLinux,
+  );
+
   testWidgets(
     'opens details for local files without archive documents',
     (tester) async {

@@ -117,7 +117,6 @@ final class TelegramRestore {
             fingerprint: fingerprint!,
           );
     Directory? stage;
-    var preserve = false;
     var scratchClosed = false;
     try {
       final checkpoint = scratch?.checkpoint;
@@ -131,13 +130,17 @@ final class TelegramRestore {
           .fold<int>(0, (maxPart, part) => max(maxPart, part.storedBytes));
       await _checkSpace(manifest.size - prefixBytes, largest);
       onProgress?.call(0, manifest.size);
-      stage = await _privateCache.createTemp('tvl-stage-');
-      final file = File(
-        '${stage.path}${Platform.pathSeparator}${manifest.name}',
-      );
-      if (scratch == null) await file.create(exclusive: true);
-      final output =
-          await (scratch?.openOutput() ?? file.open(mode: FileMode.writeOnly));
+      final RandomAccessFile output;
+      if (scratch == null) {
+        stage = await _privateCache.createTemp('tvl-stage-');
+        final file = File(
+          '${stage.path}${Platform.pathSeparator}${manifest.name}',
+        );
+        await file.create(exclusive: true);
+        output = await file.open(mode: FileMode.writeOnly);
+      } else {
+        output = await scratch.openOutput();
+      }
       RandomAccessFile? reader;
       try {
         if (checkpoint != null) reader = await scratch!.openPrefix();
@@ -166,23 +169,40 @@ final class TelegramRestore {
           await output.close();
         }
       }
+      final resultDirectory = stage ??= await _privateCache.createTemp(
+        'tvl-stage-',
+      );
+      final file = File(
+        '${resultDirectory.path}${Platform.pathSeparator}${manifest.name}',
+      );
       if (scratch != null) {
         await scratch.publish(file.path);
         scratchClosed = true;
         await scratch.close(preserve: false);
       }
-      return (directory: stage, files: [file], manifest: manifest);
+      return (directory: resultDirectory, files: [file], manifest: manifest);
     } catch (error) {
-      preserve =
+      final preserve =
+          error is FileSystemException ||
           error is ProviderSpaceException ||
           error is StorageTransportException &&
               (error.problem == StorageTransportProblem.unavailable ||
                   error.problem == StorageTransportProblem.rateLimited ||
                   error.problem == StorageTransportProblem.outcomeUnknown);
-      await stage?.delete(recursive: true);
+      try {
+        await stage?.delete(recursive: true);
+      } on FileSystemException {
+        // A locked or unavailable volume can also prevent stage cleanup.
+      } finally {
+        if (!scratchClosed) {
+          try {
+            await scratch?.close(preserve: preserve);
+          } on FileSystemException {
+            // Keep the original restore failure and release the scratch lock.
+          }
+        }
+      }
       rethrow;
-    } finally {
-      if (!scratchClosed) await scratch?.close(preserve: preserve);
     }
   }
 

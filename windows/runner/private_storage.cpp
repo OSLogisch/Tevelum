@@ -217,7 +217,21 @@ class PrivateRoot {
       ancestors_.push_back(OpenDirectory(parent));
     }
     path_ = local / name;
+    directory_ = CreatePrivateDirectory(path_, false);
+  }
 
+  const Path& path() const { return path_; }
+
+  Path RestoreScratchDirectory() {
+    const auto path = path_ / L"restore-scratch";
+    // Accept the exact inherited ACL used by earlier restore scratch folders.
+    // Keep the checked directory open while the Dart worker uses its path.
+    restore_scratch_ = CreatePrivateDirectory(path, true);
+    return path;
+  }
+
+ private:
+  static Handle CreatePrivateDirectory(const Path& path, bool allow_inherited) {
     HANDLE raw_token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
       FailWin32(GetLastError());
@@ -247,20 +261,20 @@ class PrivateRoot {
     const LocalMemory descriptor(raw_descriptor);
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), raw_descriptor,
                                  FALSE};
-    directory_ = CreateDirectoryChecked(
-        path_, &security, FILE_READ_ATTRIBUTES | READ_CONTROL);
-    CheckAcl(user_sid, raw_descriptor);
+    auto directory = CreateDirectoryChecked(
+        path, &security, FILE_READ_ATTRIBUTES | READ_CONTROL);
+    CheckAcl(directory.get(), user_sid, raw_descriptor, allow_inherited);
+    return directory;
   }
 
-  const Path& path() const { return path_; }
-
- private:
-  void CheckAcl(PSID expected_owner, PSECURITY_DESCRIPTOR expected_descriptor) {
+  static void CheckAcl(HANDLE directory, PSID expected_owner,
+                       PSECURITY_DESCRIPTOR expected_descriptor,
+                       bool allow_inherited) {
     PSID owner = nullptr;
     PACL actual = nullptr;
     PSECURITY_DESCRIPTOR raw_actual_descriptor = nullptr;
     const DWORD status = GetSecurityInfo(
-        directory_.get(), SE_FILE_OBJECT,
+        directory, SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
         nullptr, &actual, nullptr, &raw_actual_descriptor);
     const LocalMemory actual_descriptor(raw_actual_descriptor);
@@ -276,10 +290,12 @@ class PrivateRoot {
         !EqualSid(owner, expected_owner) ||
         !GetSecurityDescriptorControl(raw_actual_descriptor, &control,
                                       &revision) ||
-        (control & SE_DACL_PROTECTED) == 0 ||
         actual->AceCount != expected->AceCount) {
       Denied();
     }
+    const bool inherited = (control & SE_DACL_PROTECTED) == 0;
+    if (inherited && !allow_inherited) Denied();
+    const auto inheritance_flag = inherited ? INHERITED_ACE : 0;
 
     // Account for ACL reordering by the filesystem.
     for (WORD i = 0; i < expected->AceCount; ++i) {
@@ -292,7 +308,7 @@ class PrivateRoot {
         if (!GetAce(actual, j, &raw_ace)) Denied();
         auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);
         if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
-            ace->Header.AceFlags == wanted->Header.AceFlags &&
+            ace->Header.AceFlags == (wanted->Header.AceFlags | inheritance_flag) &&
             ace->Mask == wanted->Mask &&
             EqualSid(&ace->SidStart, &wanted->SidStart)) {
           match = true;
@@ -306,6 +322,7 @@ class PrivateRoot {
   std::vector<Handle> ancestors_;
   Path path_;
   Handle directory_;
+  Handle restore_scratch_;
 };
 
 Value ReadSecret(const Path& root, const std::string& id) {
@@ -474,12 +491,14 @@ class PrivateStorage::Impl {
   }
 
  private:
-  const Path& Root() {
+  PrivateRoot& StorageRoot() {
     if (!root_) {
       root_ = std::make_unique<PrivateRoot>(L"app.tevelum.private-storage-v1");
     }
-    return root_->path();
+    return *root_;
   }
+
+  const Path& Root() { return StorageRoot().path(); }
 
   void HandleCall(const flutter::MethodCall<Value>& call,
                   flutter::MethodResult<Value>& result) {
@@ -507,9 +526,12 @@ class PrivateStorage::Impl {
       }
     } else if (method == "backupDirectory" ||
                method == "restoreScratchDirectory") {
-      const auto path = Root() /
-                        (method == "backupDirectory" ? L"backups" : L"restore-scratch");
-      const auto directory = CreateDirectoryChecked(path);
+      auto& root = StorageRoot();
+      const bool restore = method == "restoreScratchDirectory";
+      const auto path = restore ? root.RestoreScratchDirectory()
+                                : root.path() / L"backups";
+      const auto backup_directory =
+          restore ? Handle{} : CreateDirectoryChecked(path);
       const auto encoded = Utf8FromUtf16(path.c_str());
       if (encoded.empty()) Unavailable();
       result.Success(Value(encoded));

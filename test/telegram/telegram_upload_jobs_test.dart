@@ -43,13 +43,29 @@ void main() {
       );
 
       final document = await pending.future;
-      TelegramUploadJobs.requestPause();
-      expect(await storage.staged!.exists(), isTrue);
-      confirmation.complete(document);
+      final activity = TransferActivity.instance;
+      final confirming = Completer<void>();
+      void observeConfirmation() {
+        if (!confirming.isCompleted &&
+            activity.entries.value.first.phase == TransferPhase.confirming) {
+          confirming.complete();
+        }
+      }
+
+      activity.entries.addListener(observeConfirmation);
+      try {
+        observeConfirmation();
+        await confirming.future.timeout(const Duration(seconds: 5));
+        TelegramUploadJobs.requestPause();
+        expect(await storage.staged!.exists(), isTrue);
+      } finally {
+        activity.entries.removeListener(observeConfirmation);
+        confirmation.complete(document);
+        await upload;
+      }
       final paused = await upload;
 
       expect(paused.status, UploadResult.paused);
-      final activity = TransferActivity.instance;
       expect(activity.entries.value.first.bytes, 3);
       expect(activity.entries.value.first.phase, TransferPhase.paused);
       expect(storage.names, ['${paused.fileId}_000001.tvlf']);
@@ -142,12 +158,50 @@ void main() {
       expect(storage.names, hasLength(3));
     },
   );
+
+  test(
+    'reports a durable retry deadline after reopening the journal',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'tevelum-upload-retry-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final source = await File(
+        '${directory.path}/fixture.bin',
+      ).writeAsBytes([1, 2, 3]);
+      final vault = LocalVault(directory: () async => directory);
+      final setup = await vault.prepare('synthetic passphrase');
+      await vault.create(setup.wrapper);
+      final storage = _Storage()..retryAfter = const Duration(minutes: 10);
+      final first = await TelegramUploadJobs(vault, storage).start(
+        password: 'synthetic passphrase',
+        source: source.path,
+        topic: _topic,
+        effectiveFragmentBytes: 1024,
+        onCreated: (id) => storage.id = id,
+      );
+      expect(first.status, UploadResult.waitingRetry);
+      final activity = TransferActivity.instance;
+      final deadline = activity.entries.value.first.retryAt;
+      expect(deadline?.isAfter(DateTime.now()), isTrue);
+
+      final reopened = await TelegramUploadJobs(
+        vault,
+        storage,
+      ).resumePending(password: 'synthetic passphrase', topic: _topic);
+      expect(reopened, first);
+      expect(storage.names, hasLength(1));
+      expect(activity.entries.value.first.phase, TransferPhase.waiting);
+      expect(activity.entries.value.first.retryAt, deadline);
+    },
+  );
 }
 
 final class _Storage implements StorageTransport {
   final names = <String>[];
   String? id;
   bool ambiguous = false;
+  Duration? retryAfter;
   File? staged;
   Future<StorageDocument> Function(StorageDocument)? delayConfirmation;
 
@@ -166,6 +220,9 @@ final class _Storage implements StorageTransport {
       throw const StorageTransportException(
         StorageTransportProblem.outcomeUnknown,
       );
+    }
+    if (retryAfter case final delay?) {
+      throw StorageTransportException.sendRateLimited(retryAfter: delay);
     }
     final document = StorageDocument(
       ref: (topic: topic, messageId: names.length << 20),

@@ -16,6 +16,21 @@ Nach erfolgreichem Build das ZIP entpacken und `tevelum.exe` aus diesem Ordner
 starten. Für einen ausdrücklich lokalen Start `tevelum.exe --offline`
 verwenden. Die DLLs und das `data`-Verzeichnis bleiben neben der EXE.
 
+### Abnahme auf Windows x64
+
+Paket-Hash, Git-Commit, Windows-Version und App-Buildnummer dokumentieren.
+Auf einem x64-System ohne Flutter oder Visual Studio mit einem frischen
+Standardbenutzer testen:
+
+- ZIP-Prüfsumme mit der mitgelieferten SHA-256-Datei vergleichen. Das Paket
+  entpacken und die App aus dem entpackten Ordner mit `--offline` starten.
+- Einen synthetischen Tresor und eine TVL-Datei anlegen. Die App nach einem
+  Neustart erneut öffnen, die TVL-Datei wiederherstellen und ihre SHA-256-Summe
+  mit der Eingabedatei vergleichen.
+- Den Speichertest unten im selben Windows-Konto ausführen. Mit einem zweiten
+  Standardbenutzer prüfen, dass das private Speicherverzeichnis des ersten
+  Benutzers für diesen Benutzer unzugänglich ist.
+
 ## Android
 
 Das [Android-Rezept](../native/android/README.md) baut arm64-v8a und x86_64
@@ -99,6 +114,10 @@ App-Buildnummer und gegebenenfalls IPA-Hash dokumentieren. Pro Gerät prüfen:
   eines Laufs ab. Für diese Prüfungen den Offline-Modus beibehalten.
 - Auf dem iPad den Wechsel zwischen Vordergrund und Hintergrund und die
   Fenstergrößenänderung oder Split View prüfen, soweit iPadOS das anbietet.
+- Nach Freigabe des Telegram-Live-Betriebs einen Mehrfragment-Download
+  nach einem bestätigten Fragment unterbrechen. Dieselbe Datei nach dem
+  Entsperren erneut öffnen, aus dem privaten Speicher über **Dateien**
+  exportieren und die SHA-256-Summe mit der Eingabedatei vergleichen.
 
 ## Native Nachweise am Gerät
 

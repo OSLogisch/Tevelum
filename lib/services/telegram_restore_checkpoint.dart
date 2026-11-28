@@ -163,7 +163,7 @@ final class TelegramRestoreCheckpointStore {
   }
 
   static Future<Uint8List?> _readRecord(File file) async {
-    if (await _type(file) != FileSystemEntityType.file ||
+    if (await restoreScratchEntryType(file) != FileSystemEntityType.file ||
         await file.length() != _recordBytes) {
       return null;
     }
@@ -212,4 +212,19 @@ final class TelegramRestoreCheckpointStore {
       ]),
     );
   }
+}
+
+/// Distinguishes an absent scratch entry from inaccessible file metadata.
+Future<FileSystemEntityType> restoreScratchEntryType(File file) async {
+  final type = await FileSystemEntity.type(file.path, followLinks: false);
+  if (type == FileSystemEntityType.notFound &&
+      await file.parent
+          .list(followLinks: false)
+          .any((entry) => entry.path == file.path)) {
+    throw FileSystemException(
+      'Restore scratch entry is unavailable',
+      file.path,
+    );
+  }
+  return type;
 }

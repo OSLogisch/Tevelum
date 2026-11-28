@@ -90,9 +90,8 @@ final class TelegramRestoreScratch {
       var checkpoint = type == FileSystemEntityType.directory
           ? await store.load()
           : null;
-      final payloadType = await _type(payload.path);
       if (checkpoint == null ||
-          payloadType != FileSystemEntityType.file ||
+          await restoreScratchEntryType(payload) != FileSystemEntityType.file ||
           await payload.length() < checkpoint.plainBytes) {
         // This path is reserved for this restore and locked across processes.
         if (type == FileSystemEntityType.directory)
@@ -148,14 +147,9 @@ final class TelegramRestoreScratch {
 
   Future<void> close({required bool preserve}) async {
     try {
-      if (preserve && checkpoint != null) {
-        final output = await openOutput();
-        try {
-          await output.flush();
-        } finally {
-          await output.close();
-        }
-      } else {
+      // A protected volume can become unavailable while a restore is running.
+      // Leave the authenticated boundary intact and trim the tail on reopen.
+      if (!preserve || checkpoint == null) {
         await _directory.delete(recursive: true);
       }
     } finally {

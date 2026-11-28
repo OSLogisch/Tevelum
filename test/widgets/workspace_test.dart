@@ -8,10 +8,16 @@ void main() {
 
     expect(find.text('Lokalen Tresor erstellen'), findsOneWidget);
     expect(find.text('Tresor wiederherstellen'), findsOneWidget);
+    expect(find.textContaining('Telegram-API'), findsOneWidget);
 
     await tester.tap(find.text('Telegram verbinden'));
     await tester.pumpAndSettle();
     expect(find.text('Kein Telegram-Profil eingerichtet'), findsOneWidget);
+
+    await tester.tap(find.text('Über Tevelum'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Telegram-API'), findsOneWidget);
+    expect(find.textContaining('unabhängige App'), findsOneWidget);
   });
 
   testWidgets('uses a rail at wider widths', (tester) async {

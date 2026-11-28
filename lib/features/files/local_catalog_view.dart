@@ -15,6 +15,35 @@ import 'virtual_topics.dart';
 
 enum _FolderAction { rename, move, delete }
 
+enum _CatalogSort {
+  catalog('Katalogreihenfolge'),
+  ascending('Name A–Z'),
+  descending('Name Z–A'),
+  newest('Zuletzt hochgeladen');
+
+  const _CatalogSort(this.label);
+
+  final String label;
+
+  int compare(CatalogItem left, CatalogItem right) {
+    final kind = left.kind.index.compareTo(right.kind.index);
+    if (kind != 0) return kind;
+    if (this == newest) {
+      final uploaded = left.uploaded;
+      final other = right.uploaded;
+      if (uploaded == null && other != null) return 1;
+      if (uploaded != null && other == null) return -1;
+      if (uploaded != null && other != null) {
+        final date = other.compareTo(uploaded);
+        if (date != 0) return date;
+      }
+    }
+    final name = left.name.toLowerCase().compareTo(right.name.toLowerCase());
+    if (name != 0) return this == descending ? -name : name;
+    return left.id.compareTo(right.id);
+  }
+}
+
 class LocalCatalogView extends StatefulWidget {
   const LocalCatalogView({super.key, required this.vault, this.telegram});
 
@@ -26,17 +55,25 @@ class LocalCatalogView extends StatefulWidget {
 }
 
 class _LocalCatalogViewState extends State<LocalCatalogView> {
+  static const _pageSize = 50;
+  static const _sortLimit = 1000;
   LocalCatalog? _catalog;
   final _folders = <CatalogItem>[];
   final _search = TextEditingController();
   final _rows = <CatalogItem>[];
   Timer? _searchDebounce;
+  var _searchPending = false;
   var _busy = false;
   var _pageVersion = 0;
   var _hasMore = false;
+  var _sort = _CatalogSort.catalog;
+  var _sortOverflow = false;
+  var _visibleRows = _pageSize;
+  (String, String?)? _loadedScope;
   String? _problem;
 
   String? get _parent => _folders.lastOrNull?.id;
+  (String, String?) get _scope => (_search.text.trim(), _parent);
 
   @override
   void dispose() {
@@ -101,61 +138,119 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       if (mounted)
         setState(() => _problem = 'Der lokale Katalog ist nicht zugänglich.');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+        if (_searchPending) {
+          _searchPending = false;
+          unawaited(_act(_load));
+        }
+      }
     }
   }
 
   Future<void> _load({bool next = false}) async {
     final catalog = _catalog;
-    if (catalog == null) return;
+    final scope = _scope;
+    if (catalog == null || (next && _loadedScope != scope)) return;
+    final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
+    if (next && sorted) {
+      setState(() => _visibleRows += _pageSize);
+      return;
+    }
     final version = ++_pageVersion;
-    final text = _search.text.trim();
-    final parent = _parent;
-    final List<CatalogItem> page;
+    final (text, parent) = scope;
+    bool isCurrent() => mounted && version == _pageVersion && scope == _scope;
+
+    final page = await _readPage(
+      catalog,
+      text,
+      parent,
+      next ? _rows : const [],
+    );
+    if (!isCurrent()) return;
+    var rows = page;
+    var overflow = next && _sortOverflow;
+    if (!next && _sort != _CatalogSort.catalog) {
+      final matches = [...page];
+      var batch = page;
+      while (batch.length >= _pageSize) {
+        batch = await _readPage(catalog, text, parent, matches);
+        if (!isCurrent()) return;
+        if (matches.length + batch.length > _sortLimit) {
+          overflow = true;
+          break;
+        }
+        matches.addAll(batch);
+      }
+      if (!overflow) rows = matches..sort(_sort.compare);
+    }
+    setState(() {
+      if (!next) {
+        _rows.clear();
+        _visibleRows = _pageSize;
+      }
+      _rows.addAll(rows);
+      _loadedScope = scope;
+      _sortOverflow = overflow;
+      _hasMore = page.length >= _pageSize;
+    });
+  }
+
+  Future<List<CatalogItem>> _readPage(
+    LocalCatalog catalog,
+    String text,
+    String? parent,
+    List<CatalogItem> previous,
+  ) async {
     if (text.isNotEmpty) {
-      final last = next ? _rows.lastOrNull : null;
-      page = await catalog.search(
+      final last = previous.lastOrNull;
+      return catalog.search(
         text,
         after: last == null ? null : (kind: last.kind, id: last.id),
       );
-    } else {
-      // Folders sort before files. Continue each list using its own cursor.
-      final lastFolder = next
-          ? _rows.where((row) => row.kind == CatalogItemKind.folder).lastOrNull
-          : null;
-      final lastFile = next
-          ? _rows.where((row) => row.kind == CatalogItemKind.file).lastOrNull
-          : null;
-      final folders = lastFile == null
-          ? await catalog.children(
-              CatalogItemKind.folder,
-              parent: parent,
-              after: lastFolder == null
-                  ? null
-                  : (order: lastFolder.order, id: lastFolder.id),
-            )
-          : const <CatalogItem>[];
-      final files = folders.length < 50
-          ? await catalog.children(
-              CatalogItemKind.file,
-              parent: parent,
-              after: lastFile == null
-                  ? null
-                  : (order: lastFile.order, id: lastFile.id),
-            )
-          : const <CatalogItem>[];
-      page = [...folders, ...files];
     }
-    if (!mounted || version != _pageVersion) return;
+    // Folders sort before files. Continue each list using its own cursor.
+    final lastFolder = previous
+        .where((row) => row.kind == CatalogItemKind.folder)
+        .lastOrNull;
+    final lastFile = previous
+        .where((row) => row.kind == CatalogItemKind.file)
+        .lastOrNull;
+    final folders = lastFile == null
+        ? await catalog.children(
+            CatalogItemKind.folder,
+            parent: parent,
+            after: lastFolder == null
+                ? null
+                : (order: lastFolder.order, id: lastFolder.id),
+          )
+        : const <CatalogItem>[];
+    final files = folders.length < _pageSize
+        ? await catalog.children(
+            CatalogItemKind.file,
+            parent: parent,
+            after: lastFile == null
+                ? null
+                : (order: lastFile.order, id: lastFile.id),
+          )
+        : const <CatalogItem>[];
+    return [...folders, ...files];
+  }
+
+  void _selectSort(_CatalogSort sort) {
+    if (_busy || sort == _sort) return;
     setState(() {
-      if (!next) _rows.clear();
-      _rows.addAll(page);
-      _hasMore = page.length >= 50;
+      _sort = sort;
+      _rows.clear();
+      _hasMore = false;
+      _sortOverflow = false;
     });
+    unawaited(_act(_load));
   }
 
   void _navigate([CatalogItem? child]) {
     if (_busy) return;
+    _searchDebounce?.cancel();
     setState(() {
       if (child != null && _search.text.trim().isNotEmpty) _folders.clear();
       _search.clear();
@@ -294,6 +389,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Widget build(BuildContext context) {
     final catalog = _catalog;
     final parent = _parent;
+    final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -334,8 +430,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
             onChanged: (_) {
               _searchDebounce?.cancel();
+              setState(() => _searchPending = false);
               _searchDebounce = Timer(const Duration(milliseconds: 180), () {
-                if (mounted) unawaited(_act(_load));
+                if (!mounted) return;
+                if (_busy) {
+                  _searchPending = true;
+                } else {
+                  unawaited(_act(_load));
+                }
               });
             },
           ),
@@ -356,6 +458,21 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              PopupMenuButton<_CatalogSort>(
+                tooltip: 'Sortieren: ${_sort.label}',
+                icon: const Icon(Icons.sort),
+                enabled: !_busy,
+                initialValue: _sort,
+                onSelected: _selectSort,
+                itemBuilder: (_) => [
+                  for (final option in _CatalogSort.values)
+                    CheckedPopupMenuItem(
+                      value: option,
+                      checked: _sort == option,
+                      child: Text(option.label),
+                    ),
+                ],
+              ),
               IconButton(
                 tooltip: 'Neuer Ordner',
                 onPressed: _busy ? null : () => _edit(),
@@ -363,9 +480,19 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               ),
             ],
           ),
+          if (_sortOverflow)
+            ListTile(
+              title: Semantics(
+                liveRegion: true,
+                child: const Text(
+                  'Mehr als $_sortLimit Einträge. Die Katalogreihenfolge wird angezeigt. '
+                  'Grenze die Suche ein, um die Ergebnisse zu sortieren.',
+                ),
+              ),
+            ),
           if (_rows.isEmpty && !_busy)
             const ListTile(title: Text('Keine Einträge')),
-          for (final item in _rows)
+          for (final item in sorted ? _rows.take(_visibleRows) : _rows)
             ListTile(
               key: ValueKey((item.kind, item.id)),
               leading: Icon(
@@ -407,9 +534,11 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                       ],
                     ),
             ),
-          if (_hasMore)
+          if (sorted ? _rows.length > _visibleRows : _hasMore)
             TextButton(
-              onPressed: _busy ? null : () => _act(() => _load(next: true)),
+              onPressed: _busy || _loadedScope != _scope
+                  ? null
+                  : () => _act(() => _load(next: true)),
               child: const Text('Weitere Einträge'),
             ),
           if (_search.text.trim().isEmpty &&

@@ -112,6 +112,38 @@ void main() {
   );
 
   test(
+    'retains the last checkpoint when private storage becomes unavailable',
+    () async {
+      final key = sodium.secureRandom(32);
+      addTearDown(key.dispose);
+      final manifest = documents.last.ref;
+      const failure = FileSystemException(
+        'Synthetic protected-storage failure',
+      );
+      var verifiedFragments = 0;
+      await expectLater(
+        restore(resumeRowKey: key).restore(
+          manifestRef: manifest,
+          masterKey: master,
+          onProgress: (verified, _) {
+            if (verified > 0 && ++verifiedFragments == 2) throw failure;
+          },
+        ),
+        throwsA(same(failure)),
+      );
+      expect((await staging.list().single).path, contains('tvl-resume-'));
+
+      storage.released.clear();
+      final result = await restore(
+        resumeRowKey: key,
+      ).restore(manifestRef: manifest, masterKey: master);
+      expect(await result.files.single.readAsBytes(), original);
+      expect(storage.released, isNot(contains(documents.first.ref)));
+      expect(storage.released, contains(documents[1].ref));
+    },
+  );
+
+  test(
     'rejects a manipulated prefix before borrowing another fragment',
     () async {
       final key = sodium.secureRandom(32);

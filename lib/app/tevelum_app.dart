@@ -9,6 +9,10 @@ import '../features/transfers/transfer_list.dart';
 import '../services/local_vault.dart';
 import '../services/telegram_workspace.dart';
 
+const _telegramNotice =
+    'Tevelum ist eine unabhängige App. Für die optionale Online-Verbindung '
+    'nutzt Tevelum die Telegram-API.';
+
 enum _Section {
   files('Files', Icons.folder_outlined),
   transfers('Transfers', Icons.swap_vert),
@@ -171,6 +175,10 @@ class _WorkspaceState extends State<_Workspace> {
                         telegram: widget.telegram,
                       )
                     else ...[
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 8),
+                        child: Text(_telegramNotice),
+                      ),
                       ListTile(
                         leading: const Icon(Icons.lock_outline),
                         title: const Text('Lokalen Tresor erstellen'),
@@ -197,6 +205,12 @@ class _WorkspaceState extends State<_Workspace> {
                     TelegramSettings(
                       workspace: widget.telegram,
                       vault: widget.vault,
+                    ),
+                    const AboutListTile(
+                      icon: Icon(Icons.info_outline),
+                      applicationName: 'Tevelum',
+                      aboutBoxChildren: [Text(_telegramNotice)],
+                      child: Text('Über Tevelum'),
                     ),
                   ],
                 },
