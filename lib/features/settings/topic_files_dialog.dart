@@ -194,6 +194,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       if (mounted)
         setState(
           () => _status = switch (error.problem) {
+            StorageTransportProblem.unavailable =>
+              'Telegram ist vorübergehend nicht erreichbar. Versuche es erneut, sobald die Verbindung verfügbar ist.',
             StorageTransportProblem.rateLimited =>
               'Telegram begrenzt die Übertragungen vorübergehend.',
             StorageTransportProblem.forbidden =>

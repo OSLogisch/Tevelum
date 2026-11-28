@@ -58,6 +58,14 @@ final class TelegramRestore {
   static const _chunkBytes = 128 * 1024;
   static final _manifestName = RegExp(r'^[0-9a-f]{32}\.tvlm$');
 
+  static bool canResumeAfter(StorageTransportProblem problem) =>
+      switch (problem) {
+        StorageTransportProblem.unavailable ||
+        StorageTransportProblem.rateLimited ||
+        StorageTransportProblem.outcomeUnknown => true,
+        _ => false,
+      };
+
   Future<ProviderArchiveArtifacts> restore({
     required StorageDocumentRef manifestRef,
     required SecureKey masterKey,
@@ -185,10 +193,7 @@ final class TelegramRestore {
       final preserve =
           error is FileSystemException ||
           error is ProviderSpaceException ||
-          error is StorageTransportException &&
-              (error.problem == StorageTransportProblem.unavailable ||
-                  error.problem == StorageTransportProblem.rateLimited ||
-                  error.problem == StorageTransportProblem.outcomeUnknown);
+          error is StorageTransportException && canResumeAfter(error.problem);
       try {
         await stage?.delete(recursive: true);
       } on FileSystemException {

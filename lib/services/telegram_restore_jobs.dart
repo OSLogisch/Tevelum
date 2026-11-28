@@ -310,8 +310,17 @@ final class TelegramRestoreJobs {
     } on TelegramRestoreCancelled {
       if (transfer != null) activity.report(transfer, TransferPhase.cancelled);
       rethrow;
-    } catch (_) {
-      if (transfer != null) activity.report(transfer, TransferPhase.failed);
+    } catch (error) {
+      if (transfer != null) {
+        final phase = switch (error) {
+          ProviderSpaceException() => TransferPhase.needsSpace,
+          StorageTransportException(:final problem)
+              when TelegramRestore.canResumeAfter(problem) =>
+            TransferPhase.waiting,
+          _ => TransferPhase.failed,
+        };
+        activity.report(transfer, phase);
+      }
       rethrow;
     } finally {
       events.close();

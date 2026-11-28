@@ -71,6 +71,8 @@ class TransferList extends StatelessWidget {
             ? 'Wartet auf Fortsetzung'
             : 'Fortsetzen ab ${localizations.formatMediumDate(retry)}, ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(retry))}',
       TransferPhase.needsSource => 'Quelldatei erneut auswählen',
+      TransferPhase.needsSpace =>
+        'Platz im privaten Zwischenspeicher freigeben',
       TransferPhase.failed => 'Fehlgeschlagen',
       TransferPhase.cancelled => 'Abgebrochen',
     };
@@ -98,6 +100,7 @@ class TransferList extends StatelessWidget {
     TransferPhase.done || TransferPhase.verified => Icons.check_circle_outline,
     TransferPhase.waiting => Icons.schedule_outlined,
     TransferPhase.needsSource => Icons.find_in_page_outlined,
+    TransferPhase.needsSpace => Icons.storage_outlined,
     TransferPhase.paused => Icons.pause_circle_outline,
     TransferPhase.failed => Icons.error_outline,
     TransferPhase.cancelled => Icons.cancel_outlined,

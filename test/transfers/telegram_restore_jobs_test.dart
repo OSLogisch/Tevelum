@@ -12,6 +12,7 @@ import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_restore_jobs.dart';
+import 'package:tevelum/services/transfer_activity.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 const _topic = (scope: (accountId: 3, chatId: -100123), topicId: 11);
@@ -179,6 +180,26 @@ void main() {
       throwsA(isA<ProviderSpaceException>()),
     );
     expect(storage.released, isEmpty);
+    expect(
+      TransferActivity.instance.entries.value.first.phase,
+      TransferPhase.needsSpace,
+    );
+  });
+
+  test('reports an interrupted Telegram restore as waiting', () async {
+    storage.onInspected = () {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    };
+    await expectLater(
+      createJobs().restore(password: _password, manifestRef: storage.manifest),
+      throwsA(isA<StorageTransportException>()),
+    );
+    expect(
+      TransferActivity.instance.entries.value.first.phase,
+      TransferPhase.waiting,
+    );
   });
 
   Future<RemoteManifestRevision> selectManifest(

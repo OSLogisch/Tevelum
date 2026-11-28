@@ -18,6 +18,7 @@ enum TransferPhase {
   paused,
   waiting,
   needsSource,
+  needsSpace,
   failed,
   cancelled;
 
