@@ -27,6 +27,15 @@ Standardbenutzer testen:
 - Einen synthetischen Tresor und eine TVL-Datei anlegen. Die App nach einem
   Neustart erneut öffnen, die TVL-Datei wiederherstellen und ihre SHA-256-Summe
   mit der Eingabedatei vergleichen.
+- In **Files** eine lokale Datei aus dem Explorer in das Fenster ziehen.
+  Der Bestätigungsdialog zeigt nur ihren Namen. Nach **Abbrechen** bleibt
+  sie am ursprünglichen Ort. Den Vorgang wiederholen und die verschlüsselte
+  Ausgabe anschließend über ein abgelegtes Manifest mit seinen Fragmenten
+  wiederherstellen. Die Prüfsummen von Eingabe und Wiederherstellung vergleichen.
+- Mit **Tab** einen lokalen Ordner fokussieren. **Enter** öffnet ihn und
+  **F2** öffnet den Dialog zum Umbenennen. **Entf** verlangt eine Bestätigung.
+  Der Rechtsklick bietet Umbenennen, Verschieben und Löschen für den
+  angeklickten Ordner an.
 - Den Speichertest unten im selben Windows-Konto ausführen. Mit einem zweiten
   Standardbenutzer prüfen, dass das private Speicherverzeichnis des ersten
   Benutzers für diesen Benutzer unzugänglich ist.
@@ -112,8 +121,10 @@ App-Buildnummer und gegebenenfalls IPA-Hash dokumentieren. Pro Gerät prüfen:
   aus derselben App-Installation gelesen, verglichen und gelöscht werden.
   Der vorhandene Integrationstest deckt den Keychain-Roundtrip innerhalb
   eines Laufs ab. Für diese Prüfungen den Offline-Modus beibehalten.
-- Auf dem iPad den Wechsel zwischen Vordergrund und Hintergrund und die
-  Fenstergrößenänderung oder Split View prüfen, soweit iPadOS das anbietet.
+- Auf dem iPad den Wechsel zwischen Vordergrund und Hintergrund prüfen.
+  Bei einer Größenänderung in Split View zwischen schmaler und breiter
+  Ansicht wechseln. Der bereits entsperrte Katalog und der eingetippte
+  Suchbegriff sollen erhalten bleiben.
 - Nach Freigabe des Telegram-Live-Betriebs einen Mehrfragment-Download
   nach einem bestätigten Fragment unterbrechen. Dieselbe Datei nach dem
   Entsperren erneut öffnen, aus dem privaten Speicher über **Dateien**

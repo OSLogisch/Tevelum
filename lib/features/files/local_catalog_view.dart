@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show HardwareKeyboard, KeyDownEvent, KeyEvent, LogicalKeyboardKey;
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
@@ -337,6 +338,15 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  void _folderAction(CatalogItem item, _FolderAction action) {
+    if (_busy) return;
+    unawaited(switch (action) {
+      _FolderAction.rename => _edit(item),
+      _FolderAction.move => _move(item),
+      _FolderAction.delete => _delete(item),
+    });
+  }
+
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
       ScaffoldMessenger.of(
@@ -497,47 +507,25 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           if (_rows.isEmpty && !_busy)
             const ListTile(title: Text('Keine Einträge')),
           for (final item in sorted ? _rows.take(_visibleRows) : _rows)
-            ListTile(
-              key: ValueKey((item.kind, item.id)),
-              leading: Icon(
-                item.kind == CatalogItemKind.folder
-                    ? Icons.folder_outlined
-                    : Icons.insert_drive_file_outlined,
+            if (item.kind == CatalogItemKind.folder)
+              _LocalFolderRow(
+                key: ValueKey((item.kind, item.id)),
+                name: item.name,
+                enabled: !_busy,
+                onOpen: () => _navigate(item),
+                onAction: (action) => _folderAction(item, action),
+              )
+            else
+              ListTile(
+                key: ValueKey((item.kind, item.id)),
+                leading: const Icon(Icons.insert_drive_file_outlined),
+                title: Text(item.name),
+                trailing: IconButton(
+                  tooltip: 'Dateidetails',
+                  onPressed: _busy ? null : () => _showDetails(item),
+                  icon: const Icon(Icons.info_outline),
+                ),
               ),
-              title: Text(item.name),
-              onTap: item.kind != CatalogItemKind.folder || _busy
-                  ? null
-                  : () => _navigate(item),
-              trailing: item.kind == CatalogItemKind.file
-                  ? IconButton(
-                      tooltip: 'Dateidetails',
-                      onPressed: _busy ? null : () => _showDetails(item),
-                      icon: const Icon(Icons.info_outline),
-                    )
-                  : PopupMenuButton<_FolderAction>(
-                      tooltip: 'Ordneraktionen',
-                      enabled: !_busy,
-                      onSelected: (action) => switch (action) {
-                        _FolderAction.rename => _edit(item),
-                        _FolderAction.move => _move(item),
-                        _FolderAction.delete => _delete(item),
-                      },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(
-                          value: _FolderAction.rename,
-                          child: Text('Umbenennen'),
-                        ),
-                        PopupMenuItem(
-                          value: _FolderAction.move,
-                          child: Text('Verschieben'),
-                        ),
-                        PopupMenuItem(
-                          value: _FolderAction.delete,
-                          child: Text('Löschen'),
-                        ),
-                      ],
-                    ),
-            ),
           if (sorted ? _rows.length > _visibleRows : _hasMore)
             TextButton(
               onPressed: _busy || _loadedScope != _scope
@@ -566,6 +554,99 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       child: Focus(autofocus: true, skipTraversal: true, child: content),
     );
   }
+}
+
+class _LocalFolderRow extends StatefulWidget {
+  const _LocalFolderRow({
+    super.key,
+    required this.name,
+    required this.enabled,
+    required this.onOpen,
+    required this.onAction,
+  });
+
+  final String name;
+  final bool enabled;
+  final VoidCallback onOpen;
+  final ValueChanged<_FolderAction> onAction;
+
+  @override
+  State<_LocalFolderRow> createState() => _LocalFolderRowState();
+}
+
+class _LocalFolderRowState extends State<_LocalFolderRow> {
+  static const _items = [
+    PopupMenuItem(value: _FolderAction.rename, child: Text('Umbenennen')),
+    PopupMenuItem(value: _FolderAction.move, child: Text('Verschieben')),
+    PopupMenuItem(value: _FolderAction.delete, child: Text('Löschen')),
+  ];
+
+  final _rowFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _rowFocus.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (!widget.enabled ||
+        !_rowFocus.hasPrimaryFocus ||
+        event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isAltPressed ||
+        keyboard.isControlPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final action = switch (event.logicalKey) {
+      LogicalKeyboardKey.f2 => _FolderAction.rename,
+      LogicalKeyboardKey.delete => _FolderAction.delete,
+      _ => null,
+    };
+    if (action == null) return KeyEventResult.ignored;
+    widget.onAction(action);
+    return KeyEventResult.handled;
+  }
+
+  Future<void> _showContextMenu(TapUpDetails details) async {
+    final overlay =
+        Navigator.of(context).overlay!.context.findRenderObject() as RenderBox;
+    final point = overlay.globalToLocal(details.globalPosition);
+    final action = await showMenu<_FolderAction>(
+      context: context,
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(point.dx, point.dy, 0, 0),
+        Offset.zero & overlay.size,
+      ),
+      items: _items,
+    );
+    if (mounted && action != null && widget.enabled) widget.onAction(action);
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    onKeyEvent: _onKeyEvent,
+    child: GestureDetector(
+      onSecondaryTapUp: widget.enabled ? _showContextMenu : null,
+      child: ListTile(
+        leading: const Icon(Icons.folder_outlined),
+        title: Text(widget.name),
+        focusNode: _rowFocus,
+        onTap: widget.enabled ? widget.onOpen : null,
+        trailing: PopupMenuButton<_FolderAction>(
+          tooltip: 'Ordneraktionen',
+          enabled: widget.enabled,
+          onSelected: widget.onAction,
+          itemBuilder: (_) => _items,
+        ),
+      ),
+    ),
+  );
 }
 
 class _FolderNameDialog extends StatefulWidget {

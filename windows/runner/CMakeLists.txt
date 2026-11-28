@@ -12,6 +12,7 @@ add_executable(${BINARY_NAME} WIN32
   "private_storage.cpp"
   "utils.cpp"
   "win32_window.cpp"
+  "windows_file_drop.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
   "runner.exe.manifest"

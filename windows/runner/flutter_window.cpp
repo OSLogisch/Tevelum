@@ -4,6 +4,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "private_storage.h"
+#include "windows_file_drop.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -28,7 +29,10 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   private_storage_ = std::make_unique<PrivateStorage>(
       flutter_controller_->engine()->messenger());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  HWND view_window = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(view_window);
+  file_drop_ = std::make_unique<WindowsFileDrop>(
+      view_window, flutter_controller_->engine()->messenger());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -43,6 +47,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  file_drop_.reset();
   private_storage_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;

@@ -222,28 +222,28 @@ class _WorkspaceState extends State<_Workspace> {
 
       return Scaffold(
         appBar: AppBar(title: const Text('Tevelum')),
-        body: compact
-            ? content
-            : Row(
-                children: [
-                  NavigationRail(
-                    extended: constraints.maxWidth >= 1000,
-                    labelType: constraints.maxWidth >= 1000
-                        ? NavigationRailLabelType.none
-                        : NavigationRailLabelType.all,
-                    selectedIndex: _section.index,
-                    onDestinationSelected: _select,
-                    destinations: [
-                      for (final section in _Section.values)
-                        NavigationRailDestination(
-                          icon: Icon(section.icon),
-                          label: Text(section.label),
-                        ),
-                    ],
-                  ),
-                  Expanded(child: content),
+        body: Row(
+          children: [
+            if (!compact)
+              NavigationRail(
+                extended: constraints.maxWidth >= 1000,
+                labelType: constraints.maxWidth >= 1000
+                    ? NavigationRailLabelType.none
+                    : NavigationRailLabelType.all,
+                selectedIndex: _section.index,
+                onDestinationSelected: _select,
+                destinations: [
+                  for (final section in _Section.values)
+                    NavigationRailDestination(
+                      icon: Icon(section.icon),
+                      label: Text(section.label),
+                    ),
                 ],
               ),
+            // Width changes in Split View should not dispose the open catalog.
+            Expanded(key: const ValueKey('workspace-content'), child: content),
+          ],
+        ),
         bottomNavigationBar: compact
             ? NavigationBar(
                 selectedIndex: _section.index,

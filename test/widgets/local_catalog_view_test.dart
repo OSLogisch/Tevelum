@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
@@ -59,6 +61,82 @@ void main() {
     await tester.runAsync(() async {
       await tester.pumpWidget(const SizedBox.shrink());
     });
+  }, skip: !Platform.isLinux);
+
+  testWidgets('focused folder accepts F2 and confirms Delete', (tester) async {
+    await _openFolderCatalog(tester);
+    final search = find.widgetWithText(TextField, 'Dateien und Ordner suchen');
+    await tester.tap(search);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+
+    Future<void> focusFirstFolder() async {
+      await tester.tap(search);
+      for (var index = 0; index < 3; index++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+      }
+    }
+
+    await focusFirstFolder();
+    await tester.sendKeyEvent(LogicalKeyboardKey.f2);
+    await tester.pumpAndSettle();
+    expect(find.text('Ordner umbenennen'), findsOneWidget);
+    final name = find.widgetWithText(TextField, 'Ordnername');
+    expect(tester.widget<TextField>(name).controller?.text, 'Projekte');
+    await tester.enterText(name, 'Archiv');
+    await tester.runAsync(() => tester.tap(find.text('Speichern')));
+    final renamedRow = find.widgetWithText(ListTile, 'Archiv');
+    await _waitForCatalog(tester, renamedRow);
+    await tester.pumpAndSettle();
+    expect(find.text('Projekte'), findsNothing);
+
+    await focusFirstFolder();
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.text('Soll „Archiv“ gelöscht werden?'), findsOneWidget);
+    await tester.tap(find.text('Abbrechen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Archiv'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.text('Soll „Archiv“ gelöscht werden?'), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.text('Löschen')));
+    await _waitForCatalog(tester, renamedRow, present: false);
+    await tester.pumpAndSettle();
+
+    await tester.runAsync(() async {
+      await focusFirstFolder();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    });
+    await _waitForCatalog(tester, find.text('Keine Einträge'));
+    expect(find.byTooltip('Eine Ebene nach oben'), findsOneWidget);
+    await _disposeCatalog(tester);
+  }, skip: !Platform.isLinux);
+
+  testWidgets('secondary click opens actions for that folder', (tester) async {
+    await _openFolderCatalog(tester);
+    await tester.tap(
+      find.text('Privat'),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Umbenennen'), findsOneWidget);
+    expect(find.text('Verschieben'), findsOneWidget);
+    expect(find.text('Löschen'), findsOneWidget);
+    await tester.tap(find.text('Umbenennen'));
+    await tester.pumpAndSettle();
+    final name = find.widgetWithText(TextField, 'Ordnername');
+    expect(tester.widget<TextField>(name).controller?.text, 'Privat');
+    await tester.tap(find.text('Abbrechen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Projekte'), findsOneWidget);
+    expect(find.text('Privat'), findsOneWidget);
+    await _disposeCatalog(tester);
   }, skip: !Platform.isLinux);
 
   testWidgets(
@@ -255,7 +333,28 @@ void main() {
 
       expect(actionFor('Projekte'), findsNothing);
       expect(actionFor('Bericht.txt'), findsOneWidget);
-      await tester.tap(actionFor('Bericht.txt'));
+      await tester.tap(
+        find.text('Bericht.txt'),
+        buttons: kSecondaryMouseButton,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Umbenennen'), findsNothing);
+      await tester.tap(
+        find.widgetWithText(TextField, 'Dateien und Ordner suchen'),
+      );
+      final reportY = tester.getTopLeft(actionFor('Bericht.txt')).dy;
+      final unknownY = tester.getTopLeft(actionFor('Unbekannt.bin')).dy;
+      final tabsToReport = reportY < unknownY ? 5 : 6;
+      for (var index = 0; index < tabsToReport; index++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.f2);
+      await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(inDialog('Bericht.txt'), findsOneWidget);
       expect(inDialog('text/plain'), findsOneWidget);
@@ -288,3 +387,55 @@ void main() {
     skip: !Platform.isLinux,
   );
 }
+
+Future<void> _openFolderCatalog(WidgetTester tester) async {
+  const password = 'synthetic passphrase';
+  final vault = (await tester.runAsync(() async {
+    final root = await Directory.systemTemp.createTemp('tevelum-folder-row-');
+    addTearDown(() => root.delete(recursive: true));
+    final vault = LocalVault(directory: () async => root);
+    final setup = await vault.prepare(password);
+    await vault.create(setup.wrapper);
+    final catalog = await LocalCatalog.unlock(vault, password);
+    try {
+      await catalog.createFolder('Projekte');
+      await catalog.createFolder('Privat');
+      final privat = (await catalog.search('Privat')).single;
+      await catalog.moveFolder(privat.id, order: 1);
+    } finally {
+      await catalog.close();
+    }
+    return vault;
+  }))!;
+
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: ListView(children: [LocalCatalogView(vault: vault)]),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Lokaler Tresor'));
+  await tester.pumpAndSettle();
+  await tester.enterText(find.byType(TextField), password);
+  await tester.runAsync(() => tester.tap(find.text('Entsperren')));
+  await _waitForCatalog(tester, find.text('Projekte'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _waitForCatalog(
+  WidgetTester tester,
+  Finder finder, {
+  bool present = true,
+}) => tester.runAsync(() async {
+  final timeout = Stopwatch()..start();
+  while (finder.evaluate().isNotEmpty != present &&
+      timeout.elapsed < const Duration(seconds: 10)) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await tester.pump();
+  }
+  expect(finder, present ? findsOneWidget : findsNothing);
+});
+
+Future<void> _disposeCatalog(WidgetTester tester) =>
+    tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
