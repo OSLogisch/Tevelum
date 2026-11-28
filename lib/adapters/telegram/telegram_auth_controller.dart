@@ -121,6 +121,9 @@ final class TelegramAuthController {
       if (current.profileId != profileId) {
         throw StateError('Another Telegram profile is active');
       }
+      if (!onlyAutoOpen && current.connection != TelegramConnection.offline) {
+        _retryIdentification(current);
+      }
       return current.opened.future;
     }
     final run = _AuthRun(profileId);
@@ -199,6 +202,7 @@ final class TelegramAuthController {
     switch (update['@type']) {
       case 'updateConnectionState':
         final connection = _type(update['state']);
+        final previous = run.connection;
         run.connection = switch (connection) {
           'connectionStateWaitingForNetwork' => TelegramConnection.offline,
           'connectionStateConnecting' ||
@@ -207,6 +211,10 @@ final class TelegramAuthController {
           'connectionStateReady' => TelegramConnection.online,
           _ => TelegramConnection.unknown,
         };
+        final reconnected =
+            previous != TelegramConnection.online &&
+            run.connection == TelegramConnection.online;
+        if (reconnected) run.onlineTransitions++;
         if (!run.stopping) {
           _publish(
             state.step,
@@ -219,6 +227,8 @@ final class TelegramAuthController {
               run.authorized &&
               run.connection == TelegramConnection.online) {
             unawaited(_requestLogout(run));
+          } else if (reconnected) {
+            _retryIdentification(run);
           }
         }
     }
@@ -258,6 +268,7 @@ final class TelegramAuthController {
         step != TdlibAuthStep.closing) {
       run.authorized = false;
       run.identification = null;
+      run.identificationRetryPending = false;
     }
     switch (step) {
       case TdlibAuthStep.parameters:
@@ -354,6 +365,7 @@ final class TelegramAuthController {
   Future<void> _identifyAccount(_AuthRun run, Object identification) async {
     await run.opened.future;
     if (!_canIdentify(run, identification)) return;
+    final onlineTransitions = run.onlineTransitions;
     try {
       final me = await run.client!.request({'@type': 'getMe'});
       if (!_canIdentify(run, identification)) return;
@@ -367,10 +379,38 @@ final class TelegramAuthController {
       }
       _publish(TelegramAuthStep.ready, accountId: id);
     } on Exception catch (error) {
-      if (_canIdentify(run, identification)) {
-        _publish(TelegramAuthStep.failed, problem: _failure(error));
+      if (!_canIdentify(run, identification)) return;
+      final problem = _failure(error);
+      if (problem == TelegramAuthProblem.sessionRevoked) {
+        unawaited(_shutdown(run, TelegramAuthStep.failed, problem: problem));
+        return;
       }
+      run.identificationRetryPending =
+          error is TimeoutException ||
+          error is TdlibUnavailable ||
+          error is TdlibRequestError &&
+              error.authProblem == null &&
+              error.code >= 500 &&
+              error.code < 600;
+      if (run.identificationRetryPending &&
+          run.connection == TelegramConnection.online &&
+          run.onlineTransitions != onlineTransitions) {
+        _retryIdentification(run);
+        return;
+      }
+      _publish(TelegramAuthStep.failed, problem: problem);
     }
+  }
+
+  void _retryIdentification(_AuthRun run) {
+    final identification = run.identification;
+    if (!run.identificationRetryPending ||
+        identification == null ||
+        !_canIdentify(run, identification))
+      return;
+    run.identificationRetryPending = false;
+    _publish(TelegramAuthStep.opening);
+    unawaited(_identifyAccount(run, identification));
   }
 
   bool _canIdentify(_AuthRun run, Object identification) =>
@@ -653,11 +693,13 @@ final class _AuthRun {
   Future<void>? closing;
   Future<void>? persistingLogout;
   var connection = TelegramConnection.unknown;
+  int onlineTransitions = 0;
   bool stopping = false;
   bool parametersSent = false;
   bool inputPending = false;
   bool authorized = false;
   Object? identification;
+  bool identificationRetryPending = false;
   bool pendingLogout = false;
   bool logoutSent = false;
   bool sawLoggingOut = false;

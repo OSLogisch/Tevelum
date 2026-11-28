@@ -480,6 +480,93 @@ void main() {
     },
   );
 
+  for (final reconnectBeforeFailure in [false, true]) {
+    test(
+      'retries account identification after reconnect (early reconnect: $reconnectBeforeFailure)',
+      () async {
+        await auth.start(fixture.profileId);
+        final wire = fixture.wire..deferred.add('getMe');
+        wire.connection('WaitingForNetwork');
+        wire.auth('Ready');
+        await Future<void>.delayed(Duration.zero);
+        final previous = wire.requests.singleWhere(
+          (r) => r['@type'] == 'getMe',
+        );
+
+        if (reconnectBeforeFailure) wire.connection('Ready');
+        wire.respond(previous, {'@type': 'error', 'code': 503});
+        if (!reconnectBeforeFailure) {
+          await fixture.until(TelegramAuthStep.failed);
+          expect(auth.state.problem, TelegramAuthProblem.network);
+          wire.connection('Ready');
+        }
+        wire.connection('Ready');
+        await Future<void>.delayed(Duration.zero);
+        final lookups = wire.requests.where((r) => r['@type'] == 'getMe');
+        expect(lookups, hasLength(2));
+        expect(auth.state.accountId, isNull);
+        wire.respond(lookups.last, {'@type': 'user', 'id': 42});
+        await fixture.until(TelegramAuthStep.ready);
+        expect(auth.state.accountId, 42);
+        expect(auth.state.onlineReady, isTrue);
+        expect(fixture.wires, hasLength(1));
+        expect(
+          wire.requests.where(
+            (r) => r['@type'] == 'setAuthenticationPhoneNumber',
+          ),
+          isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'explicit restart retries a transient lookup on the same session once',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.connection('Ready');
+      wire.replies['getMe'] = {'@type': 'error', 'code': 503};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.failed);
+      wire.connection('Ready');
+      await Future<void>.delayed(Duration.zero);
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
+
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      await Future.wait([
+        auth.start(fixture.profileId),
+        auth.start(fixture.profileId),
+      ]);
+      await fixture.until(TelegramAuthStep.ready);
+      expect(auth.state.accountId, 42);
+      expect(fixture.wires, hasLength(1));
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(2));
+    },
+  );
+
+  test(
+    'does not retry account identification after a session revocation',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.replies['getMe'] = {
+        '@type': 'error',
+        'code': 401,
+        'message': 'SESSION_REVOKED',
+      };
+      wire.connection('WaitingForNetwork');
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.failed);
+      expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
+      expect(auth.state.onlineReady, isFalse);
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
+      expect(wire.requests.last['@type'], 'close');
+      await auth.start(fixture.profileId);
+      expect(fixture.wires, hasLength(2));
+    },
+  );
+
   test('ignores account evidence from a superseded authorization', () async {
     await auth.start(fixture.profileId);
     final wire = fixture.wire..deferred.add('getMe');
