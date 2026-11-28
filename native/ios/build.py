@@ -1,6 +1,7 @@
-"""Build or inspect the arm64 iOS/iPadOS native libraries."""
+"""Build or verify arm64 iOS/iPadOS libraries and device apps."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -8,9 +9,14 @@ from pathlib import Path
 import plistlib
 import platform
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
+import unicodedata
+from xml.parsers.expat import ExpatError
+import zipfile
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +24,9 @@ NATIVE = ROOT / "native"
 CACHE = ROOT / "build" / "native"
 OUTPUT = CACHE / "ios-arm64"
 MINIMUM_OS = "13.0"
+IPA_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+IPA_MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
+IPA_MAX_ENTRIES = 20_000
 SOURCE_NAMES = {"tdlib", "libsodium", "zstd", "openssl", "sqlite"}
 ABI = {
     "_td_create_client_id", "_td_send", "_td_receive", "_td_execute",
@@ -273,8 +282,9 @@ def check_symbols(binary):
 
 def verify_app(bundle):
     info = plistlib.loads((bundle / "Info.plist").read_bytes())
-    executable = info["CFBundleExecutable"]
-    if Path(executable).name != executable:
+    executable = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+    if (not isinstance(executable, str) or executable in ("", ".", "..")
+            or any(char in executable for char in "/\\:\0")):
         raise ValueError("Invalid CFBundleExecutable in app.")
     binary = bundle / executable
     check_symbols(binary)
@@ -282,6 +292,128 @@ def verify_app(bundle):
     if "platform IOS\n" not in build:
         raise ValueError("App is not a physical iOS device build.")
     print(f"Runner contains required arm64 native symbols: {binary}")
+    return info
+
+
+def extract_ipa_app(ipa, destination):
+    if not ipa.is_file() or ipa.stat().st_size > IPA_MAX_ARCHIVE_BYTES:
+        raise ValueError("Expected a regular IPA file of at most 512 MiB.")
+    with zipfile.ZipFile(ipa) as archive:
+        entries = archive.infolist()
+        if len(entries) > IPA_MAX_ENTRIES or sum(e.file_size for e in entries) > IPA_MAX_EXPANDED_BYTES:
+            raise ValueError("IPA exceeds the entry count or 1 GiB expanded size limit.")
+
+        seen = set()
+        paths = {}
+        bundles = set()
+        payload = []
+        for entry in entries:
+            name = entry.orig_filename
+            parts = tuple(name.removesuffix("/").split("/"))
+            mode = entry.external_attr >> 16
+            expected_type = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+            if (len(parts) > 32 or len(name) > 1024
+                    or any(part in ("", ".", "..") for part in parts)
+                    or any(char in name for char in "\\:\0")
+                    or stat.S_IFMT(mode) not in (0, expected_type)
+                    or entry.flag_bits & (1 | 32 | 64)
+                    or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                raise ValueError(f"Unsafe IPA entry: {name!r}")
+            if parts in seen:
+                raise ValueError(f"Conflicting IPA entries: {name!r}")
+            seen.add(parts)
+            for depth in range(1, len(parts) + 1):
+                path = parts[:depth]
+                key = tuple(unicodedata.normalize("NFD", part).casefold() for part in path)
+                directory = depth < len(parts) or entry.is_dir()
+                if paths.setdefault(key, (path, directory)) != (path, directory):
+                    raise ValueError(f"Conflicting IPA entries: {name!r}")
+
+            if len(parts) >= 2 and parts[0] == "Payload" and parts[1].endswith(".app"):
+                if len(parts) == 2 and not entry.is_dir():
+                    raise ValueError("Expected an app directory under Payload/ in the IPA.")
+                bundles.add(parts[1])
+                payload.append((entry, parts, mode))
+
+        if len(bundles) != 1:
+            raise ValueError("Expected exactly one app under Payload/ in the IPA.")
+        (name,) = bundles
+        bundle = destination / "Payload" / name
+        bundle.mkdir(parents=True)
+        for entry, parts, mode in payload:
+            path = destination.joinpath(*parts)
+            if entry.is_dir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, path.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            if mode & 0o111:
+                path.chmod(0o755)
+        return bundle
+
+
+def check_provisioning(bundle_id, profile, entitlements, certificate, device_udids, now):
+    expiry = profile["ExpirationDate"]
+    if not isinstance(expiry, datetime) or expiry.replace(tzinfo=timezone.utc) <= now:
+        raise ValueError("IPA provisioning profile is expired or has an invalid expiration date.")
+    devices = profile.get("ProvisionedDevices")
+    if not isinstance(devices, list) or not devices or not all(isinstance(d, str) for d in devices):
+        raise ValueError("IPA requires a provisioning profile for registered devices.")
+    requested_devices = {d.casefold() for d in device_udids}
+    if "" in requested_devices or len(requested_devices) != len(device_udids):
+        raise ValueError("Requested device identifiers must be nonempty and distinct.")
+    if requested_devices - {d.casefold() for d in devices}:
+        raise ValueError("IPA provisioning profile does not include all requested devices.")
+    certificates = profile.get("DeveloperCertificates")
+    if (not isinstance(certificates, list) or not all(isinstance(c, bytes) for c in certificates)
+            or certificate not in certificates):
+        raise ValueError("IPA signing certificate is absent from the provisioning profile.")
+
+    team = entitlements["com.apple.developer.team-identifier"]
+    teams = profile.get("TeamIdentifier")
+    if (not isinstance(teams, list) or not all(isinstance(t, str) for t in teams)
+            or not isinstance(team, str) or team not in teams):
+        raise ValueError("IPA signing and provisioning team identifiers differ.")
+    app_id = entitlements["application-identifier"]
+    prefixes = profile.get("ApplicationIdentifierPrefix")
+    if (not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes)
+            or not isinstance(app_id, str)
+            or app_id not in {f"{prefix}.{bundle_id}" for prefix in prefixes}):
+        raise ValueError("Signed app identifier does not match the bundle and profile prefix.")
+    allowed = profile["Entitlements"]["application-identifier"]
+    if not isinstance(allowed, str) or (
+        allowed != app_id and not (allowed.endswith(".*") and app_id.startswith(allowed[:-1]))
+    ):
+        raise ValueError("Provisioning profile does not allow the signed app identifier.")
+
+
+def verify_ipa(ipa, device_udids):
+    if platform.system() != "Darwin":
+        raise ValueError("Signed IPA verification requires macOS with Xcode.")
+    with tempfile.TemporaryDirectory(prefix="tevelum-ipa-") as temporary:
+        work = Path(temporary)
+        bundle = extract_ipa_app(ipa, work / "unpacked")
+        info = verify_app(bundle)
+        if info.get("UIDeviceFamily") not in ([1, 2], [2, 1]):
+            raise ValueError("IPA must target both iPhone and iPad.")
+        bundle_id = info.get("CFBundleIdentifier")
+        if not isinstance(bundle_id, str) or not bundle_id:
+            raise ValueError("IPA is missing its bundle identifier.")
+
+        run("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R=anchor apple generic", bundle)
+        profile = plistlib.loads(subprocess.check_output([
+            "/usr/bin/security", "cms", "-D", "-i", bundle / "embedded.mobileprovision",
+        ]))
+        entitlements = plistlib.loads(subprocess.check_output([
+            "/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", bundle,
+        ]))
+        run("/usr/bin/codesign", "--display", "--extract-certificates", bundle, cwd=work)
+        check_provisioning(
+            bundle_id, profile, entitlements, (work / "codesign0").read_bytes(), device_udids,
+            datetime.now(timezone.utc),
+        )
+    print(f"Verified signed iPhone/iPad IPA and registered-device provisioning: {ipa}")
 
 
 def main():
@@ -289,13 +421,21 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-sources", action="store_true", help="Verify the source cache on any host")
     mode.add_argument("--verify-app", type=Path, metavar="RUNNER.APP", help="Check a built device app on macOS")
+    mode.add_argument("--verify-ipa", type=Path, metavar="TEVELUM.IPA", help="Check a signed device IPA on macOS")
+    parser.add_argument("--device-udid", action="append", default=[], metavar="UDID",
+                        help="Require this device in the IPA profile (repeat for each device)")
     parser.add_argument("--xcode-build", help="Exact Xcode build identifier")
     parser.add_argument("--iphoneos-sdk", help="Exact iPhoneOS SDK version")
     parser.add_argument("--cmake-version", help="Exact CMake version")
     parser.add_argument("--gperf-version", help="Exact GNU gperf version")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
+    if args.device_udid and not args.verify_ipa:
+        parser.error("--device-udid requires --verify-ipa.")
     try:
+        if args.verify_ipa:
+            verify_ipa(args.verify_ipa, args.device_udid)
+            return
         if args.verify_app:
             verify_app(args.verify_app)
             return
@@ -315,7 +455,8 @@ def main():
             result = work / "result"
             build_native(args, work, result, sources, sdk, versions)
             result.rename(OUTPUT)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, ExpatError, zipfile.BadZipFile, zlib.error,
+            subprocess.CalledProcessError) as error:
         parser.exit(1, f"Native iOS operation failed: {error}\n")
     print(f"Native iOS/iPadOS arm64 artifacts: {OUTPUT}")
 

@@ -4,7 +4,6 @@ import 'dart:math';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
@@ -390,7 +389,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     vault,
     widget.storage,
     availableBytes: Platform.isWindows
-        ? () async => windowsAvailableBytes(await getTemporaryDirectory())
+        ? () async => windowsAvailableBytes(
+            await TelegramRestoreJobs.restoreScratchDirectory(),
+          )
         : const NativeDocumentSources().availableCacheBytes,
   );
 

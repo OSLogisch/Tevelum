@@ -66,8 +66,9 @@ private final class PrivateStorage {
     case "secretDelete":
       try deleteSecret(recordID(arguments))
       return nil
-    case "backupDirectory":
-      let directory = try storageRoot().appendingPathComponent("backups", isDirectory: true)
+    case "backupDirectory", "restoreScratchDirectory":
+      let name = call.method == "backupDirectory" ? "backups" : "restore-scratch"
+      let directory = try storageRoot().appendingPathComponent(name, isDirectory: true)
       try ensureDirectory(directory)
       return directory.path
     case "sessionAcquire":

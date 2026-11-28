@@ -101,4 +101,29 @@ void main() {
       if (await probe.exists()) await probe.delete();
     }
   });
+
+  if (Platform.isWindows || Platform.isIOS) {
+    testWidgets('native restore scratch is distinct from backup storage', (
+      _,
+    ) async {
+      final directory = await nativeRestoreScratchDirectory();
+      final backups = await nativeBackupDirectory();
+      expect(directory.isAbsolute, isTrue);
+      expect(directory.path != backups.path, isTrue);
+      final probe = File(
+        '${directory.path}${Platform.pathSeparator}${id()}.probe',
+      );
+      try {
+        await probe.create(exclusive: true);
+        await probe.writeAsBytes([2, 1], flush: true);
+        expect(await probe.readAsBytes(), [2, 1]);
+        expect(
+          (await nativeRestoreScratchDirectory()).path == directory.path,
+          isTrue,
+        );
+      } finally {
+        if (await probe.exists()) await probe.delete();
+      }
+    });
+  }
 }

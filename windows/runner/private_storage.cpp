@@ -505,8 +505,10 @@ class PrivateStorage::Impl {
         RemoveSecret(path, id);
         result.Success();
       }
-    } else if (method == "backupDirectory") {
-      const auto path = Root() / L"backups";
+    } else if (method == "backupDirectory" ||
+               method == "restoreScratchDirectory") {
+      const auto path = Root() /
+                        (method == "backupDirectory" ? L"backups" : L"restore-scratch");
       const auto directory = CreateDirectoryChecked(path);
       const auto encoded = Utf8FromUtf16(path.c_str());
       if (encoded.empty()) Unavailable();

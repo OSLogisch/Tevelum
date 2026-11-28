@@ -6,6 +6,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/platform/native_telegram_storage.dart';
+
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/remote_catalog.dart';
 import 'local_archive_inputs.dart';
@@ -76,12 +78,17 @@ final class TelegramRestoreJobs {
     this._storage, {
     Future<Directory> Function()? temporaryDirectory,
     Future<int> Function()? availableBytes,
-  }) : _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
+  }) : _temporaryDirectory = temporaryDirectory ?? restoreScratchDirectory,
        _availableBytes = availableBytes;
 
   final LocalVault _vault;
   final StorageTransport _storage;
   final Future<Directory> Function() _temporaryDirectory;
+
+  static Future<Directory> restoreScratchDirectory() =>
+      Platform.isIOS || Platform.isWindows
+      ? nativeRestoreScratchDirectory()
+      : getTemporaryDirectory();
   final Future<int> Function()? _availableBytes;
   static bool _running = false;
 
