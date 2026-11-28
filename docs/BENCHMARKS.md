@@ -34,6 +34,42 @@ beobachteten RSS-Anstieg von 23,8 MiB. Die ausgegebenen TVL-Container
 umfassten zusammen 7.353.431 Bytes. Geräte-, Temp-Speicher- und Energie-
 Messungen sowie ein Langtest mit realem Dateianbieter stehen aus.
 
+### Wiederherstellung aus einem großen Dateistream
+
+```bash
+dart run tool/bench_file_roundtrip.dart 1048577
+dart run tool/bench_file_roundtrip.dart
+```
+
+Der zweite Befehl legt unter Linux im temporären Verzeichnis eine dünn
+belegte Datei mit genau 100.000.000.000 logischen Bytes an und öffnet sie
+nach dem Schreiben erneut zum Lesen. Er speichert die verschlüsselten TVL-
+Dokumente, liest das Manifest zurück und stellt die Daten in eine Streaming-
+Senke wieder her. Die Senke zählt die Bytes und prüft Marker unter anderem
+beiderseits der 4-GiB- und Fragmentgrenzen. Der Codec prüft zusätzlich den
+authentifizierten Hash des vollständigen Inhalts. Die Wiederherstellung
+schreibt keine Klartextkopie. Die temporären TVL-Dokumente sind auf insgesamt
+128 MiB begrenzt. Mit `TEVELUM_TEST_SODIUM` und `TEVELUM_TEST_ZSTD` lassen
+sich die verwendeten Versionen der nativen Bibliotheken festlegen.
+
+Der Linux-x64-Lauf mit Dart 3.11.4, libsodium 1.0.22 und Zstd 1.6.0
+verwendete denselben EPYC-Executor mit zwei CPU-Kernen Zeitbudget bei drei
+sichtbaren vCPUs. Vor dem Lauf waren etwa 12,4 GB auf dem temporären
+Dateisystem frei. Die Quelldatei belegte davon physisch 20 KiB. Der Lauf
+erzeugte 53 Fragmente und ein Manifest mit insgesamt 7.353.401 Byte.
+
+| Phase | Zeit | Höchster beobachteter RSS-Anstieg gegenüber dem Phasenstart |
+| --- | ---: | ---: |
+| Verschlüsselung | 545,92 s | 33,6 MiB |
+| Verifizierte Wiederherstellung | 255,05 s | 22,5 MiB |
+
+Die Wiederherstellung lieferte exakt 100.000.000.000 Bytes. Alle Marker
+und der authentifizierte Inhalts-Hash stimmten überein. Das temporäre
+Verzeichnis wurde nach dem Lauf entfernt. Die Zeiten enthalten I/O über
+das lokale Dateisystem einschließlich seines Caches. Der Lauf liefert
+einen Codec-Nachweis. Geräteenergie, ein realer Dateianbieter und der
+Scratchbedarf des Telegram-Transports bleiben getrennte Messungen.
+
 ## Erste Seite des lokalen Katalogs
 
 Der Benchmark läuft unter Linux mit `libsqlite3.so.0` und `libsodium.so.23`.
