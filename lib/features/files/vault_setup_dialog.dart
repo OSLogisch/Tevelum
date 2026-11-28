@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/local_vault.dart';
+import 'vault_secret_field.dart';
 
 enum VaultSetupMode { create, recover }
 
@@ -170,12 +171,10 @@ class _VaultSetupDialogState extends State<_VaultSetupDialog> {
     );
   }
 
-  Widget _field(TextEditingController controller, String label) => TextField(
-    controller: controller,
-    enabled: !_working,
-    obscureText: true,
-    enableSuggestions: false,
-    autocorrect: false,
-    decoration: InputDecoration(labelText: label),
-  );
+  Widget _field(TextEditingController controller, String label) =>
+      VaultSecretField(
+        controller: controller,
+        enabled: !_working,
+        label: label,
+      );
 }

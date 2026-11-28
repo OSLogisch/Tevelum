@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/local_vault.dart';
+import 'vault_secret_field.dart';
 
 Future<bool> showChangeVaultPassword(
   BuildContext context,
@@ -67,14 +68,8 @@ class _ChangePasswordState extends State<_ChangePasswordDialog> {
     }
   }
 
-  Widget _input(TextEditingController text, String label) => TextField(
-    controller: text,
-    enabled: !_saving,
-    obscureText: true,
-    autocorrect: false,
-    enableSuggestions: false,
-    decoration: InputDecoration(labelText: label),
-  );
+  Widget _input(TextEditingController text, String label) =>
+      VaultSecretField(controller: text, enabled: !_saving, label: label);
 
   @override
   Widget build(BuildContext context) => PopScope(

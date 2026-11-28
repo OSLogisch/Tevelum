@@ -112,6 +112,10 @@ App-Buildnummer und gegebenenfalls IPA-Hash dokumentieren. Pro Gerät prüfen:
 - Release-App installieren und vom Home-Bildschirm aus im Offline-Modus öffnen.
 - Einen synthetischen Tresor anlegen, die App vollständig beenden und nach
   einem Geräteneustart mit dem Tresorpasswort erneut öffnen.
+- Mit großer Systemschrift und VoiceOver die Tresorfelder beim Erstellen,
+  Entsperren, Wiederherstellen und Ändern des Passworts prüfen. Die
+  Feldbezeichnungen sollen vollständig erscheinen und beim Fokus als
+  Bezeichnungen geschützter Eingabefelder angesagt werden.
 - Eine synthetische Datei über **Dateien** importieren, offline archivieren,
   wiederherstellen und exportieren. Eingabe und exportierte Datei byteweise
   oder anhand ihres SHA-256-Hashes vergleichen.

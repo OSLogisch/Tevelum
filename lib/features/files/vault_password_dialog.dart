@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'vault_secret_field.dart';
+
 Future<String?> showLocalVaultPassword(BuildContext context) =>
     showDialog<String>(
       context: context,
@@ -25,12 +27,10 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: const Text('Tresor entsperren'),
-    content: TextField(
+    scrollable: true,
+    content: VaultSecretField(
       controller: _password,
-      obscureText: true,
-      enableSuggestions: false,
-      autocorrect: false,
-      decoration: const InputDecoration(labelText: 'Tresorpasswort'),
+      label: 'Tresorpasswort',
       onSubmitted: Navigator.of(context).pop,
     ),
     actions: [
