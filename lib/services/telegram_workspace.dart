@@ -65,11 +65,13 @@ final class TelegramWorkspace {
     final client = _client;
     final accountId = auth.state.accountId;
     final files = auth.readyFilesDirectory;
+    final authorization = auth.readyAuthorization;
     if (!liveApproved ||
         !auth.state.onlineReady ||
         client == null ||
         accountId == null ||
-        files == null) {
+        files == null ||
+        authorization == null) {
       return null;
     }
     return TdlibStorageTransport(
@@ -77,11 +79,23 @@ final class TelegramWorkspace {
       accountId: accountId,
       isAccountReady: () =>
           identical(client, _client) &&
+          identical(auth.readyAuthorization, authorization) &&
           auth.state.onlineReady &&
           auth.state.accountId == accountId,
       downloadCache: Directory(files),
     );
   }
+
+  Stream<bool> connectivityFor(StorageTransport storage) =>
+      Stream<bool>.multi((controller) {
+        bool isReady() => storage is TdlibStorageTransport && storage.isReady;
+        final subscription = auth.states.listen(
+          (state) => controller.add(state.onlineReady && isReady()),
+          onDone: controller.close,
+        );
+        controller.onCancel = subscription.cancel;
+        controller.add(isReady());
+      }).distinct();
 
   Future<StorageScope?> readGroup() async {
     if (!liveApproved) return null;

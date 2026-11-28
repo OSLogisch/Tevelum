@@ -188,9 +188,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
         topic,
         widget.vault,
         canSend: _group?.canSendDocuments == true,
-        connectivity: widget.workspace.auth.states
-            .map((state) => state.onlineReady)
-            .distinct(),
+        connectivity: widget.workspace.connectivityFor(widget.storage),
         backupBound: backup == topic.ref,
         canBindBackup: backup == null && topic.name == '_backend',
         bindBackup: widget.workspace.bindBackupTopic,

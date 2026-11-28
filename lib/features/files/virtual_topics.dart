@@ -178,9 +178,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       topic,
       widget.vault,
       canSend: group.canSendDocuments,
-      connectivity: widget.workspace.auth.states
-          .map((state) => state.onlineReady)
-          .distinct(),
+      connectivity: widget.workspace.connectivityFor(storage),
       backupBound: backup == ref,
       canBindBackup: backup == null && topic.name == '_backend',
       bindBackup: widget.workspace.bindBackupTopic,

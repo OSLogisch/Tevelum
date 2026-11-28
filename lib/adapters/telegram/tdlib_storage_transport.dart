@@ -29,6 +29,8 @@ final class TdlibStorageTransport
   final TdlibClient _client;
   final int accountId;
   final bool Function() _isAccountReady;
+
+  bool get isReady => _isAccountReady();
   final Duration confirmationTimeout;
   final Directory? downloadCache;
 

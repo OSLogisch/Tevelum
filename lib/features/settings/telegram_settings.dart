@@ -221,7 +221,11 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             else if (_configured)
               FilledButton(
                 onPressed: _working ? null : () => _run(workspace.start),
-                child: const Text('Telegram öffnen'),
+                child: Text(
+                  state.problem == TelegramAuthProblem.sessionRevoked
+                      ? 'Erneut bei Telegram anmelden'
+                      : 'Telegram öffnen',
+                ),
               )
             else ...[
               TextField(

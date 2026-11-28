@@ -98,6 +98,10 @@ final class TelegramAuthController {
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
 
+  /// Identity of the verified authorization, stable across connection loss.
+  Object? get readyAuthorization =>
+      _state.step == TelegramAuthStep.ready ? _run?.identification : null;
+
   String? get readyFilesDirectory {
     if (!_state.onlineReady) return null;
     return _run?.session?.filesDirectory;
@@ -248,6 +252,13 @@ final class TelegramAuthController {
       run.sawLoggingOut = true;
     }
     if (run.stopping) return;
+    final previouslyAuthorized = run.authorized;
+    if (step != TdlibAuthStep.ready &&
+        step != TdlibAuthStep.loggingOut &&
+        step != TdlibAuthStep.closing) {
+      run.authorized = false;
+      run.identification = null;
+    }
     switch (step) {
       case TdlibAuthStep.parameters:
         if (!run.parametersSent) {
@@ -260,7 +271,7 @@ final class TelegramAuthController {
             TelegramAuthStep.failed,
             problem: TelegramAuthProblem.logoutPending,
           );
-        } else if (run.authorized) {
+        } else if (previouslyAuthorized) {
           _publish(
             TelegramAuthStep.phone,
             problem: TelegramAuthProblem.sessionRevoked,
@@ -268,7 +279,6 @@ final class TelegramAuthController {
         } else {
           _publish(TelegramAuthStep.phone);
         }
-        run.authorized = false;
       case TdlibAuthStep.code:
         _publish(TelegramAuthStep.code, code: _readCodeInfo(value));
       case TdlibAuthStep.password:
@@ -280,7 +290,9 @@ final class TelegramAuthController {
           _publish(TelegramAuthStep.loggingOut);
           unawaited(_requestLogout(run));
         } else {
-          unawaited(_identifyAccount(run));
+          final identification = Object();
+          run.identification = identification;
+          unawaited(_identifyAccount(run, identification));
         }
       case TdlibAuthStep.loggingOut:
         _publish(
@@ -339,12 +351,12 @@ final class TelegramAuthController {
     }
   }
 
-  Future<void> _identifyAccount(_AuthRun run) async {
+  Future<void> _identifyAccount(_AuthRun run, Object identification) async {
     await run.opened.future;
-    if (!_canIdentify(run)) return;
+    if (!_canIdentify(run, identification)) return;
     try {
       final me = await run.client!.request({'@type': 'getMe'});
-      if (!_canIdentify(run)) return;
+      if (!_canIdentify(run, identification)) return;
       final id = me['id'];
       if (me['@type'] != 'user' || id is! int || id <= 0) {
         _publish(
@@ -355,13 +367,15 @@ final class TelegramAuthController {
       }
       _publish(TelegramAuthStep.ready, accountId: id);
     } on Exception catch (error) {
-      if (_canIdentify(run)) {
+      if (_canIdentify(run, identification)) {
         _publish(TelegramAuthStep.failed, problem: _failure(error));
       }
     }
   }
 
-  bool _canIdentify(_AuthRun run) =>
+  bool _canIdentify(_AuthRun run, Object identification) =>
+      identical(_run, run) &&
+      identical(run.identification, identification) &&
       !run.stopping &&
       run.authorized &&
       !run.pendingLogout &&
@@ -643,6 +657,7 @@ final class _AuthRun {
   bool parametersSent = false;
   bool inputPending = false;
   bool authorized = false;
+  Object? identification;
   bool pendingLogout = false;
   bool logoutSent = false;
   bool sawLoggingOut = false;
