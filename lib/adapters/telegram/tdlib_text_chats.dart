@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:tvl_core/tvl_core.dart';
+
 import 'tdlib_client.dart';
 
 typedef TelegramTextChat = ({int id, String title, int unread, bool protected});
@@ -9,7 +11,18 @@ typedef TelegramChatMessage = ({
   String text,
   bool outgoing,
   bool hasPhoto,
+  String? documentName,
 });
+
+typedef _MediaFile = ({int id, int bytes, String? name});
+
+enum _ChatMedia {
+  photo(8 * 1024 * 1024),
+  document(128 * 1024 * 1024);
+
+  const _ChatMedia(this.maxBytes);
+  final int maxBytes;
+}
 
 /// The ordinary chat subset supported by the messaging prototype.
 final class TdlibTextChats {
@@ -20,13 +33,12 @@ final class TdlibTextChats {
   }) : _isReady = isReady,
        _mediaCache = mediaCache;
 
-  static const _maxPhotoBytes = 8 * 1024 * 1024;
   static const maxPhotoSide = 1600;
 
   final TdlibClient _client;
   final Directory _mediaCache;
   final bool Function() _isReady;
-  int? _pendingPhotoFile;
+  int? _pendingMediaFile;
 
   Stream<TdlibJson> get updates => _client.updates.where((_) => _isReady());
 
@@ -138,9 +150,11 @@ final class TdlibTextChats {
     final content = value['content'];
     if (content is! TdlibJson || value['id'] is! int) return null;
     final hasPhoto = _photoFile(content) != null;
+    final document = _documentFile(content);
     final text = switch (content['@type']) {
       'messageText' => content['text'],
       'messagePhoto' when hasPhoto => content['caption'],
+      'messageDocument' when document != null => content['caption'],
       _ => null,
     };
     if (text is! TdlibJson || text['text'] is! String) return null;
@@ -149,10 +163,11 @@ final class TdlibTextChats {
       text: text['text'] as String,
       outgoing: value['is_outgoing'] == true,
       hasPhoto: hasPhoto,
+      documentName: document?.name,
     );
   }
 
-  static ({int id, int bytes})? _photoFile(TdlibJson content) {
+  static _MediaFile? _photoFile(TdlibJson content) {
     if (content['@type'] != 'messagePhoto' ||
         content['is_secret'] != false ||
         content['has_spoiler'] != false ||
@@ -163,7 +178,7 @@ final class TdlibTextChats {
     final sizes = photo is TdlibJson ? photo['sizes'] : null;
     if (sizes is! List) return null;
 
-    ({int id, int bytes})? best;
+    _MediaFile? best;
     var largestArea = 0;
     for (final variant in sizes.whereType<TdlibJson>()) {
       final width = variant['width'];
@@ -178,36 +193,65 @@ final class TdlibTextChats {
           file is! TdlibJson) {
         continue;
       }
-      final id = file['id'];
-      final size = file['size'];
-      final expectedSize = file['expected_size'];
-      final bytes = switch ((size, expectedSize)) {
-        (final int size, _) when size > 0 => size,
-        (_, final int expectedSize) when expectedSize > 0 => expectedSize,
-        _ => null,
-      };
-      final local = file['local'];
+      final candidate = _availableFile(file, _ChatMedia.photo);
       final area = width * height;
-      if (id is int &&
-          id > 0 &&
-          bytes is int &&
-          bytes > 0 &&
-          bytes <= _maxPhotoBytes &&
-          area > largestArea &&
-          local is TdlibJson &&
-          (local['can_be_downloaded'] == true ||
-              local['is_downloading_completed'] == true)) {
-        best = (id: id, bytes: bytes);
+      if (candidate != null && area > largestArea) {
+        best = candidate;
         largestArea = area;
       }
     }
     return best;
   }
 
-  Future<({int id, int bytes})> _allowedPhoto(int chatId, int messageId) async {
+  static _MediaFile? _documentFile(TdlibJson content) {
+    if (content['@type'] != 'messageDocument') return null;
+    final document = content['document'];
+    if (document is! TdlibJson) return null;
+    final name = document['file_name'];
+    final file = document['document'];
+    if (name is! String || file is! TdlibJson) return null;
+    try {
+      TvlManifest.checkName(name);
+    } on TvlException {
+      return null;
+    }
+    return _availableFile(file, _ChatMedia.document, name: name);
+  }
+
+  static _MediaFile? _availableFile(
+    TdlibJson file,
+    _ChatMedia media, {
+    String? name,
+  }) {
+    final id = file['id'];
+    final size = file['size'];
+    final expectedSize = file['expected_size'];
+    final bytes = switch ((size, expectedSize)) {
+      (final int size, _) when size > 0 => size,
+      (_, final int expectedSize) when expectedSize > 0 => expectedSize,
+      _ => null,
+    };
+    final local = file['local'];
+    if (id is! int ||
+        id <= 0 ||
+        bytes == null ||
+        bytes > media.maxBytes ||
+        local is! TdlibJson ||
+        (local['can_be_downloaded'] != true &&
+            local['is_downloading_completed'] != true)) {
+      return null;
+    }
+    return (id: id, bytes: bytes, name: name);
+  }
+
+  Future<_MediaFile> _allowedMedia(
+    int chatId,
+    int messageId,
+    _ChatMedia media,
+  ) async {
     final chat = await _supportedChat(chatId);
     if (chat == null || chat.protected) {
-      throw StateError('This chat does not allow photo previews.');
+      throw StateError('This chat does not allow media access.');
     }
     final properties = await _request({
       '@type': 'getMessageProperties',
@@ -218,7 +262,7 @@ final class TdlibTextChats {
         properties['can_be_saved'] != true ||
         properties['has_protected_content_by_current_user'] != false ||
         properties['has_protected_content_by_other_user'] != false) {
-      throw StateError('This photo does not allow previews.');
+      throw StateError('This message does not allow media access.');
     }
     final message = await _request({
       '@type': 'getMessage',
@@ -229,24 +273,32 @@ final class TdlibTextChats {
     final content = message['content'];
     if (message['chat_id'] == chatId &&
         parsed?.id == messageId &&
-        parsed?.hasPhoto == true &&
         content is TdlibJson) {
-      final file = _photoFile(content);
+      final file = switch (media) {
+        _ChatMedia.photo => _photoFile(content),
+        _ChatMedia.document => _documentFile(content),
+      };
       if (file != null) return file;
     }
-    throw StateError('This photo is no longer available.');
+    throw StateError('The media is no longer available.');
   }
 
-  Future<Uint8List> previewPhoto(
+  Future<({File file, _MediaFile media})> _downloadMedia(
     int chatId,
-    int messageId, {
-    required bool Function() isViewing,
+    int messageId,
+    _ChatMedia type, {
+    required bool Function() isActive,
+    Future<int> Function()? availableBytes,
   }) async {
-    final selected = await _allowedPhoto(chatId, messageId);
-    if (!isViewing() || _pendingPhotoFile != null) {
-      throw StateError('The photo preview is no longer active.');
+    final selected = await _allowedMedia(chatId, messageId, type);
+    final space = await availableBytes?.call();
+    if (space != null && space < 2 * selected.bytes) {
+      throw const FileSystemException('Insufficient cache space.');
     }
-    _pendingPhotoFile = selected.id;
+    if (!isActive() || _pendingMediaFile != null) {
+      throw StateError('The media request is no longer active.');
+    }
+    _pendingMediaFile = selected.id;
     final TdlibJson file;
     try {
       file = await _request({
@@ -254,13 +306,13 @@ final class TdlibTextChats {
         'file_id': selected.id,
         'priority': 16,
         'offset': 0,
-        'limit': _maxPhotoBytes,
+        'limit': type.maxBytes,
         'synchronous': true,
       }, timeout: const Duration(minutes: 2));
     } finally {
-      _pendingPhotoFile = null;
+      _pendingMediaFile = null;
     }
-    if (!isViewing()) throw StateError('The photo preview was closed.');
+    if (!isActive()) throw StateError('The media request was closed.');
     final local = file['local'];
     final path = local is TdlibJson ? local['path'] : null;
     if (file['@type'] != 'file' ||
@@ -271,7 +323,7 @@ final class TdlibTextChats {
         path.isEmpty ||
         await FileSystemEntity.type(path, followLinks: false) !=
             FileSystemEntityType.file) {
-      throw StateError('Telegram did not finish downloading this photo.');
+      throw StateError('Telegram did not finish downloading this file.');
     }
     final root = await _mediaCache.resolveSymbolicLinks();
     final resolved = await File(path).resolveSymbolicLinks();
@@ -279,12 +331,31 @@ final class TdlibTextChats {
     if (!resolved.startsWith('$root${Platform.pathSeparator}') ||
         size is! int ||
         size <= 0 ||
-        size > _maxPhotoBytes ||
-        await _allowedPhoto(chatId, messageId) !=
-            (id: selected.id, bytes: size)) {
+        size > type.maxBytes ||
+        await _allowedMedia(chatId, messageId, type) !=
+            (id: selected.id, bytes: size, name: selected.name)) {
       throw StateError('This photo is outside the active media scope.');
     }
-    final handle = await File(resolved).open();
+    if (!isActive()) throw StateError('The media request was closed.');
+    return (
+      file: File(resolved),
+      media: (id: selected.id, bytes: size, name: selected.name),
+    );
+  }
+
+  Future<Uint8List> previewPhoto(
+    int chatId,
+    int messageId, {
+    required bool Function() isViewing,
+  }) async {
+    final source = await _downloadMedia(
+      chatId,
+      messageId,
+      _ChatMedia.photo,
+      isActive: isViewing,
+    );
+    final size = source.media.bytes;
+    final handle = await source.file.open();
     try {
       if (await handle.length() != size) {
         throw StateError('The downloaded photo length changed.');
@@ -300,8 +371,69 @@ final class TdlibTextChats {
     }
   }
 
-  Future<void> cancelPhotoPreview() async {
-    final fileId = _pendingPhotoFile;
+  Future<File> stageDocument(
+    int chatId,
+    int messageId,
+    Directory destination, {
+    required bool Function() isActive,
+    required Future<int> Function() availableBytes,
+  }) async {
+    final source = await _downloadMedia(
+      chatId,
+      messageId,
+      _ChatMedia.document,
+      isActive: isActive,
+      availableBytes: availableBytes,
+    );
+    final size = source.media.bytes;
+    if (await availableBytes() < size) {
+      throw const FileSystemException('Insufficient staging space.');
+    }
+    final input = await source.file.open();
+    final target = File(
+      '${destination.path}${Platform.pathSeparator}${source.media.name!}',
+    );
+    try {
+      if (!_isReady() || !isActive() || await input.length() != size) {
+        throw StateError('The document is no longer available.');
+      }
+      await target.create(exclusive: true);
+      final output = await target.open(mode: FileMode.writeOnly);
+      try {
+        for (var remaining = size; remaining > 0;) {
+          if (!_isReady() || !isActive()) {
+            throw StateError('The document request was closed.');
+          }
+          final bytes = await input.read(remaining > 65536 ? 65536 : remaining);
+          if (bytes.isEmpty) {
+            throw StateError('The downloaded document length changed.');
+          }
+          try {
+            await output.writeFrom(bytes);
+          } finally {
+            bytes.fillRange(0, bytes.length, 0);
+          }
+          remaining -= bytes.length;
+        }
+        if (await input.readByte() != -1) {
+          throw StateError('The downloaded document length changed.');
+        }
+        await output.flush();
+      } finally {
+        await output.close();
+      }
+    } finally {
+      await input.close();
+    }
+    final current = await _allowedMedia(chatId, messageId, _ChatMedia.document);
+    if (!_isReady() || !isActive() || current != source.media) {
+      throw StateError('The document cannot be exported.');
+    }
+    return target;
+  }
+
+  Future<void> cancelMediaDownload() async {
+    final fileId = _pendingMediaFile;
     if (fileId == null || !_isReady()) return;
     try {
       await _request({
@@ -314,7 +446,7 @@ final class TdlibTextChats {
     }
   }
 
-  Future<void> photoOpened(int chatId, int messageId) async {
+  Future<void> mediaOpened(int chatId, int messageId) async {
     await _request({
       '@type': 'openMessageContent',
       'chat_id': chatId,

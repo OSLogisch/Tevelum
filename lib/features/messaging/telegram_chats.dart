@@ -3,10 +3,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../../adapters/platform/document_sources.dart';
 import '../../adapters/telegram/tdlib_client.dart';
 import '../../adapters/telegram/tdlib_text_chats.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../services/telegram_restore_export_stage.dart';
 import '../../services/telegram_workspace.dart';
 
 Future<void> showTelegramChats(
@@ -145,9 +148,10 @@ class _ConversationState extends State<_Conversation> {
   late final StreamSubscription<TdlibJson> _updates;
   late final StreamSubscription<TelegramAuthState> _sessionUpdates;
   ui.Image? _photo;
-  int? _photoMessageId;
-  bool _photoLoading = false;
-  int _photoRequest = 0;
+  TelegramRestoreExportStage? _documentStage;
+  int? _mediaMessageId;
+  bool _mediaLoading = false;
+  int _mediaRequest = 0;
   Timer? _typingExpiry;
   DateTime? _lastTyping;
   bool _opened = false;
@@ -169,7 +173,7 @@ class _ConversationState extends State<_Conversation> {
             widget.workspace.auth.readyAuthorization,
             widget.authorization,
           )) {
-        setState(_clearPhoto);
+        setState(_clearMedia);
       }
     });
     unawaited(_open());
@@ -235,13 +239,13 @@ class _ConversationState extends State<_Conversation> {
         : update['chat_id'];
     if (chatId != _chatId) return;
     final ids = update['message_ids'];
-    if (_photoMessageId case final id?) {
+    if (_mediaMessageId case final id?) {
       switch (update['@type']) {
         case 'updateDeleteMessages' when ids is List && ids.contains(id):
         case 'updateMessageContent' when update['message_id'] == id:
         case 'updateChatHasProtectedContent'
             when update['has_protected_content'] == true:
-          setState(_clearPhoto);
+          setState(_clearMedia);
       }
     }
     if (_loading && update['@type'] != 'updateChatAction') {
@@ -350,27 +354,31 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  void _clearPhoto() {
-    if (_photoLoading) unawaited(widget.service.cancelPhotoPreview());
-    _photoRequest++;
+  void _clearMedia() {
+    if (_mediaLoading) unawaited(widget.service.cancelMediaDownload());
+    if (_documentStage case final stage?) {
+      _documentStage = null;
+      unawaited(stage.discard());
+    }
+    _mediaRequest++;
     _photo?.dispose();
     _photo = null;
-    _photoLoading = false;
-    _photoMessageId = null;
+    _mediaLoading = false;
+    _mediaMessageId = null;
   }
 
   Future<void> _showPhoto(int messageId) async {
-    if (_photoLoading) return;
+    if (_mediaLoading) return;
     setState(() {
-      _clearPhoto();
-      _photoLoading = true;
-      _photoMessageId = messageId;
+      _clearMedia();
+      _mediaLoading = true;
+      _mediaMessageId = messageId;
       _error = null;
     });
-    final request = _photoRequest;
+    final request = _mediaRequest;
     bool active() =>
         mounted &&
-        _photoRequest == request &&
+        _mediaRequest == request &&
         identical(
           widget.workspace.auth.readyAuthorization,
           widget.authorization,
@@ -407,7 +415,7 @@ class _ConversationState extends State<_Conversation> {
             }
             setState(() {
               _photo = frame.image;
-              _photoLoading = false;
+              _mediaLoading = false;
             });
           } finally {
             codec.dispose();
@@ -418,16 +426,65 @@ class _ConversationState extends State<_Conversation> {
       } finally {
         buffer.dispose();
       }
-      if (active()) await widget.service.photoOpened(_chatId, messageId);
+      if (active()) await widget.service.mediaOpened(_chatId, messageId);
     } on Object {
       if (active()) {
         setState(() {
           if (_photo == null) {
-            _clearPhoto();
+            _clearMedia();
             _error = 'Das Foto kann gerade nicht angezeigt werden.';
           }
         });
       }
+    }
+  }
+
+  Future<void> _exportDocument(int messageId) async {
+    if (_mediaLoading) return;
+    setState(() {
+      _clearMedia();
+      _mediaLoading = true;
+      _mediaMessageId = messageId;
+      _error = null;
+    });
+    final request = _mediaRequest;
+    bool active() =>
+        mounted &&
+        _mediaRequest == request &&
+        identical(
+          widget.workspace.auth.readyAuthorization,
+          widget.authorization,
+        );
+    TelegramRestoreExportStage? stage;
+    try {
+      final cache = await getApplicationCacheDirectory();
+      stage = await TelegramRestoreExportStage.create(cache);
+      if (!active()) return;
+      _documentStage = stage;
+      const provider = NativeDocumentSources();
+      final file = await widget.service.stageDocument(
+        _chatId,
+        messageId,
+        stage.directory,
+        isActive: active,
+        availableBytes: provider.availableCacheBytes,
+      );
+      if (!active()) return;
+      final exported = await provider.export([file.path]);
+      if (exported && active()) {
+        try {
+          await widget.service.mediaOpened(_chatId, messageId);
+        } on Object {
+          // The explicit local export already completed.
+        }
+      }
+    } on Object {
+      if (active()) {
+        setState(() => _error = 'Die Datei konnte nicht gesichert werden.');
+      }
+    } finally {
+      await stage?.discard();
+      if (active()) setState(_clearMedia);
     }
   }
 
@@ -456,7 +513,7 @@ class _ConversationState extends State<_Conversation> {
   void dispose() {
     _draft.dispose();
     _typingExpiry?.cancel();
-    _clearPhoto();
+    _clearMedia();
     unawaited(_sessionUpdates.cancel());
     unawaited(_updates.cancel());
     if (_opened) unawaited(_finish());
@@ -515,7 +572,7 @@ class _ConversationState extends State<_Conversation> {
                                   children: [
                                     if (message.hasPhoto &&
                                         !widget.chat.protected)
-                                      if (_photoMessageId == message.id &&
+                                      if (_mediaMessageId == message.id &&
                                           _photo != null) ...[
                                         RawImage(
                                           image: _photo,
@@ -524,23 +581,38 @@ class _ConversationState extends State<_Conversation> {
                                         ),
                                         TextButton(
                                           onPressed: () =>
-                                              setState(_clearPhoto),
+                                              setState(_clearMedia),
                                           child: const Text('Foto schließen'),
                                         ),
                                       ] else
                                         TextButton.icon(
-                                          onPressed: _photoLoading
+                                          onPressed: _mediaLoading
                                               ? null
                                               : () => _showPhoto(message.id),
                                           icon:
-                                              _photoLoading &&
-                                                  _photoMessageId == message.id
+                                              _mediaLoading &&
+                                                  _mediaMessageId == message.id
                                               ? const CupertinoActivityIndicator()
                                               : const Icon(
                                                   CupertinoIcons.photo,
                                                 ),
                                           label: const Text('Foto anzeigen'),
                                         ),
+                                    if (message.documentName case final name?
+                                        when !widget.chat.protected)
+                                      TextButton.icon(
+                                        onPressed: _mediaLoading
+                                            ? null
+                                            : () => _exportDocument(message.id),
+                                        icon:
+                                            _mediaLoading &&
+                                                _mediaMessageId == message.id
+                                            ? const CupertinoActivityIndicator()
+                                            : const Icon(CupertinoIcons.doc),
+                                        label: Text(
+                                          'In Dateien sichern · $name',
+                                        ),
+                                      ),
                                     if (message.text.isNotEmpty)
                                       Text(message.text),
                                   ],
