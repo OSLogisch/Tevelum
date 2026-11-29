@@ -38,6 +38,8 @@ void main() {
       text: 'Ein Foto',
       outgoing: false,
       hasPhoto: true,
+      documentName: null,
+      replyTo: null,
     ));
   });
 

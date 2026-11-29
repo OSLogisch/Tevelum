@@ -3,10 +3,14 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../../adapters/platform/document_sources.dart';
 import '../../adapters/telegram/tdlib_client.dart';
 import '../../adapters/telegram/tdlib_text_chats.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../adapters/telegram/telegram_document_outbox.dart';
+import '../../services/telegram_restore_export_stage.dart';
 import '../../services/telegram_workspace.dart';
 
 Future<void> showTelegramChats(
@@ -91,7 +95,11 @@ class _ChatListState extends State<_ChatList> {
                   ),
                   for (final chat in chats)
                     ListTile(
-                      leading: const Icon(CupertinoIcons.chat_bubble),
+                      leading: Icon(
+                        chat.forum
+                            ? CupertinoIcons.chat_bubble_2
+                            : CupertinoIcons.chat_bubble,
+                      ),
                       title: Text(chat.title),
                       subtitle: chat.unread > 0
                           ? Text('${chat.unread} ungelesen')
@@ -100,12 +108,19 @@ class _ChatListState extends State<_ChatList> {
                       onTap: () async {
                         await Navigator.of(context).push<void>(
                           CupertinoPageRoute<void>(
-                            builder: (context) => _Conversation(
-                              widget.workspace,
-                              widget.service,
-                              widget.authorization,
-                              chat,
-                            ),
+                            builder: (context) => chat.forum
+                                ? _ForumTopics(
+                                    widget.workspace,
+                                    widget.service,
+                                    widget.authorization,
+                                    chat,
+                                  )
+                                : _Conversation(
+                                    widget.workspace,
+                                    widget.service,
+                                    widget.authorization,
+                                    chat,
+                                  ),
                           ),
                         );
                         if (mounted) await _refresh();
@@ -121,8 +136,8 @@ class _ChatListState extends State<_ChatList> {
   );
 }
 
-class _Conversation extends StatefulWidget {
-  const _Conversation(
+class _ForumTopics extends StatefulWidget {
+  const _ForumTopics(
     this.workspace,
     this.service,
     this.authorization,
@@ -135,19 +150,121 @@ class _Conversation extends StatefulWidget {
   final TelegramTextChat chat;
 
   @override
+  State<_ForumTopics> createState() => _ForumTopicsState();
+}
+
+class _ForumTopicsState extends State<_ForumTopics> {
+  late Future<List<TelegramChatTopic>> _topics = _load();
+
+  Future<List<TelegramChatTopic>> _load() =>
+      widget.service.forumTopics(widget.chat.id);
+
+  void _refresh() => setState(() => _topics = _load());
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(widget.chat.title)),
+    body: StreamBuilder<TelegramAuthState>(
+      stream: widget.workspace.auth.states,
+      builder: (context, _) {
+        if (!identical(
+          widget.workspace.auth.readyAuthorization,
+          widget.authorization,
+        )) {
+          return const Center(
+            child: Text('Deine Telegram-Sitzung ist beendet.'),
+          );
+        }
+        return FutureBuilder<List<TelegramChatTopic>>(
+          future: _topics,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const Center(child: CupertinoActivityIndicator());
+            }
+            if (snapshot.hasError) {
+              return Center(
+                child: OutlinedButton(
+                  onPressed: _refresh,
+                  child: const Text('Themen erneut laden'),
+                ),
+              );
+            }
+            final topics = snapshot.data ?? [];
+            if (topics.isEmpty) {
+              return const Center(child: Text('Keine Themen verfügbar.'));
+            }
+            return ListView(
+              children: [
+                for (final topic in topics)
+                  ListTile(
+                    leading: Icon(
+                      topic.closed
+                          ? CupertinoIcons.lock
+                          : CupertinoIcons.number,
+                    ),
+                    title: Text(topic.title),
+                    subtitle: topic.unread == 0
+                        ? null
+                        : Text('${topic.unread} ungelesen'),
+                    trailing: const Icon(CupertinoIcons.chevron_forward),
+                    onTap: () async {
+                      await Navigator.of(context).push<void>(
+                        CupertinoPageRoute<void>(
+                          builder: (context) => _Conversation(
+                            widget.workspace,
+                            widget.service.forTopic(topic),
+                            widget.authorization,
+                            widget.chat,
+                            topic: topic,
+                          ),
+                        ),
+                      );
+                      if (mounted) _refresh();
+                    },
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    ),
+  );
+}
+
+class _Conversation extends StatefulWidget {
+  const _Conversation(
+    this.workspace,
+    this.service,
+    this.authorization,
+    this.chat, {
+    this.topic,
+  });
+
+  final TelegramWorkspace workspace;
+  final TdlibTextChats service;
+  final Object? authorization;
+  final TelegramTextChat chat;
+  final TelegramChatTopic? topic;
+
+  @override
   State<_Conversation> createState() => _ConversationState();
 }
 
+enum _MessageAction { reply, markRead, edit, delete }
+
 class _ConversationState extends State<_Conversation> {
   final _draft = TextEditingController();
+  final _composerFocus = FocusNode();
+  int? _replyTo;
   final _messageList = <TelegramChatMessage>[];
   final _historyUpdates = <TdlibJson>[];
   late final StreamSubscription<TdlibJson> _updates;
   late final StreamSubscription<TelegramAuthState> _sessionUpdates;
   ui.Image? _photo;
-  int? _photoMessageId;
-  bool _photoLoading = false;
-  int _photoRequest = 0;
+  TelegramRestoreExportStage? _documentStage;
+  int? _mediaMessageId;
+  bool _mediaLoading = false;
+  int _mediaRequest = 0;
   Timer? _typingExpiry;
   DateTime? _lastTyping;
   bool _opened = false;
@@ -156,8 +273,10 @@ class _ConversationState extends State<_Conversation> {
   bool _sending = false;
   bool _historyFailed = false;
   String? _error;
+  String? _documentStatus;
 
   int get _chatId => widget.chat.id;
+  bool get _readOnly => widget.topic?.closed == true;
 
   @override
   void initState() {
@@ -169,7 +288,7 @@ class _ConversationState extends State<_Conversation> {
             widget.workspace.auth.readyAuthorization,
             widget.authorization,
           )) {
-        setState(_clearPhoto);
+        setState(_clearMedia);
       }
     });
     unawaited(_open());
@@ -235,13 +354,13 @@ class _ConversationState extends State<_Conversation> {
         : update['chat_id'];
     if (chatId != _chatId) return;
     final ids = update['message_ids'];
-    if (_photoMessageId case final id?) {
+    if (_mediaMessageId case final id?) {
       switch (update['@type']) {
         case 'updateDeleteMessages' when ids is List && ids.contains(id):
         case 'updateMessageContent' when update['message_id'] == id:
         case 'updateChatHasProtectedContent'
             when update['has_protected_content'] == true:
-          setState(_clearPhoto);
+          setState(_clearMedia);
       }
     }
     if (_loading && update['@type'] != 'updateChatAction') {
@@ -251,7 +370,7 @@ class _ConversationState extends State<_Conversation> {
     switch (update['@type']) {
       case 'updateNewMessage':
       case 'updateMessageSendSucceeded':
-        final message = TdlibTextChats.readMessage(rawMessage);
+        final message = widget.service.decodeMessage(rawMessage);
         if (message == null) return;
         setState(() {
           _messageList.removeWhere(
@@ -269,9 +388,10 @@ class _ConversationState extends State<_Conversation> {
         });
       case 'updateDeleteMessages':
         if (ids is List && update['from_cache'] != true) {
-          setState(
-            () => _messageList.removeWhere((item) => ids.contains(item.id)),
-          );
+          setState(() {
+            _messageList.removeWhere((item) => ids.contains(item.id));
+            if (ids.contains(_replyTo)) _replyTo = null;
+          });
         }
       case 'updateMessageContent':
         final index = _messageList.indexWhere(
@@ -279,9 +399,21 @@ class _ConversationState extends State<_Conversation> {
         );
         if (index < 0) return;
         final previous = _messageList[index];
-        final edited = TdlibTextChats.readMessage({
+        final edited = widget.service.decodeMessage({
           'id': previous.id,
           'is_outgoing': previous.outgoing,
+          'chat_id': _chatId,
+          if (widget.topic case final topic?)
+            'topic_id': {
+              '@type': 'messageTopicForum',
+              'forum_topic_id': topic.id,
+            },
+          if (previous.replyTo case final reply?)
+            'reply_to': {
+              '@type': 'messageReplyToMessage',
+              'chat_id': _chatId,
+              'message_id': reply,
+            },
           'content': update['new_content'],
         });
         setState(() {
@@ -337,11 +469,18 @@ class _ConversationState extends State<_Conversation> {
       _error = null;
     });
     try {
-      await widget.service.send(_chatId, text);
-      if (mounted) _draft.clear();
+      await widget.service.send(_chatId, text, replyTo: _replyTo);
+      if (mounted) {
+        _draft.clear();
+        _replyTo = null;
+      }
     } on Object {
       if (mounted) {
-        setState(() => _error = 'Telegram hat die Nachricht nicht bestätigt.');
+        setState(() {
+          _error =
+              'Telegram hat den Versand nicht bestätigt. '
+              'Prüfe den Chat vor dem erneuten Senden.';
+        });
       }
     } finally {
       _lastTyping = null;
@@ -350,27 +489,105 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  void _clearPhoto() {
-    if (_photoLoading) unawaited(widget.service.cancelPhotoPreview());
-    _photoRequest++;
+  Future<void> _pickDocument() async {
+    if (_sending || _readOnly) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+      _documentStatus = null;
+    });
+    const picker = NativeDocumentSources();
+    List<DocumentSource> sources = const [];
+    try {
+      sources = await picker.pick(multiple: false);
+      if (!mounted || sources.length != 1) return;
+      final source = sources.single;
+      final confirm = await showCupertinoDialog<bool>(
+        context: context,
+        builder: (dialog) => CupertinoAlertDialog(
+          title: const Text('Datei an Telegram senden?'),
+          content: Text(
+            source.name,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('Abbrechen'),
+            ),
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Senden'),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true || !mounted) return;
+      final result = await widget.service.sendDocument(
+        _chatId,
+        source,
+        isActive: () => mounted,
+        availableBytes: picker.availableCacheBytes,
+      );
+      if (mounted) {
+        setState(() {
+          _documentStatus = switch (result) {
+            TelegramDocumentSendResult.pending =>
+              'Datei an Telegram übergeben.',
+            TelegramDocumentSendResult.delivered => 'Datei gesendet.',
+            TelegramDocumentSendResult.uncertain =>
+              'Telegram hat den Versand noch nicht bestätigt. Prüfe den Chat.',
+          };
+        });
+      }
+    } on TelegramDocumentSendPending {
+      if (mounted) {
+        setState(() {
+          _error = 'Der Status eines früheren Dateiversands ist noch offen.';
+        });
+      }
+    } on Object {
+      if (mounted) {
+        setState(() => _error = 'Die Datei konnte nicht gesendet werden.');
+      }
+    } finally {
+      for (final source in sources) {
+        try {
+          await source.close();
+        } on Object {
+          // The provider may already have invalidated its selection.
+        }
+      }
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  void _clearMedia() {
+    if (_mediaLoading) unawaited(widget.service.cancelMediaDownload());
+    if (_documentStage case final stage?) {
+      _documentStage = null;
+      unawaited(stage.discard());
+    }
+    _mediaRequest++;
     _photo?.dispose();
     _photo = null;
-    _photoLoading = false;
-    _photoMessageId = null;
+    _mediaLoading = false;
+    _mediaMessageId = null;
   }
 
   Future<void> _showPhoto(int messageId) async {
-    if (_photoLoading) return;
+    if (_mediaLoading) return;
     setState(() {
-      _clearPhoto();
-      _photoLoading = true;
-      _photoMessageId = messageId;
+      _clearMedia();
+      _mediaLoading = true;
+      _mediaMessageId = messageId;
       _error = null;
     });
-    final request = _photoRequest;
+    final request = _mediaRequest;
     bool active() =>
         mounted &&
-        _photoRequest == request &&
+        _mediaRequest == request &&
         identical(
           widget.workspace.auth.readyAuthorization,
           widget.authorization,
@@ -407,7 +624,7 @@ class _ConversationState extends State<_Conversation> {
             }
             setState(() {
               _photo = frame.image;
-              _photoLoading = false;
+              _mediaLoading = false;
             });
           } finally {
             codec.dispose();
@@ -418,16 +635,180 @@ class _ConversationState extends State<_Conversation> {
       } finally {
         buffer.dispose();
       }
-      if (active()) await widget.service.photoOpened(_chatId, messageId);
+      if (active()) await widget.service.mediaOpened(_chatId, messageId);
     } on Object {
       if (active()) {
         setState(() {
           if (_photo == null) {
-            _clearPhoto();
+            _clearMedia();
             _error = 'Das Foto kann gerade nicht angezeigt werden.';
           }
         });
       }
+    }
+  }
+
+  Future<void> _exportDocument(int messageId) async {
+    if (_mediaLoading) return;
+    setState(() {
+      _clearMedia();
+      _mediaLoading = true;
+      _mediaMessageId = messageId;
+      _error = null;
+    });
+    final request = _mediaRequest;
+    bool active() =>
+        mounted &&
+        _mediaRequest == request &&
+        identical(
+          widget.workspace.auth.readyAuthorization,
+          widget.authorization,
+        );
+    TelegramRestoreExportStage? stage;
+    try {
+      final cache = await getApplicationCacheDirectory();
+      stage = await TelegramRestoreExportStage.create(cache);
+      if (!active()) return;
+      _documentStage = stage;
+      const provider = NativeDocumentSources();
+      final file = await widget.service.stageDocument(
+        _chatId,
+        messageId,
+        stage.directory,
+        isActive: active,
+        availableBytes: provider.availableCacheBytes,
+      );
+      if (!active()) return;
+      final exported = await provider.export([file.path]);
+      if (exported && active()) {
+        try {
+          await widget.service.mediaOpened(_chatId, messageId);
+        } on Object {
+          // The explicit local export already completed.
+        }
+      }
+    } on Object {
+      if (active()) {
+        setState(() => _error = 'Die Datei konnte nicht gesichert werden.');
+      }
+    } finally {
+      await stage?.discard();
+      if (active()) setState(_clearMedia);
+    }
+  }
+
+  String _replyLabel(int id) {
+    for (final message in _messageList) {
+      if (message.id != id) continue;
+      if (message.text.isNotEmpty) return message.text;
+      if (message.documentName case final name?) return name;
+      if (message.hasPhoto) return 'Foto';
+    }
+    return 'Nachricht';
+  }
+
+  void _messageAction(_MessageAction action, TelegramChatMessage message) {
+    switch (action) {
+      case _MessageAction.reply:
+        setState(() => _replyTo = message.id);
+        _composerFocus.requestFocus();
+      case _MessageAction.markRead:
+        unawaited(_markRead(message));
+      case _MessageAction.edit:
+        unawaited(_edit(message));
+      case _MessageAction.delete:
+        unawaited(_delete(message));
+    }
+  }
+
+  Future<void> _edit(TelegramChatMessage message) async {
+    var draft = message.text;
+    final text = await showDialog<String>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Nachricht bearbeiten'),
+          content: TextFormField(
+            autofocus: true,
+            initialValue: draft,
+            minLines: 1,
+            maxLines: 4,
+            maxLength: 4096,
+            onChanged: (value) => setDialogState(() => draft = value),
+            decoration: const InputDecoration(labelText: 'Nachricht'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: draft.trim().isEmpty || draft.trim() == message.text
+                  ? null
+                  : () => Navigator.pop(dialog, draft.trim()),
+              child: const Text('Speichern'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (text == null || !mounted) return;
+    await _mutateMessage(() async {
+      final changed = await widget.service.editText(_chatId, message.id, text);
+      if (!mounted) return;
+      final index = _messageList.indexWhere((item) => item.id == message.id);
+      if (index >= 0) setState(() => _messageList[index] = changed);
+    }, 'Die Nachricht konnte nicht bearbeitet werden.');
+  }
+
+  Future<void> _delete(TelegramChatMessage message) async {
+    final confirmed = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (dialog) => CupertinoAlertDialog(
+        title: const Text('Für mich löschen?'),
+        content: const Text(
+          'Andere Chatmitglieder sehen die Nachricht weiterhin.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Abbrechen'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Löschen'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _mutateMessage(() async {
+      await widget.service.deleteForSelf(_chatId, message.id);
+      if (!mounted) return;
+      setState(() {
+        _messageList.removeWhere((item) => item.id == message.id);
+        if (_replyTo == message.id) _replyTo = null;
+        if (_mediaMessageId == message.id) _clearMedia();
+      });
+    }, 'Die Nachricht konnte nicht gelöscht werden.');
+  }
+
+  Future<void> _mutateMessage(
+    Future<void> Function() action,
+    String error,
+  ) async {
+    if (_sending) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      await action();
+    } on Object {
+      if (mounted) setState(() => _error = error);
+    } finally {
+      if (mounted) setState(() => _sending = false);
     }
   }
 
@@ -455,8 +836,9 @@ class _ConversationState extends State<_Conversation> {
   @override
   void dispose() {
     _draft.dispose();
+    _composerFocus.dispose();
     _typingExpiry?.cancel();
-    _clearPhoto();
+    _clearMedia();
     unawaited(_sessionUpdates.cancel());
     unawaited(_updates.cancel());
     if (_opened) unawaited(_finish());
@@ -465,7 +847,7 @@ class _ConversationState extends State<_Conversation> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(widget.chat.title)),
+    appBar: AppBar(title: Text(widget.topic?.title ?? widget.chat.title)),
     body: StreamBuilder<TelegramAuthState>(
       stream: widget.workspace.auth.states,
       builder: (context, _) {
@@ -513,9 +895,18 @@ class _ConversationState extends State<_Conversation> {
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
+                                    if (message.replyTo case final reply?)
+                                      Text(
+                                        _replyLabel(reply),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.labelSmall,
+                                      ),
                                     if (message.hasPhoto &&
                                         !widget.chat.protected)
-                                      if (_photoMessageId == message.id &&
+                                      if (_mediaMessageId == message.id &&
                                           _photo != null) ...[
                                         RawImage(
                                           image: _photo,
@@ -524,34 +915,75 @@ class _ConversationState extends State<_Conversation> {
                                         ),
                                         TextButton(
                                           onPressed: () =>
-                                              setState(_clearPhoto),
+                                              setState(_clearMedia),
                                           child: const Text('Foto schließen'),
                                         ),
                                       ] else
                                         TextButton.icon(
-                                          onPressed: _photoLoading
+                                          onPressed: _mediaLoading
                                               ? null
                                               : () => _showPhoto(message.id),
                                           icon:
-                                              _photoLoading &&
-                                                  _photoMessageId == message.id
+                                              _mediaLoading &&
+                                                  _mediaMessageId == message.id
                                               ? const CupertinoActivityIndicator()
                                               : const Icon(
                                                   CupertinoIcons.photo,
                                                 ),
                                           label: const Text('Foto anzeigen'),
                                         ),
+                                    if (message.documentName case final name?
+                                        when !widget.chat.protected)
+                                      TextButton.icon(
+                                        onPressed: _mediaLoading
+                                            ? null
+                                            : () => _exportDocument(message.id),
+                                        icon:
+                                            _mediaLoading &&
+                                                _mediaMessageId == message.id
+                                            ? const CupertinoActivityIndicator()
+                                            : const Icon(CupertinoIcons.doc),
+                                        label: Text(
+                                          'In Dateien sichern · $name',
+                                        ),
+                                      ),
                                     if (message.text.isNotEmpty)
                                       Text(message.text),
                                   ],
                                 ),
                               ),
-                              if (!message.outgoing)
-                                IconButton(
-                                  tooltip: 'Bis hier als gelesen markieren',
-                                  onPressed: () => _markRead(message),
-                                  icon: const Icon(CupertinoIcons.check_mark),
-                                ),
+                              PopupMenuButton<_MessageAction>(
+                                tooltip: 'Nachrichtenaktionen',
+                                enabled: !_sending,
+                                icon: const Icon(CupertinoIcons.ellipsis),
+                                onSelected: (action) =>
+                                    _messageAction(action, message),
+                                itemBuilder: (context) => [
+                                  if (!_readOnly)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.reply,
+                                      child: Text('Antworten'),
+                                    ),
+                                  if (!message.outgoing)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.markRead,
+                                      child: Text(
+                                        'Bis hier als gelesen markieren',
+                                      ),
+                                    ),
+                                  if (message.outgoing &&
+                                      !message.hasPhoto &&
+                                      message.documentName == null)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.edit,
+                                      child: Text('Bearbeiten'),
+                                    ),
+                                  const PopupMenuItem(
+                                    value: _MessageAction.delete,
+                                    child: Text('Für mich löschen'),
+                                  ),
+                                ],
+                              ),
                             ],
                           ),
                         ),
@@ -567,14 +999,47 @@ class _ConversationState extends State<_Conversation> {
                 ),
               if (_error case final error?)
                 Semantics(liveRegion: true, child: Text(error)),
-              if (_opened)
+              if (_documentStatus case final status?)
+                Semantics(liveRegion: true, child: Text(status)),
+              if (_readOnly)
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('Das Thema ist geschlossen.'),
+                ),
+              if (_replyTo case final reply?)
+                ListTile(
+                  dense: true,
+                  title: const Text('Antwort auf'),
+                  subtitle: Text(
+                    _replyLabel(reply),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    tooltip: 'Antwort verwerfen',
+                    onPressed: _sending
+                        ? null
+                        : () => setState(() => _replyTo = null),
+                    icon: const Icon(CupertinoIcons.xmark),
+                  ),
+                ),
+              if (_opened && !_readOnly)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
                   child: Row(
                     children: [
+                      if (widget.service.canSendDocuments)
+                        IconButton(
+                          tooltip: 'Datei auswählen',
+                          onPressed: _sending || _replyTo != null
+                              ? null
+                              : _pickDocument,
+                          icon: const Icon(CupertinoIcons.paperclip),
+                        ),
                       Expanded(
                         child: TextField(
                           controller: _draft,
+                          focusNode: _composerFocus,
                           enabled: !_sending,
                           minLines: 1,
                           maxLines: 4,
