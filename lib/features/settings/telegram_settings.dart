@@ -123,10 +123,15 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
-    final isIOS = Theme.of(context).platform == TargetPlatform.iOS;
+    final theme = Theme.of(context);
+    final isIOS = theme.platform == TargetPlatform.iOS;
     if (workspace == null || !workspace.liveApproved) {
-      return ListTile(
-        leading: const Icon(Icons.link_off),
+      final status = ListTile(
+        contentPadding: isIOS ? const EdgeInsets.all(16) : null,
+        leading: Icon(
+          Icons.link_off,
+          color: isIOS ? theme.colorScheme.primary : null,
+        ),
         title: const Text('Telegram-Verbindung'),
         subtitle: Text(
           workspace == null
@@ -137,6 +142,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               : 'Telegram ist für diesen Build gesperrt.',
         ),
       );
+      return isIOS ? Card(child: status) : status;
     }
     final auth = workspace.auth;
     return StreamBuilder<TelegramAuthState>(
@@ -159,30 +165,72 @@ class _TelegramSettingsState extends State<TelegramSettings> {
           });
         }
 
-        return Column(
+        final colors = theme.colorScheme;
+        final title = Text(
+          'Telegram-Verbindung',
+          style: theme.textTheme.titleLarge,
+        );
+        final connection = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              'Telegram-Verbindung',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
+            if (isIOS)
+              Row(
+                children: [
+                  Icon(Icons.send_rounded, color: colors.primary),
+                  const SizedBox(width: 12),
+                  Expanded(child: title),
+                ],
+              )
+            else
+              title,
             const SizedBox(height: 8),
             const Text(
               'Tevelum ist unabhängig und verbindet dein Gerät über die Telegram-API.',
             ),
             const SizedBox(height: 16),
-            if (_error case final error?) Text(error),
+            if (_error case final error?)
+              Semantics(
+                liveRegion: true,
+                child: Text(error, style: TextStyle(color: colors.error)),
+              ),
             if (problem != null)
-              Semantics(liveRegion: true, child: Text(problem)),
+              Semantics(
+                liveRegion: true,
+                child: Text(problem, style: TextStyle(color: colors.error)),
+              ),
             if (_working) const LinearProgressIndicator(),
             if (step == TelegramAuthStep.opening ||
                 step == TelegramAuthStep.closing ||
                 step == TelegramAuthStep.loggingOut)
               const LinearProgressIndicator()
             else if (step == TelegramAuthStep.ready) ...[
-              Text(
-                'Konto ${state.accountId ?? ''} · ${state.onlineReady ? 'Online' : 'Offline'}',
-              ),
+              if (isIOS)
+                Row(
+                  children: [
+                    Icon(
+                      state.onlineReady
+                          ? Icons.check_circle_outline
+                          : Icons.cloud_off_outlined,
+                      color: colors.primary,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        state.onlineReady ? 'Verbunden' : 'Offline',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Text(
+                  'Konto ${state.accountId ?? ''} · ${state.onlineReady ? 'Online' : 'Offline'}',
+                ),
+              if (isIOS && state.onlineReady) ...[
+                const SizedBox(height: 16),
+                Text('Dateiablage', style: theme.textTheme.titleMedium),
+              ],
               if (state.onlineReady)
                 OutlinedButton(
                   onPressed: _working ? null : () => _selectGroup(workspace),
@@ -279,7 +327,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 autocorrect: false,
                 decoration: const InputDecoration(labelText: 'API-Hash'),
               ),
-              SwitchListTile(
+              SwitchListTile.adaptive(
                 value: _autoOpen,
                 onChanged: _working
                     ? null
@@ -308,7 +356,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             ],
             if (_configured) ...[
               const SizedBox(height: 12),
-              SwitchListTile(
+              if (isIOS) ...[
+                const Divider(),
+                const SizedBox(height: 8),
+                Text('Sitzung', style: theme.textTheme.titleMedium),
+              ],
+              SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
                 value: _autoOpen,
                 onChanged: _working
@@ -345,6 +398,18 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                   label: const Text('Gespeicherten Telegram-Katalog öffnen'),
                 ),
           ],
+        );
+        if (!isIOS) return connection;
+        return Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: InputDecorationTheme(
+              data: theme.inputDecorationTheme.copyWith(
+                fillColor: colors.surfaceContainerLow,
+              ),
+              child: connection,
+            ),
+          ),
         );
       },
     );

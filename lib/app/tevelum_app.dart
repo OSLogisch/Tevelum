@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_setup_dialog.dart';
+import '../features/messaging/telegram_chats.dart';
 import '../features/settings/telegram_settings.dart';
 import '../features/transfers/transfer_list.dart';
 import '../services/local_vault.dart';
@@ -198,105 +199,143 @@ class _WorkspaceState extends State<_Workspace> {
       final compact = constraints.maxWidth < 720;
       final ios = Theme.of(context).platform == TargetPlatform.iOS;
       final colorScheme = Theme.of(context).colorScheme;
-      final onboarding = ios && _section == _Section.files && !_hasVault;
-      final content = SafeArea(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: ListView(
-              padding: const EdgeInsets.all(24),
-              children: [
-                if (!onboarding) ...[
-                  Text(
-                    ios ? _section.iosLabel : _section.label,
-                    style: ios
-                        ? Theme.of(context).textTheme.headlineMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.8,
-                          )
-                        : Theme.of(context).textTheme.headlineSmall,
-                  ),
-                  const SizedBox(height: 16),
-                ],
-                ...switch (_section) {
-                  _Section.files => [
-                    if (_hasVault && widget.vault != null)
-                      LocalCatalogView(
-                        vault: widget.vault!,
-                        telegram: widget.telegram,
-                      )
-                    else if (ios)
-                      _VaultWelcome(
-                        create: widget.vault == null
-                            ? null
-                            : () => _setup(VaultSetupMode.create),
-                        recover: widget.vault == null
-                            ? null
-                            : () => _setup(VaultSetupMode.recover),
-                      )
-                    else ...[
-                      const Padding(
-                        padding: EdgeInsets.only(bottom: 8),
-                        child: Text(_telegramNotice),
-                      ),
-                      ListTile(
-                        leading: const Icon(Icons.lock_outline),
-                        title: const Text('Lokalen Tresor erstellen'),
-                        onTap: widget.vault == null
-                            ? null
-                            : () => _setup(VaultSetupMode.create),
-                      ),
-                      ListTile(
-                        leading: const Icon(Icons.restore),
-                        title: const Text('Tresor wiederherstellen'),
-                        onTap: widget.vault == null
-                            ? null
-                            : () => _setup(VaultSetupMode.recover),
-                      ),
-                    ],
-                    if (!ios || !_hasVault)
-                      ListTile(
-                        leading: Icon(ios ? Icons.link_rounded : Icons.link),
-                        title: const Text('Telegram verbinden'),
-                        trailing: ios
-                            ? const Icon(Icons.chevron_right_rounded, size: 16)
-                            : null,
-                        onTap: () => _select(_Section.settings.index),
-                      ),
-                  ],
-                  _Section.transfers => [
-                    if (ios)
-                      const Card(
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 18,
+      final workspace = widget.telegram;
+      Widget pane(_Section section) {
+        final onboarding = ios && section == _Section.files && !_hasVault;
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: ListView(
+                key: PageStorageKey(section),
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.fromLTRB(24, 26, 24, 24),
+                children: [
+                  if (!onboarding) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              ios ? section.iosLabel : section.label,
+                              style: ios
+                                  ? Theme.of(
+                                      context,
+                                    ).textTheme.headlineLarge?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -1.15,
+                                    )
+                                  : Theme.of(context).textTheme.headlineSmall,
+                            ),
                           ),
-                          child: TransferList(),
                         ),
-                      )
-                    else
-                      const TransferList(),
-                  ],
-                  _Section.settings => [
-                    TelegramSettings(
-                      workspace: widget.telegram,
-                      vault: widget.vault,
+                        if (ios &&
+                            section == _Section.files &&
+                            workspace != null &&
+                            workspace.liveApproved)
+                          IconButton.filledTonal(
+                            tooltip: 'Telegram-Nachrichten',
+                            icon: const Icon(Icons.chat_bubble_outline_rounded),
+                            onPressed: () {
+                              if (workspace.textChats == null) {
+                                _select(_Section.settings.index);
+                                return;
+                              }
+                              unawaited(showTelegramChats(context, workspace));
+                            },
+                          ),
+                      ],
                     ),
-                    const AboutListTile(
-                      icon: Icon(Icons.info_outline),
-                      applicationName: 'Tevelum',
-                      aboutBoxChildren: [Text(_telegramNotice)],
-                      child: Text('Über Tevelum'),
-                    ),
+                    const SizedBox(height: 16),
                   ],
-                },
-              ],
+                  ...switch (section) {
+                    _Section.files => [
+                      if (_hasVault && widget.vault != null)
+                        LocalCatalogView(
+                          vault: widget.vault!,
+                          telegram: widget.telegram,
+                        )
+                      else if (ios)
+                        _VaultWelcome(
+                          create: widget.vault == null
+                              ? null
+                              : () => _setup(VaultSetupMode.create),
+                          recover: widget.vault == null
+                              ? null
+                              : () => _setup(VaultSetupMode.recover),
+                        )
+                      else ...[
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 8),
+                          child: Text(_telegramNotice),
+                        ),
+                        ListTile(
+                          leading: const Icon(Icons.lock_outline),
+                          title: const Text('Lokalen Tresor erstellen'),
+                          onTap: widget.vault == null
+                              ? null
+                              : () => _setup(VaultSetupMode.create),
+                        ),
+                        ListTile(
+                          leading: const Icon(Icons.restore),
+                          title: const Text('Tresor wiederherstellen'),
+                          onTap: widget.vault == null
+                              ? null
+                              : () => _setup(VaultSetupMode.recover),
+                        ),
+                      ],
+                      if (!ios || !_hasVault)
+                        ListTile(
+                          leading: Icon(ios ? Icons.link_rounded : Icons.link),
+                          title: const Text('Telegram verbinden'),
+                          trailing: ios
+                              ? const Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 16,
+                                )
+                              : null,
+                          onTap: () => _select(_Section.settings.index),
+                        ),
+                    ],
+                    _Section.transfers => [const TransferList()],
+                    _Section.settings => [
+                      TelegramSettings(
+                        workspace: widget.telegram,
+                        vault: widget.vault,
+                      ),
+                      const SizedBox(height: 12),
+                      if (ios)
+                        const Card(child: _AboutTevelum())
+                      else
+                        const _AboutTevelum(),
+                    ],
+                  },
+                ],
+              ),
             ),
           ),
-        ),
-      );
+        );
+      }
+
+      final content = ios
+          ? IndexedStack(
+              index: _section.index,
+              sizing: StackFit.expand,
+              children: [
+                for (final section in _Section.values)
+                  ExcludeFocus(
+                    excluding: section != _section,
+                    child: TickerMode(
+                      enabled: section == _section,
+                      child: pane(section),
+                    ),
+                  ),
+              ],
+            )
+          : pane(_section);
 
       final scaffold = Scaffold(
         appBar: ios ? null : AppBar(title: const Text('Tevelum')),
@@ -365,6 +404,18 @@ class _WorkspaceState extends State<_Workspace> {
         child: scaffold,
       );
     },
+  );
+}
+
+class _AboutTevelum extends StatelessWidget {
+  const _AboutTevelum();
+
+  @override
+  Widget build(BuildContext context) => const AboutListTile(
+    icon: Icon(Icons.info_outline),
+    applicationName: 'Tevelum',
+    aboutBoxChildren: [Text(_telegramNotice)],
+    child: Text('Über Tevelum'),
   );
 }
 

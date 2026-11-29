@@ -23,6 +23,9 @@ class TransferList extends StatelessWidget {
                 )
                 .take(1)
                 .toList();
+      if (kind == null && Theme.of(context).platform == TargetPlatform.iOS) {
+        return _iosActivity(context, entries);
+      }
       if (entries.isEmpty && kind != null) return const SizedBox.shrink();
       if (entries.isEmpty) return const Text('Keine Übertragungen');
       return Column(
@@ -48,6 +51,112 @@ class TransferList extends StatelessWidget {
       );
     },
   );
+
+  Widget _iosActivity(BuildContext context, List<TransferEntry> entries) {
+    final theme = Theme.of(context);
+    if (entries.isEmpty) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            children: [
+              Icon(
+                Icons.swap_vert_rounded,
+                color: theme.colorScheme.primary,
+                size: 36,
+              ),
+              const SizedBox(height: 12),
+              Text('Keine Übertragungen', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 4),
+              const Text(
+                'Dateiaktionen erscheinen hier, sobald du sie startest.',
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final open = <TransferEntry>[];
+    final history = <TransferEntry>[];
+    for (final entry in entries) {
+      switch (entry.phase) {
+        case TransferPhase.done:
+        case TransferPhase.failed:
+        case TransferPhase.cancelled:
+          history.add(entry);
+        default:
+          open.add(entry);
+      }
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (open.isNotEmpty) _activityGroup(context, 'Laufend und offen', open),
+        if (open.isNotEmpty && history.isNotEmpty) const SizedBox(height: 24),
+        if (history.isNotEmpty) _activityGroup(context, 'Verlauf', history),
+      ],
+    );
+  }
+
+  Widget _activityGroup(
+    BuildContext context,
+    String title,
+    List<TransferEntry> entries,
+  ) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(title, style: theme.textTheme.titleMedium),
+        ),
+        Card(
+          child: Column(
+            children: [
+              for (final (index, entry) in entries.indexed) ...[
+                if (index > 0) const Divider(height: 1, indent: 64),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  leading: Icon(
+                    _icon(entry.phase),
+                    color: entry.phase == TransferPhase.failed
+                        ? colors.error
+                        : colors.primary,
+                  ),
+                  title: Text(_title(entry.kind)),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(_description(context, entry)),
+                      if (entry.phase.measuresProgress) ...[
+                        const SizedBox(height: 8),
+                        LinearProgressIndicator(
+                          value:
+                              entry.totalBytes == null || entry.totalBytes == 0
+                              ? null
+                              : (entry.bytes / entry.totalBytes!).clamp(
+                                  0.0,
+                                  1.0,
+                                ),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 
   static String _title(TransferKind kind) => switch (kind) {
     TransferKind.telegramUpload => 'Telegram-Upload',
