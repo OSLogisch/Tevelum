@@ -30,6 +30,10 @@ on:
         description: Exact GNU gperf version
         required: true
         type: string
+      include_telegram_test_dc:
+        description: Build a separate SideStore IPA for official Telegram test DCs
+        type: boolean
+        default: false
 
 concurrency:
   group: native-ios-${{ github.ref }}
@@ -113,39 +117,60 @@ jobs:
             --xcode-build "$XCODE_BUILD" --iphoneos-sdk "$IPHONEOS_SDK" \
             --cmake-version "$CMAKE_VERSION" --gperf-version "$GPERF_VERSION"
           (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
-      - name: Build and verify the unsigned device app
+      - name: Build and verify the unsigned device packages
+        env:
+          BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
         run: |
-          flutter build ios --release --no-codesign
-          git diff --exit-code -- pubspec.lock
-          python3 native/ios/build.py --verify-app build/ios/iphoneos/Runner.app
-      - name: Package the unsigned device IPA
-        run: |
-          package=build/tevelum-ios-arm64-unsigned
+          variants=(public)
+          if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
+            variants+=(telegram-test)
+          fi
           native=build/native/ios-arm64
-          mkdir -p "$package"
           staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
           trap 'rm -rf "$staging"' EXIT
-          ditto build/ios/iphoneos/Runner.app "$staging/Runner.app"
-          # Flutter and plugins may ship signed frameworks in a no-codesign app.
-          # SideStore will sign the bundle and all embedded frameworks together.
-          find "$staging/Runner.app" -type d -name _CodeSignature -prune -exec rm -r {} +
-          python3 native/ios/build.py --package-unsigned-ipa "$staging/Runner.app" \
-            --ipa-output "$package/Tevelum.ipa"
-          python3 native/ios/build.py --verify-unsigned-ipa "$package/Tevelum.ipa"
-          cp "$native/toolchain.json" "$package/"
-          cp "$native/SHA256SUMS" "$package/native-SHA256SUMS"
-          ditto "$native/licenses" "$package/licenses"
-          {
-            printf 'git_commit=%s\n' "$(git rev-parse HEAD)"
-            printf 'flutter_revision=%s\n' "$FLUTTER_REVISION"
-            printf 'build_command=flutter build ios --release --no-codesign\n'
-            shasum -a 256 native/sources.lock.json pubspec.lock
-          } > "$package/compile-provenance.txt"
-          (cd "$package" && shasum -a 256 Tevelum.ipa compile-provenance.txt native-SHA256SUMS \
-            toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          for variant in "${variants[@]}"; do
+            args=(--release --no-codesign)
+            package=build/tevelum-ios-arm64-unsigned
+            ipa=Tevelum.ipa
+            if [ "$variant" = telegram-test ]; then
+              args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
+              package=build/tevelum-ios-telegram-test-dc
+              ipa=Tevelum-Telegram-Test.ipa
+            fi
+            flutter build ios "${args[@]}"
+            git diff --exit-code -- pubspec.lock
+            app=build/ios/iphoneos/Runner.app
+            python3 native/ios/build.py --verify-app "$app"
+            mkdir -p "$package" "$staging/$variant"
+            unsigned="$staging/$variant/Runner.app"
+            ditto "$app" "$unsigned"
+            # Flutter may bundle signed frameworks even with --no-codesign.
+            find "$unsigned" -type d -name _CodeSignature -prune -exec rm -r {} +
+            python3 native/ios/build.py --package-unsigned-ipa "$unsigned" \
+              --ipa-output "$package/$ipa"
+            python3 native/ios/build.py --verify-unsigned-ipa "$package/$ipa"
+            cp "$native/toolchain.json" "$package/"
+            cp "$native/SHA256SUMS" "$package/native-SHA256SUMS"
+            ditto "$native/licenses" "$package/licenses"
+            {
+              printf 'git_commit=%s\n' "$(git rev-parse HEAD)"
+              printf 'flutter_revision=%s\n' "$FLUTTER_REVISION"
+              printf 'build_command=flutter build ios %s\n' "${args[*]}"
+              shasum -a 256 native/sources.lock.json pubspec.lock
+            } > "$package/compile-provenance.txt"
+            (cd "$package" && shasum -a 256 "$ipa" compile-provenance.txt native-SHA256SUMS \
+              toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tevelum-ios-arm64-unsigned
           path: build/tevelum-ios-arm64-unsigned/
+          if-no-files-found: error
+          compression-level: 6
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
+        with:
+          name: tevelum-ios-telegram-test-dc
+          path: build/tevelum-ios-telegram-test-dc/
           if-no-files-found: error
           compression-level: 6
