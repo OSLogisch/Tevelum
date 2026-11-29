@@ -8,6 +8,7 @@ import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/app/tevelum_app.dart';
 import 'package:tevelum/features/settings/storage_group_dialog.dart';
 import 'package:tevelum/features/settings/telegram_group_dialog.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -187,6 +188,104 @@ void main() {
   });
 
   tearDown(() => auth.dispose());
+
+  List<bool> presence(_Wire wire) => [
+    for (final request in wire.requests)
+      if (request['@type'] == 'setOption' && request['name'] == 'online')
+        (request['value'] as TdlibJson)['value'] as bool,
+  ];
+
+  test(
+    'app presence is sent only after verified Telegram authorization',
+    () async {
+      auth.setAppForeground(true);
+      await auth.start(fixture.profileId);
+      fixture.wire.auth('WaitPhoneNumber');
+      await fixture.until(TelegramAuthStep.phone);
+      expect(presence(fixture.wire), isEmpty);
+
+      fixture.wire.connection('Ready');
+      fixture.wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      fixture.wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+      expect(presence(fixture.wire), [true]);
+      auth.setAppForeground(true);
+      expect(presence(fixture.wire), [true]);
+
+      await auth.close();
+      expect(presence(fixture.wire), [true, false]);
+      auth.setAppForeground(true);
+      expect(presence(fixture.wire), [true, false]);
+    },
+  );
+
+  test('closing clears presence after an unconfirmed online update', () async {
+    auth.setAppForeground(true);
+    await auth.start(fixture.profileId);
+    fixture.wire.connection('Ready');
+    fixture.wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+    fixture.wire.replies['setOption'] = {'@type': 'error', 'code': 500};
+    fixture.wire.auth('Ready');
+    await fixture.until(TelegramAuthStep.ready);
+    await Future<void>.delayed(Duration.zero);
+    await auth.close();
+    expect(presence(fixture.wire), [true, false]);
+  });
+
+  testWidgets(
+    'the iOS root reports presence for transitions to and from background',
+    (tester) async {
+      final (workspace, wire) = (await tester.runAsync(() async {
+        final wire = _Wire();
+        final workspace = TelegramWorkspace(
+          liveApproved: true,
+          secrets: _Secrets(),
+          directories: _Directories(),
+          createClient: () => TdlibClient(() => wire),
+        );
+        await workspace.configure(
+          apiId: 1,
+          apiHash: '00000000000000000000000000000000',
+          autoOpen: false,
+        );
+        final ready = workspace.auth.states.firstWhere(
+          (state) => state.onlineReady,
+        );
+        wire.connection('Ready');
+        wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+        wire.auth('Ready');
+        await ready.timeout(const Duration(seconds: 2));
+        return (workspace, wire);
+      }))!;
+      try {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpWidget(TevelumApp(telegram: workspace));
+        expect(presence(wire), [true]);
+
+        await tester.tap(find.text('Transfers'));
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        expect(presence(wire), [true]);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        expect(presence(wire), [true, false]);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        expect(presence(wire), [true, false, true]);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(presence(wire), [true, false, true, false]);
+      } finally {
+        await tester.runAsync(workspace.auth.dispose);
+      }
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
 
   testWidgets('group views close access after their authorization changes', (
     tester,

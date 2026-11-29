@@ -83,8 +83,10 @@ vorhanden. Die für verschlüsselte Dateiablage konfigurierte Gruppe bleibt
 der Dateiübersicht vorbehalten. Gewöhnliche Dokumente können nach
 Bestätigung aus der iOS-Dateiauswahl gesendet werden. Ein ausstehender
 Versand behält seine Quelldatei über einen Neustart und wird von Tevelum
-nicht erneut ausgelöst. Foto- und Video-Versand sowie der Live-Gerätenachweis
-stehen noch aus. Der öffentliche iOS-Build
+nicht erneut ausgelöst. Gewöhnliche JPEG-Fotos verwenden dieselbe
+Versandablage. Der iOS-App-Lebenszyklus aktualisiert die Telegram-Präsenz
+für die autorisierte Sitzung. Video-Versand und Geräteabnahme stehen
+noch aus. Der öffentliche iOS-Build
 behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
 Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
 eigenem Testkonto vor einer öffentlichen Aktivierung.

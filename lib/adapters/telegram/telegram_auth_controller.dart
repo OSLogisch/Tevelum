@@ -97,6 +97,7 @@ final class TelegramAuthController {
   var _state = const TelegramAuthState(TelegramAuthStep.offline);
   _AuthRun? _run;
   bool _disposed = false;
+  bool? _appForeground;
 
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
@@ -108,6 +109,48 @@ final class TelegramAuthController {
   String? get readyFilesDirectory {
     if (!_state.onlineReady) return null;
     return _run?.session?.filesDirectory;
+  }
+
+  /// Publishes this device's normal app presence for the verified session.
+  void setAppForeground(bool foreground) {
+    if (_disposed) return;
+    _appForeground = foreground;
+    final run = _run;
+    if (run != null) unawaited(_reportPresence(run, foreground));
+  }
+
+  Future<void> _reportPresence(_AuthRun run, bool online) async {
+    final client = run.client;
+    if (client == null ||
+        !identical(run, _run) ||
+        !run.authorized ||
+        run.stopping ||
+        readyAuthorization == null ||
+        (online && run.pendingLogout) ||
+        run.requestedPresence?.online == online) {
+      return;
+    }
+    final attempt = Object();
+    run.requestedPresence = (online: online, attempt: attempt);
+    if (online) run.presenceMayBeOnline = true;
+    try {
+      final reply = await client.request({
+        '@type': 'setOption',
+        'name': 'online',
+        'value': {'@type': 'optionValueBoolean', 'value': online},
+      }, timeout: const Duration(seconds: 2));
+      if (reply['@type'] == 'ok') {
+        if (identical(run.requestedPresence?.attempt, attempt)) {
+          run.presenceMayBeOnline = online;
+        }
+        return;
+      }
+    } on Object {
+      // A later lifecycle or connection event can report presence again.
+    }
+    if (identical(run.requestedPresence?.attempt, attempt)) {
+      run.requestedPresence = null;
+    }
   }
 
   /// Pass [offline] for explicit local-only startup. Even the factory and
@@ -500,7 +543,11 @@ final class TelegramAuthController {
       await (run.persistingLogout ??= _persistLogout(run, session));
     }
     if (run.stopping) return;
+    final presence = run.presenceMayBeOnline
+        ? _reportPresence(run, false)
+        : null;
     _publish(TelegramAuthStep.loggingOut);
+    await presence;
     if (await _requestLogout(run)) {
       try {
         await run.terminated.future.timeout(const Duration(seconds: 30));
@@ -580,17 +627,22 @@ final class TelegramAuthController {
   }) {
     final closing = run.closing;
     if (closing != null) return closing;
+    final presence = run.presenceMayBeOnline
+        ? _reportPresence(run, false)
+        : null;
     run.stopping = true;
     _publish(TelegramAuthStep.closing);
-    return run.closing = _finishShutdown(run, lastStep, problem);
+    return run.closing = _finishShutdown(run, lastStep, problem, presence);
   }
 
   Future<void> _finishShutdown(
     _AuthRun run,
     TelegramAuthStep lastStep,
     TelegramAuthProblem? problem,
+    Future<void>? presence,
   ) async {
     await run.opened.future;
+    await presence;
     try {
       await run.client?.close();
     } on Exception catch (error) {
@@ -630,6 +682,11 @@ final class TelegramAuthController {
       verificationStatus: verificationStatus,
     );
     if (!_states.isClosed) _states.add(_state);
+    final run = _run;
+    final foreground = _appForeground;
+    if (step == TelegramAuthStep.ready && run != null && foreground != null) {
+      unawaited(_reportPresence(run, foreground));
+    }
   }
 
   TelegramCodeInfo _readCodeInfo(TdlibAuthState auth) {
@@ -703,6 +760,8 @@ final class _AuthRun {
   bool inputPending = false;
   bool authorized = false;
   Object? identification;
+  ({bool online, Object attempt})? requestedPresence;
+  bool presenceMayBeOnline = false;
   bool identificationRetryPending = false;
   bool pendingLogout = false;
   bool logoutSent = false;

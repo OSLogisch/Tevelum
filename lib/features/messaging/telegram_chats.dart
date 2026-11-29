@@ -273,7 +273,7 @@ class _ConversationState extends State<_Conversation> {
   bool _sending = false;
   bool _historyFailed = false;
   String? _error;
-  String? _documentStatus;
+  String? _attachmentStatus;
 
   int get _chatId => widget.chat.id;
   bool get _readOnly => widget.topic?.closed == true;
@@ -489,12 +489,35 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  Future<void> _pickDocument() async {
+  Future<void> _pickAttachment() async {
     if (_sending || _readOnly) return;
+    final kind = await showCupertinoModalPopup<TelegramAttachmentKind>(
+      context: context,
+      builder: (sheet) => CupertinoActionSheet(
+        title: const Text('Anhang senden'),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.pop(sheet, TelegramAttachmentKind.document),
+            child: const Text('Datei aus „Dateien“'),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () => Navigator.pop(sheet, TelegramAttachmentKind.photo),
+            child: const Text('JPEG-Foto aus „Dateien“'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(sheet),
+          child: const Text('Abbrechen'),
+        ),
+      ),
+    );
+    if (!mounted || kind == null || _sending || _readOnly) return;
+    final isPhoto = kind == TelegramAttachmentKind.photo;
     setState(() {
       _sending = true;
       _error = null;
-      _documentStatus = null;
+      _attachmentStatus = null;
     });
     const picker = NativeDocumentSources();
     List<DocumentSource> sources = const [];
@@ -505,7 +528,9 @@ class _ConversationState extends State<_Conversation> {
       final confirm = await showCupertinoDialog<bool>(
         context: context,
         builder: (dialog) => CupertinoAlertDialog(
-          title: const Text('Datei an Telegram senden?'),
+          title: Text(
+            isPhoto ? 'Foto an Telegram senden?' : 'Datei an Telegram senden?',
+          ),
           content: Text(
             source.name,
             maxLines: 4,
@@ -524,18 +549,19 @@ class _ConversationState extends State<_Conversation> {
         ),
       );
       if (confirm != true || !mounted) return;
-      final result = await widget.service.sendDocument(
+      final result = await widget.service.sendAttachment(
         _chatId,
         source,
+        kind: kind,
         isActive: () => mounted,
         availableBytes: picker.availableCacheBytes,
       );
       if (mounted) {
         setState(() {
-          _documentStatus = switch (result) {
+          _attachmentStatus = switch (result) {
             TelegramDocumentSendResult.pending =>
-              'Datei an Telegram übergeben.',
-            TelegramDocumentSendResult.delivered => 'Datei gesendet.',
+              'Anhang an Telegram übergeben.',
+            TelegramDocumentSendResult.delivered => 'Anhang gesendet.',
             TelegramDocumentSendResult.uncertain =>
               'Telegram hat den Versand noch nicht bestätigt. Prüfe den Chat.',
           };
@@ -544,12 +570,20 @@ class _ConversationState extends State<_Conversation> {
     } on TelegramDocumentSendPending {
       if (mounted) {
         setState(() {
-          _error = 'Der Status eines früheren Dateiversands ist noch offen.';
+          _error = 'Der Status eines früheren Anhangs ist noch offen.';
         });
+      }
+    } on FormatException {
+      if (mounted) {
+        setState(
+          () => _error = isPhoto
+              ? 'Wähle ein gültiges JPEG-Foto.'
+              : 'Wähle eine Datei mit einem gültigen Namen.',
+        );
       }
     } on Object {
       if (mounted) {
-        setState(() => _error = 'Die Datei konnte nicht gesendet werden.');
+        setState(() => _error = 'Der Anhang konnte nicht gesendet werden.');
       }
     } finally {
       for (final source in sources) {
@@ -999,7 +1033,7 @@ class _ConversationState extends State<_Conversation> {
                 ),
               if (_error case final error?)
                 Semantics(liveRegion: true, child: Text(error)),
-              if (_documentStatus case final status?)
+              if (_attachmentStatus case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
               if (_readOnly)
                 const Padding(
@@ -1028,12 +1062,12 @@ class _ConversationState extends State<_Conversation> {
                   padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
                   child: Row(
                     children: [
-                      if (widget.service.canSendDocuments)
+                      if (widget.service.canSendAttachments)
                         IconButton(
-                          tooltip: 'Datei auswählen',
+                          tooltip: 'Anhang auswählen',
                           onPressed: _sending || _replyTo != null
                               ? null
-                              : _pickDocument,
+                              : _pickAttachment,
                           icon: const Icon(CupertinoIcons.paperclip),
                         ),
                       Expanded(
