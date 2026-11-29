@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -12,12 +13,14 @@ import '../adapters/telegram/tdlib_upload_wire.dart';
 import 'local_archive_inputs.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
+import 'transfer_activity.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
 
-enum _Signal { noPending }
+enum _Signal { noPending, checkPause }
 
 typedef _WireRequest = (SendPort, bool, UploadPlan, UploadPart);
+typedef _Progress = ({int confirmed, int total});
 
 typedef _WorkerInput = ({
   SendPort events,
@@ -43,6 +46,12 @@ final class TelegramUploadJobs {
   final LocalVault _vault;
   final StorageTransport _storage;
   static bool _running = false;
+  static bool _pauseRequested = false;
+
+  /// Lets the active upload finish its claimed dispatch and record the result.
+  static void requestPause() {
+    if (_running) _pauseRequested = true;
+  }
 
   Future<TelegramUploadResult> start({
     required String password,
@@ -108,6 +117,12 @@ final class TelegramUploadJobs {
     if (_running)
       throw const TvlException(TvlErrorCode.conflict, 'Upload active');
     _running = true;
+    final activity = TransferActivity.instance;
+    final transfer = activity.begin(TransferKind.telegramUpload);
+    var bytesConfirmed = 0;
+    int? totalBytes;
+    DateTime? retryAt;
+    var phase = TransferPhase.preparing;
     final events = ReceivePort();
     Isolate? worker;
     try {
@@ -143,14 +158,35 @@ final class TelegramUploadJobs {
       );
       await for (final event in events) {
         switch (event) {
+          case (_Signal.checkPause, final SendPort reply):
+            reply.send(_pauseRequested);
+          case final DateTime deadline:
+            retryAt = deadline;
+          case final _Progress progress:
+            bytesConfirmed = progress.confirmed;
+            totalBytes = progress.total;
+            activity.report(
+              transfer,
+              phase,
+              bytes: bytesConfirmed,
+              totalBytes: totalBytes,
+            );
           case final _WireRequest request:
             final (reply, sending, plan, part) = request;
             try {
-              reply.send(
-                await (sending
-                    ? wire.send(plan, part)
-                    : wire.reconcile(plan, part)),
+              phase = sending
+                  ? TransferPhase.transferring
+                  : TransferPhase.confirming;
+              activity.report(
+                transfer,
+                phase,
+                bytes: bytesConfirmed,
+                totalBytes: totalBytes,
               );
+              final evidence = await (sending
+                  ? wire.send(plan, part)
+                  : wire.reconcile(plan, part));
+              reply.send(evidence);
             } on StorageTransportException catch (error) {
               reply.send(error);
             } on Object {
@@ -161,8 +197,23 @@ final class TelegramUploadJobs {
               );
             }
           case final TelegramUploadResult result:
+            final phase = switch (result.status) {
+              UploadResult.done => TransferPhase.done,
+              UploadResult.paused => TransferPhase.paused,
+              UploadResult.needsSource => TransferPhase.needsSource,
+              UploadResult.conflict => TransferPhase.failed,
+              _ => TransferPhase.waiting,
+            };
+            activity.report(
+              transfer,
+              phase,
+              bytes: phase == TransferPhase.done ? totalBytes : bytesConfirmed,
+              totalBytes: totalBytes,
+              retryAt: retryAt,
+            );
             return result;
           case _Signal.noPending:
+            activity.report(transfer, TransferPhase.cancelled);
             return null;
           case final String id:
             onCreated?.call(id);
@@ -176,9 +227,13 @@ final class TelegramUploadJobs {
         }
       }
       throw const TvlException(TvlErrorCode.ioFailure, 'Upload worker stopped');
+    } catch (_) {
+      activity.report(transfer, TransferPhase.failed);
+      rethrow;
     } finally {
       events.close();
       worker?.kill();
+      _pauseRequested = false;
       _running = false;
     }
   }
@@ -279,7 +334,32 @@ final class TelegramUploadJobs {
               staging,
               _WorkerWire(input.events),
             );
-            return (fileId: id, status: await coordinator.resume(id));
+            final status = await coordinator.resume(
+              id,
+              shouldPause: () => _shouldPause(input.events),
+              onCheckpoint: (checkpoint) {
+                final plan = checkpoint.plan;
+                final capacity = TvlArchive.fragmentCapacity(
+                  plan.fragmentBytes,
+                );
+                final _Progress progress = (
+                  confirmed: min(
+                    plan.sourceBytes,
+                    (checkpoint.nextOrdinal - 1) * capacity,
+                  ),
+                  total: plan.sourceBytes,
+                );
+                input.events.send(progress);
+              },
+            );
+            if (status == UploadResult.waitingRetry) {
+              final checkpoint = journal.checkpoint(id);
+              final retryAt = journal
+                  .readPart(id, checkpoint.nextOrdinal)
+                  ?.retryAt;
+              if (retryAt != null) input.events.send(retryAt);
+            }
+            return (fileId: id, status: status);
           } finally {
             await staging.close();
           }
@@ -291,6 +371,16 @@ final class TelegramUploadJobs {
       }
     } finally {
       master.dispose();
+    }
+  }
+
+  static Future<bool> _shouldPause(SendPort events) async {
+    final reply = ReceivePort();
+    try {
+      events.send((_Signal.checkPause, reply.sendPort));
+      return await reply.first as bool;
+    } finally {
+      reply.close();
     }
   }
 

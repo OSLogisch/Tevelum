@@ -45,4 +45,46 @@ void main() {
       await second.close();
     }
   }, skip: !Platform.isLinux);
+
+  test('local worker persists scoped topic placements', () async {
+    final root = await Directory.systemTemp.createTemp('tevelum-topics-');
+    addTearDown(() => root.delete(recursive: true));
+    const password = 'synthetic passphrase';
+    final vault = LocalVault(directory: () async => root);
+    final setup = await vault.prepare(password);
+    await vault.create(setup.wrapper);
+
+    final first = await LocalCatalog.unlock(vault, password);
+    final String folder;
+    try {
+      await first.createFolder('Reports');
+      folder = (await first.children(CatalogItemKind.folder)).single.id;
+      await first.moveTopics(
+        accountId: 7,
+        chat: '-42',
+        topicIds: ['22'],
+        parent: folder,
+      );
+    } finally {
+      await first.close();
+    }
+
+    final second = await LocalCatalog.unlock(vault, password);
+    try {
+      expect(
+        await second.topicPlacements(
+          accountId: 7,
+          chat: '-42',
+          topicIds: ['22', '23'],
+        ),
+        {'22': (parent: folder, order: 0)},
+      );
+      expect(
+        await second.topicsInFolder(accountId: 7, chat: '-42', parent: folder),
+        [(id: '22', order: 0)],
+      );
+    } finally {
+      await second.close();
+    }
+  }, skip: !Platform.isLinux);
 }

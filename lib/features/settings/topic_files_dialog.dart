@@ -1,37 +1,56 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
+import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
+import '../../services/remote_manifest_updates.dart';
+import '../../services/telegram_restore.dart';
 import '../../services/telegram_restore_jobs.dart';
+import '../../services/telegram_workspace.dart';
 import '../../services/windows_verified_export.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_upload_jobs.dart';
+import '../../services/transfer_activity.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
+import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
+import 'telegram_group_dialog.dart';
 
 Future<void> showTopicFiles(
   BuildContext context,
   StorageTransport storage,
   StorageTopic topic,
   LocalVault? vault, {
+  required TelegramWorkspace workspace,
   required bool canSend,
-}) => showDialog<void>(
-  context: context,
-  builder: (_) => _TopicFilesDialog(
+  required Stream<bool> connectivity,
+  required bool backupBound,
+  required bool canBindBackup,
+  required Future<void> Function(StorageTopicRef) bindBackup,
+}) => showTelegramGroupDialog(
+  context,
+  workspace,
+  topic.ref.scope,
+  (_) => _TopicFilesDialog(
     storage: storage,
     topic: topic,
     vault: vault,
+    workspace: workspace,
     canSend: canSend,
+    connectivity: connectivity,
+    backupBound: backupBound,
+    canBindBackup: canBindBackup,
+    bindBackup: bindBackup,
   ),
 );
 
@@ -40,13 +59,23 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.storage,
     required this.topic,
     required this.vault,
+    required this.workspace,
     required this.canSend,
+    required this.connectivity,
+    required this.backupBound,
+    required this.canBindBackup,
+    required this.bindBackup,
   });
 
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault? vault;
+  final TelegramWorkspace workspace;
   final bool canSend;
+  final Stream<bool> connectivity;
+  final bool backupBound;
+  final bool canBindBackup;
+  final Future<void> Function(StorageTopicRef) bindBackup;
 
   @override
   State<_TopicFilesDialog> createState() => _TopicFilesState();
@@ -58,20 +87,42 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   final _files = <StorageDocumentRef, StorageDocument>{};
   int? _cursor;
+  RemoteCatalogCursor? _cacheCursor;
+  bool _cacheEnd = false;
+  bool _showCache = false;
+  final _cached = <(String, String), CachedRemoteManifest>{};
+  final _rechecked = <StorageDocumentRef, RemoteManifestFile>{};
   int? _manifestCursor;
   var _manifestEnd = false;
   final _logicalFiles = <String, RemoteManifestFile>{};
-  ProviderArchiveArtifacts? _verified;
+  final _indexedMessages = <int>{};
+  final _invalidated = <int>{};
+  late final RemoteManifestUpdates _updates;
+  late final StreamSubscription<bool> _connection;
+  var _changeSequence = 0;
+  var _recheckAll = false;
+  var _online = true;
+  VerifiedTelegramRestore? _verified;
   var _exporting = false;
   String? _job;
   String? _status;
   var _busy = false;
   var _finished = false;
+  var _uploadInProgress = false;
+  var _pauseRequested = false;
+  var _restoreInProgress = false;
+  var _restoreCancelled = false;
+  var _deepScan = false;
+  var _rebuilding = false;
+  var _pauseRebuild = false;
+  var _rebuildStarted = false;
+  TelegramCatalogRebuildStep? _rebuildStep;
 
   bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
   bool get _canUpload =>
       (Platform.isWindows || _mobile) &&
+      _online &&
       widget.canSend &&
       !widget.topic.isClosed &&
       widget.vault != null;
@@ -82,6 +133,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   @override
   void dispose() {
+    unawaited(_updates.dispose());
+    unawaited(_connection.cancel());
     final verified = _verified;
     if (verified != null && !_exporting) _discard(verified);
     super.dispose();
@@ -90,7 +143,46 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   @override
   void initState() {
     super.initState();
+    _updates = RemoteManifestUpdates(
+      widget.storage,
+      widget.topic.ref,
+      isVisible: _hasVisibleMessage,
+      onInvalidated: _receiveChanges,
+    );
+    _connection = widget.connectivity.listen(_setOnline);
     _run(_page);
+  }
+
+  bool _hasVisibleMessage(int id) =>
+      _files.containsKey((topic: widget.topic.ref, messageId: id)) ||
+      _indexedMessages.contains(id);
+
+  void _setOnline(bool online) {
+    if (!mounted || _online == online) return;
+    setState(() {
+      _online = online;
+      _changeSequence++;
+      _recheckAll = true;
+      _invalidated.clear();
+      _rechecked.clear();
+    });
+  }
+
+  void _receiveChanges(RemoteManifestInvalidation update) {
+    if (!mounted) return;
+    setState(() {
+      _changeSequence++;
+      if (!_recheckAll) _invalidated.addAll(update.messageIds);
+      if (update.reloadRequired || _invalidated.length > 64) {
+        _recheckAll = true;
+        _invalidated.clear();
+        _rechecked.clear();
+      } else {
+        for (final id in update.messageIds) {
+          _rechecked.remove((topic: widget.topic.ref, messageId: id));
+        }
+      }
+    });
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -101,23 +193,42 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     });
     try {
       await action();
+    } on ProviderSpaceException {
+      if (mounted)
+        setState(
+          () => _status = 'Im privaten Zwischenspeicher ist zu wenig Platz.',
+        );
     } on StorageTransportException catch (error) {
       if (mounted)
         setState(
           () => _status = switch (error.problem) {
+            StorageTransportProblem.unavailable =>
+              'Telegram ist vorübergehend nicht erreichbar. Versuche es erneut, sobald die Verbindung verfügbar ist.',
             StorageTransportProblem.rateLimited =>
               'Telegram begrenzt die Übertragungen vorübergehend.',
             StorageTransportProblem.forbidden =>
               'Telegram hat die Aktion wegen fehlender Rechte abgewiesen.',
+            StorageTransportProblem.outcomeUnknown =>
+              'Der Telegram-Stand ist unklar. Lade die Manifeste erneut.',
             _ => 'Die Telegram-Aktion konnte nicht abgeschlossen werden.',
           },
         );
     } on TvlException catch (error) {
       if (mounted) {
         setState(
-          () => _status = error.code == TvlErrorCode.authenticationFailed
-              ? 'Das Tresorpasswort ist falsch.'
-              : 'Die Datei konnte nicht vorbereitet werden.',
+          () => _status = switch (error.code) {
+            TvlErrorCode.authenticationFailed =>
+              'Das Tresorpasswort ist falsch oder das Manifest ist beschädigt.',
+            TvlErrorCode.conflict =>
+              'Der Telegram-Stand hat sich geändert. Lade die Manifeste erneut.',
+            TvlErrorCode.missingPart =>
+              _deepScan
+                  ? 'Mindestens ein benötigtes Fragment wurde in Telegram nicht gefunden.'
+                  : 'Mindestens ein Fragment fehlt. Die erweiterte Suche prüft auch umbenannte Dokumente.',
+            TvlErrorCode.limitExceeded =>
+              'Ein Such- oder Dateilimit wurde erreicht.',
+            _ => 'Die Datei konnte nicht vorbereitet werden.',
+          },
         );
       }
     } on Object {
@@ -172,6 +283,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       final service = TelegramUploadJobs(vault, widget.storage);
       final document = documents.singleOrNull;
       if (loadPending) {
+        _markUploadStarted();
         final pending = await service.resumePending(
           password: password,
           topic: widget.topic.ref,
@@ -185,6 +297,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         result = pending;
         if (mounted) setState(() => _job = pending.fileId);
       } else if (resume != null) {
+        _markUploadStarted();
         result = await service.resume(
           password: password,
           topic: widget.topic.ref,
@@ -195,6 +308,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         final free = _mobile
             ? await const NativeDocumentSources().availableCacheBytes()
             : windowsAvailableBytes(await vault.directory());
+        if (!mounted) return;
         final capacity = min(
           TvlArchive.defaultFragmentBytes,
           free - _cacheReserve,
@@ -210,6 +324,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           if (mounted) setState(() => _job = id);
         }
 
+        _markUploadStarted();
         result = document == null
             ? await service.start(
                 password: password,
@@ -227,6 +342,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               );
       }
     } finally {
+      if (mounted) setState(() => _uploadInProgress = false);
       await _closeDocuments(documents);
     }
     if (!mounted) return;
@@ -235,6 +351,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _job = null;
         _files.clear();
         _logicalFiles.clear();
+        _indexedMessages.clear();
         _manifestCursor = null;
         _manifestEnd = false;
         _cursor = null;
@@ -249,6 +366,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             'Alle TVL-Dokumente wurden von Telegram bestätigt.',
           UploadResult.waitingRetry =>
             'Telegram verlangt eine Wartezeit. Der Upload bleibt gespeichert.',
+          UploadResult.paused => 'Upload pausiert. Du kannst ihn fortsetzen.',
           UploadResult.needsSource =>
             'Die ursprüngliche Quelldatei ist nicht mehr unverändert verfügbar.',
           UploadResult.uncertain =>
@@ -259,6 +377,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         },
       );
   });
+
+  void _markUploadStarted() {
+    setState(() {
+      _uploadInProgress = true;
+      _pauseRequested = false;
+    });
+  }
 
   static Future<void> _closeDocuments(List<DocumentSource> sources) async {
     for (final source in sources) {
@@ -274,13 +399,139 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     vault,
     widget.storage,
     availableBytes: Platform.isWindows
-        ? () async => windowsAvailableBytes(await getTemporaryDirectory())
+        ? () async => windowsAvailableBytes(
+            await TelegramRestoreJobs.restoreScratchDirectory(),
+          )
         : const NativeDocumentSources().availableCacheBytes,
   );
 
-  Future<void> _inspectPage() => _run(() async {
+  Future<void> _readCache() => _run(() async {
     final vault = widget.vault;
-    if (!_canRestore || vault == null) return;
+    if (vault == null || !await vault.exists() || !mounted) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final result = await _restoreWorker(vault).cachedPage(
+      password: password,
+      topic: widget.topic.ref,
+      after: _cacheCursor,
+      isCancelled: () => !mounted,
+    );
+    if (mounted)
+      setState(() {
+        for (final row in result.items) {
+          _cached[(row.objectId, row.fingerprint)] = row;
+        }
+        _cacheCursor = result.next;
+        _cacheEnd = result.next == null;
+        _showCache = true;
+      });
+  });
+
+  Future<void> _rebuildCache() => _run(() async {
+    final vault = widget.vault;
+    if (!_online || vault == null) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    setState(() {
+      _rebuilding = true;
+      _pauseRebuild = false;
+    });
+    final restart = _rebuildStep?.completed == true;
+    try {
+      final result = await _restoreWorker(vault).rebuildCatalog(
+        password: password,
+        topic: widget.topic.ref,
+        restart: restart,
+        isCancelled: () => !mounted || _pauseRebuild,
+      );
+      if (!mounted) return;
+      setState(() {
+        _rebuildStep = result;
+        _rebuildStarted = true;
+        _status = result.completed
+            ? 'Der Katalogscan ist abgeschlossen.'
+            : '${result.scannedPages} Seiten geprüft. Der Scan kann fortgesetzt werden.';
+      });
+    } on TelegramRestoreCancelled {
+      if (mounted)
+        setState(() {
+          _rebuildStep = null;
+          _rebuildStarted = true;
+          _status = 'Katalogscan pausiert. Geprüfte Seiten sind gespeichert.';
+        });
+    } finally {
+      if (mounted)
+        setState(() {
+          _rebuilding = false;
+          _cached.clear();
+          _rechecked.clear();
+          _cacheCursor = null;
+          _cacheEnd = false;
+          _showCache = false;
+        });
+    }
+  });
+
+  Future<void> _recheckCached(CachedRemoteManifest cached) => _run(() async {
+    final vault = widget.vault;
+    if (!_online || vault == null) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final requestedAt = _changeSequence;
+    final file = await _restoreWorker(vault).recheckCachedManifest(
+      password: password,
+      cached: cached,
+      isCancelled: () => !mounted,
+    );
+    if (!mounted) return;
+    setState(() {
+      if (requestedAt == _changeSequence) _rechecked[cached.ref] = file;
+      final key = (cached.objectId, cached.fingerprint);
+      if (file.status == RemoteManifestStatus.missing) {
+        _cached.remove(key);
+        _rechecked.remove(cached.ref);
+        _status =
+            'Die gespeicherte Nachricht wurde in Telegram nicht gefunden.';
+      } else if (file.revisions.singleOrNull case final revision?) {
+        _cached.remove(key);
+        _cached[(cached.objectId, revision.fingerprint)] = (
+          objectId: cached.objectId,
+          ref: cached.ref,
+          metadata: revision.manifest,
+          fingerprint: revision.fingerprint,
+        );
+      }
+    });
+  });
+
+  Widget _cachedEntry(CachedRemoteManifest row) {
+    final checked = _rechecked[row.ref];
+    final revision = checked?.revisions.singleOrNull;
+    final subtitle = !_online || checked == null
+        ? 'Gespeichert · Telegram-Stand ungeprüft'
+        : revision == null
+        ? 'Aktuelles Manifest konnte nicht verifiziert werden'
+        : 'Manifest geprüft · Fragmente noch ungeprüft';
+    return ListTile(
+      leading: const Icon(Icons.history),
+      title: Text(row.metadata.name),
+      subtitle: Text(subtitle),
+      trailing: !_online
+          ? null
+          : IconButton(
+              onPressed: _busy ? null : () => _recheckCached(row),
+              tooltip: 'Telegram-Stand prüfen',
+              icon: const Icon(Icons.refresh),
+            ),
+      onTap: !_online || _busy || revision == null
+          ? null
+          : () => _restore(revision.document),
+    );
+  }
+
+  Future<void> _inspectPage({bool refresh = false}) => _run(() async {
+    final vault = widget.vault;
+    if (!_canRestore || !_online || vault == null) return;
     if (!await vault.exists()) {
       if (mounted)
         setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
@@ -289,15 +540,31 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (!mounted) return;
     final password = await showLocalVaultPassword(context);
     if (!mounted || password == null) return;
+    final requestedAt = _changeSequence;
     final page = await _restoreWorker(vault).inspectPage(
       password: password,
       topic: widget.topic.ref,
-      cursor: _manifestCursor,
+      cursor: refresh ? null : _manifestCursor,
       isCancelled: () => !mounted,
     );
     if (mounted)
       setState(() {
+        if (refresh) {
+          _logicalFiles.clear();
+          _indexedMessages.clear();
+          _files.clear();
+          _cursor = null;
+          _finished = false;
+          if (_changeSequence == requestedAt) {
+            _invalidated.clear();
+            _recheckAll = false;
+          }
+        }
         for (final row in page.items) {
+          _indexedMessages.add(row.latestCandidate.ref.messageId);
+          for (final revision in row.revisions) {
+            _indexedMessages.add(revision.document.ref.messageId);
+          }
           _logicalFiles.update(
             row.objectId,
             (older) => older.merge(row),
@@ -314,7 +581,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   Future<void> _restore(StorageDocument document) => _run(() async {
     final vault = widget.vault;
-    if (!_canRestore || vault == null) return;
+    if (!_canRestore || !_online || vault == null) return;
     if (!await vault.exists()) {
       if (mounted)
         setState(() => _status = 'Richte zuerst den lokalen Tresor ein.');
@@ -324,11 +591,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final password = await showLocalVaultPassword(context);
     if (!mounted || password == null) return;
     final service = _restoreWorker(vault);
-    final verified = await service.restore(
-      password: password,
-      manifestRef: document.ref,
-      isCancelled: () => !mounted,
-    );
+    setState(() {
+      _restoreInProgress = true;
+      _restoreCancelled = false;
+    });
+    final VerifiedTelegramRestore verified;
+    try {
+      verified = await service.restore(
+        password: password,
+        manifestRef: document.ref,
+        deepScan: _deepScan,
+        isCancelled: () => !mounted || _restoreCancelled,
+      );
+    } on TelegramRestoreCancelled {
+      if (mounted) setState(() => _status = 'Wiederherstellung abgebrochen.');
+      return;
+    } on StorageTransportException catch (error) {
+      if (error.problem != StorageTransportProblem.unavailable &&
+          error.problem != StorageTransportProblem.outcomeUnknown)
+        rethrow;
+      if (mounted)
+        setState(
+          () => _status =
+              'Die Übertragung wurde unterbrochen. Öffne dieselbe Datei erneut, sobald Telegram erreichbar ist. Gespeicherte Fragmente werden vorher geprüft.',
+        );
+      return;
+    } finally {
+      if (mounted) setState(() => _restoreInProgress = false);
+    }
     if (!mounted) {
       await _discard(verified);
       return;
@@ -342,7 +632,105 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (previous != null) await _discard(previous);
   });
 
-  Future<void> _export(ProviderArchiveArtifacts verified) => _run(() async {
+  Future<void> _changeManifest(
+    RemoteManifestRevision revision, {
+    required bool remove,
+  }) async {
+    final vault = widget.vault;
+    if (!_canRestore || !_online || vault == null || _busy) return;
+    final name = revision.manifest.name;
+    final form = GlobalKey<FormState>();
+    String value = name;
+    final selected = await showTelegramGroupDialog<String>(
+      context,
+      widget.workspace,
+      widget.topic.ref.scope,
+      (dialog) => AlertDialog(
+        title: Text(remove ? '„$name“ löschen' : 'Datei umbenennen'),
+        content: remove
+            ? const Text(
+                'Das ausgewählte Manifest wird in Telegram gelöscht. '
+                'Die verschlüsselten Fragmente bleiben vorerst vorhanden.',
+              )
+            : Form(
+                key: form,
+                child: TextFormField(
+                  initialValue: value,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: 'Dateiname'),
+                  onChanged: (text) => value = text,
+                  validator: (text) {
+                    try {
+                      TvlManifest.checkName(text ?? '');
+                      return null;
+                    } on TvlException {
+                      return 'Gib einen gültigen Dateinamen ein.';
+                    }
+                  },
+                ),
+              ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (remove || form.currentState!.validate()) {
+                Navigator.pop(dialog, value);
+              }
+            },
+            child: Text(remove ? 'Manifest löschen' : 'Speichern'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || selected == null) return;
+    if (!remove && selected == revision.manifest.name) return;
+    await _run(() async {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null) return;
+      final jobs = _restoreWorker(vault);
+      final String status;
+      if (remove) {
+        final result = await jobs.deleteManifest(
+          password: password,
+          revision: revision,
+          confirmed: true,
+          isCancelled: () => !mounted,
+        );
+        status =
+            'Manifest gelöscht. Die ${result.retainedFragments} referenzierten Fragmente wurden nicht gelöscht.';
+      } else {
+        await jobs.renameManifest(
+          password: password,
+          revision: revision,
+          name: selected,
+          isCancelled: () => !mounted,
+        );
+        status = 'Datei umbenannt und Manifest verifiziert.';
+      }
+      if (mounted) {
+        setState(() {
+          _logicalFiles.clear();
+          _indexedMessages.clear();
+          _files.clear();
+          _cached.clear();
+          _rechecked.clear();
+          _showCache = false;
+          _cacheCursor = null;
+          _cacheEnd = false;
+          _manifestCursor = null;
+          _manifestEnd = false;
+          _cursor = null;
+          _finished = false;
+          _status = status;
+        });
+      }
+    });
+  }
+
+  Future<void> _export(VerifiedTelegramRestore verified) => _run(() async {
     _exporting = true;
     try {
       if (Platform.isWindows) {
@@ -360,6 +748,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       )) {
         return;
       }
+      TransferActivity.instance.finishExport(
+        verified.directory,
+        exported: true,
+      );
       if (mounted)
         setState(() {
           _verified = null;
@@ -372,9 +764,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     }
   });
 
-  static Future<void> _discard(ProviderArchiveArtifacts result) async {
+  static Future<void> _discard(VerifiedTelegramRestore result) async {
+    TransferActivity.instance.finishExport(result.directory, exported: false);
     try {
-      await result.directory.delete(recursive: true);
+      await result.discard();
     } on Object {
       // The private cache can be reclaimed by the platform.
     }
@@ -383,6 +776,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
+    const extraGiB =
+        TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
     return PopScope(
       canPop: !_busy,
       child: AlertDialog(
@@ -402,15 +797,45 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
-              if (widget.topic.name == '_backend' && widget.vault != null)
+              if (!_online)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text(
+                    'Telegram ist offline. Gespeicherte Namen sind verfügbar.',
+                  ),
+                )
+              else if (_recheckAll || _invalidated.isNotEmpty)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text('Telegram-Stand erneut prüfen.'),
+                ),
+              if (_restoreInProgress)
+                const TransferList(activeKind: TransferKind.telegramRestore),
+              if (_restoreInProgress)
+                TextButton.icon(
+                  onPressed: _restoreCancelled
+                      ? null
+                      : () => setState(() => _restoreCancelled = true),
+                  icon: const Icon(Icons.close),
+                  label: Text(
+                    _restoreCancelled
+                        ? 'Wiederherstellung wird beendet …'
+                        : 'Wiederherstellung abbrechen',
+                  ),
+                ),
+              if ((widget.canBindBackup || widget.backupBound) &&
+                  widget.vault != null)
                 OutlinedButton(
-                  onPressed: _busy
+                  onPressed: _busy || !_online
                       ? null
                       : () => showTopicBackups(
                           context,
                           widget.storage,
                           widget.topic,
                           widget.vault!,
+                          workspace: widget.workspace,
+                          alreadyBound: widget.backupBound,
+                          bind: () => widget.bindBackup(widget.topic.ref),
                         ),
                   child: const Text('Ordner-Backups öffnen'),
                 ),
@@ -424,6 +849,23 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Upload fortsetzen',
                   ),
                 ),
+              if (_uploadInProgress)
+                const TransferList(activeKind: TransferKind.telegramUpload),
+              if (_uploadInProgress)
+                TextButton.icon(
+                  onPressed: _pauseRequested
+                      ? null
+                      : () {
+                          TelegramUploadJobs.requestPause();
+                          setState(() => _pauseRequested = true);
+                        },
+                  icon: const Icon(Icons.pause),
+                  label: Text(
+                    _pauseRequested
+                        ? 'Laufender Schritt wird abgeschlossen …'
+                        : 'Upload pausieren',
+                  ),
+                ),
               if (_canUpload && _job == null)
                 TextButton(
                   onPressed: _busy ? null : () => _upload(loadPending: true),
@@ -433,7 +875,56 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Gespeicherten Upload fortsetzen',
                   ),
                 ),
-              if (_canRestore && !_manifestEnd)
+              if (_canRestore && !_cacheEnd)
+                TextButton(
+                  onPressed: _busy ? null : _readCache,
+                  child: Text(
+                    _showCache
+                        ? 'Weitere gespeicherte Namen laden'
+                        : 'Gespeicherte Namen öffnen',
+                  ),
+                ),
+              if (_canRestore && _online && !_rebuilding)
+                TextButton.icon(
+                  onPressed: _busy ? null : _rebuildCache,
+                  icon: const Icon(Icons.manage_search),
+                  label: Text(
+                    _rebuildStep?.completed == true
+                        ? 'Neuen Katalogscan starten'
+                        : _rebuildStarted
+                        ? 'Katalogscan fortsetzen'
+                        : 'Katalog aufbauen oder fortsetzen',
+                  ),
+                ),
+              if (_rebuilding)
+                TextButton.icon(
+                  onPressed: _pauseRebuild
+                      ? null
+                      : () => setState(() => _pauseRebuild = true),
+                  icon: const Icon(Icons.pause),
+                  label: Text(
+                    _pauseRebuild
+                        ? 'Katalogscan wird beendet …'
+                        : 'Katalogscan pausieren',
+                  ),
+                ),
+              if (_canRestore && _online)
+                CheckboxListTile(
+                  value: _deepScan,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _deepScan = value == true),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Umbenannte Fragmente mitprüfen'),
+                  subtitle: const Text(
+                    'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
+                  ),
+                ),
+              if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
+                if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
+                for (final row in _cached.values) _cachedEntry(row),
+              ],
+              if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
                   onPressed: _busy ? null : _inspectPage,
                   child: Text(
@@ -442,7 +933,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Weitere Originalnamen entschlüsseln',
                   ),
                 ),
-              if (_logicalFiles.isNotEmpty)
+              if (_canRestore &&
+                  _online &&
+                  (_logicalFiles.isNotEmpty ||
+                      _manifestEnd ||
+                      _recheckAll ||
+                      _invalidated.isNotEmpty))
+                TextButton(
+                  onPressed: _busy ? null : () => _inspectPage(refresh: true),
+                  child: const Text('Manifeste neu laden'),
+                ),
+              if (_logicalFiles.isNotEmpty && (_online || !_showCache))
                 for (final row in _logicalFiles.values)
                   if (row.revisions.isEmpty)
                     ListTile(
@@ -459,11 +960,37 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         leading: const Icon(Icons.insert_drive_file_outlined),
                         title: Text(revision.manifest.name),
                         subtitle: Text(
-                          row.status == RemoteManifestStatus.conflict
+                          _recheckAll ||
+                                  _invalidated.contains(
+                                    revision.document.ref.messageId,
+                                  )
+                              ? 'Neuprüfung erforderlich'
+                              : row.status == RemoteManifestStatus.conflict
                               ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
                               : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
                         ),
-                        onTap: _busy ? null : () => _restore(revision.document),
+                        onTap: _busy || !_online
+                            ? null
+                            : () => _restore(revision.document),
+                        trailing: _canRestore
+                            ? PopupMenuButton<bool>(
+                                enabled:
+                                    !_busy && _online && !widget.topic.isClosed,
+                                tooltip: 'Dateiaktionen',
+                                onSelected: (remove) =>
+                                    _changeManifest(revision, remove: remove),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: false,
+                                    child: Text('Umbenennen'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: true,
+                                    child: Text('Manifest löschen'),
+                                  ),
+                                ],
+                              )
+                            : null,
                       ),
               if (_logicalFiles.isEmpty &&
                   _files.isEmpty &&
@@ -475,14 +1002,14 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ListTile(
                     leading: const Icon(Icons.insert_drive_file_outlined),
                     title: const Text('Verschlüsselte Datei'),
-                    onTap: _busy || !_canRestore
+                    onTap: _busy || !_online || !_canRestore
                         ? null
                         : () => _restore(document),
                     subtitle: Text(
                       localizations.formatMediumDate(document.sentAt.toLocal()),
                     ),
                   ),
-              if (!_finished && _logicalFiles.isEmpty)
+              if (_online && !_finished && _logicalFiles.isEmpty)
                 TextButton(
                   onPressed: _busy ? null : () => _run(_page),
                   child: const Text('Weitere Dateien laden'),

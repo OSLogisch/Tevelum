@@ -20,6 +20,7 @@ final class LocalVault {
   const LocalVault({this.directory = getApplicationSupportDirectory});
 
   final Future<Directory> Function() directory;
+  static final _writing = <String>{};
 
   Future<File> _wrapper() async {
     final root = await directory();
@@ -36,37 +37,76 @@ final class LocalVault {
           ? vault.createMasterKey()
           : vault.recover(recoveryCode);
       try {
-        final wrapper = vault.wrap(master, password);
-        final verified = vault.unwrap(wrapper, password);
-        try {
-          final code = vault.recoveryCode(master);
-          if (vault.recoveryCode(verified) != code) {
-            throw const TvlException(
-              TvlErrorCode.authenticationFailed,
-              'Wrapper verification failed',
-            );
-          }
-          return VaultSetup(wrapper, code);
-        } finally {
-          verified.dispose();
-        }
+        return VaultSetup(
+          _verifiedWrapper(vault, master, password),
+          vault.recoveryCode(master),
+        );
       } finally {
         master.dispose();
       }
     });
   }
 
-  Future<void> create(Uint8List wrapper) async {
-    final target = await _wrapper();
-    await target.parent.create(recursive: true);
-    final lock = await File('${target.path}.lock').open(mode: FileMode.append);
+  Future<void> create(Uint8List wrapper) => _update((target) async {
+    if (wrapper.length != 92) {
+      throw const TvlException(
+        TvlErrorCode.invalidFormat,
+        'Invalid vault wrapper',
+      );
+    }
+    if (await FileSystemEntity.type(target.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw const TvlException(TvlErrorCode.conflict, 'Vault already exists');
+    }
+    return wrapper;
+  });
+
+  Future<void> changePassword(String current, String replacement) =>
+      _update((target) async {
+        final previous = await _read(target);
+        return Isolate.run(() async {
+          final vault = TvlVaultCrypto(await openSodium());
+          final master = vault.unwrap(previous, current);
+          try {
+            return _verifiedWrapper(vault, master, replacement);
+          } finally {
+            master.dispose();
+          }
+        });
+      });
+
+  static Uint8List _verifiedWrapper(
+    TvlVaultCrypto vault,
+    SecureKey master,
+    String password,
+  ) {
+    final wrapper = vault.wrap(master, password);
+    final verified = vault.unwrap(wrapper, password);
+    try {
+      if (vault.recoveryCode(verified) != vault.recoveryCode(master)) {
+        throw const TvlException(
+          TvlErrorCode.authenticationFailed,
+          'Wrapper verification failed',
+        );
+      }
+      return wrapper;
+    } finally {
+      verified.dispose();
+    }
+  }
+
+  Future<void> _update(Future<Uint8List> Function(File) update) async {
+    final target = (await _wrapper()).absolute;
+    if (!_writing.add(target.path)) {
+      throw const TvlException(TvlErrorCode.conflict, 'Vault update active');
+    }
+    RandomAccessFile? lock;
     Directory? scratch;
     try {
+      await target.parent.create(recursive: true);
+      lock = await File('${target.path}.lock').open(mode: FileMode.append);
       await lock.lock(FileLock.blockingExclusive);
-      if (await FileSystemEntity.type(target.path, followLinks: false) !=
-          FileSystemEntityType.notFound) {
-        throw const TvlException(TvlErrorCode.conflict, 'Vault already exists');
-      }
+      final wrapper = await update(target);
       scratch = await target.parent.createTemp('vault-stage-');
       final staged = File('${scratch.path}${Platform.pathSeparator}vault.tvk');
       await staged.writeAsBytes(wrapper, flush: true);
@@ -74,14 +114,21 @@ final class LocalVault {
     } finally {
       try {
         await scratch?.delete(recursive: true);
+      } on FileSystemException {
+        // A cleanup failure cannot undo a committed wrapper replacement.
       } finally {
-        await lock.close();
+        try {
+          await lock?.close();
+        } finally {
+          _writing.remove(target.path);
+        }
       }
     }
   }
 
-  Future<Uint8List> readWrapper() async {
-    final target = await _wrapper();
+  Future<Uint8List> readWrapper() async => _read(await _wrapper());
+
+  static Future<Uint8List> _read(File target) async {
     if (await FileSystemEntity.type(target.path, followLinks: false) !=
         FileSystemEntityType.file) {
       throw const TvlException(

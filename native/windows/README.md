@@ -2,19 +2,28 @@
 
 Das Buildrezept benötigt Windows x64, Visual Studio 2022 mit C++-Desktop-
 Workload und v143, das ausgewählte Windows SDK, CMake ab 3.27, Git, Python ab
-3.12 und Dart im PATH. Die Befehle laufen in einer x64 Developer PowerShell
-von Visual Studio. Kurze Checkout-Pfade reduzieren Probleme mit der
-Windows-Pfadlänge.
+3.12 und PowerShell 7. Die Befehle laufen mit der x64-Entwicklungsumgebung von
+Visual Studio im Stammordner des Tevelum-Checkouts. Kurze Checkout-Pfade
+reduzieren Probleme mit der Windows-Pfadlänge.
 
 ```powershell
-git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-git -C C:\vcpkg checkout --detach 9eec002df1cd109f8f104cd966a763daf9751489
-Push-Location C:\vcpkg
-.\bootstrap-vcpkg.bat
-Pop-Location
+$flutterSdk = Join-Path $env:TEMP flutter-3.41.6
+git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git $flutterSdk
+if ((git -C $flutterSdk rev-parse HEAD) -ne 'db50e20168db8fee486b9abf32fc912de3bc5b6a') {
+    throw 'Unexpected Flutter revision'
+}
+$env:Path = "$(Join-Path $flutterSdk bin);$env:Path"
 
+$vcpkg = Join-Path $env:TEMP tv
+$baseline = (Get-Content native/windows/vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+git init $vcpkg
+git -C $vcpkg fetch --depth 1 https://github.com/microsoft/vcpkg.git $baseline
+git -C $vcpkg checkout --detach FETCH_HEAD
+& (Join-Path $vcpkg bootstrap-vcpkg.bat) -disableMetrics
+
+flutter pub get --enforce-lockfile
 dart run tool/bootstrap_native.dart windows
-python native/windows/build.py --vcpkg C:\vcpkg --windows-sdk 10.0.26100.0
+python native/windows/build.py --vcpkg $vcpkg --windows-sdk 10.0.26100.0
 ```
 
 Das Rezept prüft die Archivhashes vor der Extraktion und nutzt den
@@ -37,5 +46,39 @@ python native/smoke_abi.py --tdlib "$nativeBin/tdjson.dll" --sodium "$nativeBin/
 ```
 
 Der ABI-Test verwendet bei TDLib nur synchrone lokale Optionen und öffnet
-keine Session. Windows-Build, App-Paketierung und Lauf auf einem frischen
-Standardbenutzerkonto stehen aus.
+keine Session.
+
+## Portables Windows-Paket
+
+Nach dem ABI-Test lassen sich die Pfadtests und die beiden Offline-Integrationstests
+wie im Workflow ausführen. Unter Flutter 3.41.6 benötigt jeder Integrationstest
+einen eigenen Flutter-Prozess.
+
+```powershell
+$env:TEVELUM_TEST_SODIUM = (Resolve-Path build/native/windows-x64/bin/libsodium.dll).Path
+flutter test --no-pub test/files/windows_local_archive_service_test.dart
+flutter test --no-pub -d windows integration_test/native_codec_test.dart
+flutter test --no-pub -d windows integration_test/native_storage_test.dart
+./native/windows/package.ps1 -FlutterSdk $flutterSdk
+```
+
+Das Paketrezept verwendet Flutter 3.41.6 am oben geprüften Commit. Es erzwingt
+zuerst `pubspec.lock`, erzeugt beim normalen Release-Build die Plugin-Registrierung
+für den Release-Modus und prüft anschließend den Hash der Lockdatei. Vor dem
+Packen vergleicht es die SHA-256-Werte der vier DLLs im Release-Ordner mit denen
+unter `build/native/windows-x64/bin`. Es prüft Flutter-Engine, Datei-Picker,
+AOT-Daten und die erforderlichen Flutter-Assets auf Vollständigkeit. EXE und
+DLLs müssen x64-PE-Dateien sein. Die sechs nativen Lizenztexte kommen in den
+ZIP-Ordner `licenses/native`.
+
+Mit PowerShell 7 lässt sich die Paketprüfung auch unter Linux anhand
+synthetischer Buildausgaben ausführen.
+
+```bash
+python3 -m unittest discover -s native/windows -p test_package.py -v
+```
+
+Das Ergebnis liegt unter `build/tevelum-windows-x64.zip` mit der SHA-256-Datei
+`build/tevelum-windows-x64.zip.sha256`. Für die Geräteabnahme das ZIP vollständig
+entpacken und `tevelum.exe` auf einem frischen x64-System unter einem
+Standardbenutzerkonto starten.

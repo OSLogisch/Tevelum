@@ -2,6 +2,11 @@ import 'package:flutter/material.dart';
 
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
+import '../../services/telegram_backup_jobs.dart';
+import '../../services/telegram_workspace.dart';
+import '../files/vault_password_dialog.dart';
+import 'backup_dialog.dart';
+import 'telegram_group_dialog.dart';
 import 'topic_files_dialog.dart';
 
 Future<void> showStorageTopics(
@@ -9,10 +14,17 @@ Future<void> showStorageTopics(
   StorageTransport storage,
   StorageScope group,
   LocalVault? vault,
-) => showDialog<void>(
-  context: context,
-  builder: (_) =>
-      _StorageTopicsDialog(storage: storage, group: group, vault: vault),
+  TelegramWorkspace workspace,
+) => showTelegramGroupDialog(
+  context,
+  workspace,
+  group,
+  (_) => _StorageTopicsDialog(
+    storage: storage,
+    group: group,
+    vault: vault,
+    workspace: workspace,
+  ),
 );
 
 class _StorageTopicsDialog extends StatefulWidget {
@@ -20,11 +32,13 @@ class _StorageTopicsDialog extends StatefulWidget {
     required this.storage,
     required this.group,
     required this.vault,
+    required this.workspace,
   });
 
   final StorageTransport storage;
   final StorageScope group;
   final LocalVault? vault;
+  final TelegramWorkspace workspace;
 
   @override
   State<_StorageTopicsDialog> createState() => _StorageTopicsState();
@@ -34,6 +48,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   final _topics = <StorageTopicRef, StorageTopic>{};
   StorageTopicCursor? _cursor;
   StorageGroup? _group;
+  StorageTopicRef? _backupTopic;
   String? _error;
   var _loading = false;
   var _end = false;
@@ -60,6 +75,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
               : 'Themen konnten nicht geladen oder geändert werden.',
         );
       }
+    } on Object {
+      if (mounted)
+        setState(
+          () => _error = 'Die Aktion konnte nicht abgeschlossen werden.',
+        );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -69,9 +89,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
 
   Future<void> _reset() async {
     final group = await widget.storage.inspectGroup(widget.group);
+    final backup = await widget.workspace.readBackupTopic();
     if (!mounted) return;
     setState(() {
       _group = group;
+      _backupTopic = backup;
       _topics.clear();
       _cursor = null;
       _end = false;
@@ -93,9 +115,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
 
   Future<void> _name([StorageTopic? topic]) async {
     var name = topic?.name ?? '';
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final selected = await showTelegramGroupDialog<String>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
         title: Text(topic == null ? 'Neues Thema' : 'Thema umbenennen'),
         content: TextFormField(
           initialValue: name,
@@ -133,9 +157,11 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   });
 
   Future<void> _delete(StorageTopic topic) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
+    final confirmed = await showTelegramGroupDialog<bool>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
         title: Text('„${topic.name}“ löschen'),
         content: const Text(
           'Telegram löscht das Thema mit den darin gespeicherten Dokumenten.',
@@ -159,6 +185,158 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
     });
   }
 
+  Future<void> _openTopic(StorageTopic topic) async {
+    try {
+      final backup = await widget.workspace.readBackupTopic();
+      if (!mounted) return;
+      await showTopicFiles(
+        context,
+        widget.storage,
+        topic,
+        widget.vault,
+        workspace: widget.workspace,
+        canSend: _group?.canSendDocuments == true,
+        connectivity: widget.workspace.connectivityFor(widget.storage),
+        backupBound: backup == topic.ref,
+        canBindBackup: backup == null && topic.name == '_backend',
+        bindBackup: widget.workspace.bindBackupTopic,
+      );
+      if (!mounted) return;
+      final updated = await widget.workspace.readBackupTopic();
+      if (mounted) setState(() => _backupTopic = updated);
+    } on Object {
+      if (mounted)
+        setState(() => _error = 'Das Thema konnte nicht geöffnet werden.');
+    }
+  }
+
+  Future<void> _openBoundBackup(StorageTopicRef ref) => _run(() async {
+    final storage = widget.storage;
+    final vault = widget.vault;
+    if (vault == null) return;
+    final topic = storage is StorageTopicLookup
+        ? await (storage as StorageTopicLookup).inspectTopic(ref)
+        : _topics[ref];
+    if (topic == null || topic.ref != ref) {
+      if (mounted)
+        setState(
+          () => _error = 'Das gespeicherte Backup-Thema ist nicht verfügbar.',
+        );
+      return;
+    }
+    if (!mounted) return;
+    await showTopicBackups(
+      context,
+      storage,
+      topic,
+      vault,
+      workspace: widget.workspace,
+      alreadyBound: true,
+      bind: () => widget.workspace.bindBackupTopic(ref),
+    );
+  });
+
+  Future<void> _discoverBackups() => _run(() async {
+    final vault = widget.vault;
+    if (vault == null) return;
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    final result = await TelegramBackupDiscovery(
+      vault,
+      widget.storage,
+      scope: widget.group,
+    ).discover(password: password);
+    if (!mounted) return;
+    if (result.candidates.isEmpty) {
+      setState(
+        () => _error = result.incomplete
+            ? 'In den geprüften Themen wurde keine gültige Sicherung gefunden. Die Suche ist unvollständig.'
+            : 'Für diesen Tresor wurden keine gültigen Sicherungen gefunden.',
+      );
+      return;
+    }
+    final chosen = await showTelegramGroupDialog<StorageTopic>(
+      context,
+      widget.workspace,
+      widget.group,
+      (dialog) => AlertDialog(
+        title: const Text('Backup-Thema auswählen'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (result.incomplete)
+              const Text(
+                'Weitere Sicherungen können in ungeprüften Themen liegen.',
+              ),
+            for (final topic in result.candidates)
+              ListTile(
+                title: Text(topic.name),
+                subtitle: Text('Thema #${topic.ref.topicId}'),
+                onTap: () => Navigator.pop(dialog, topic),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Abbrechen'),
+          ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await widget.workspace.bindBackupTopic(chosen.ref);
+    if (mounted) setState(() => _backupTopic = chosen.ref);
+  });
+
+  Future<void> _createBackupTopic() => _run(() async {
+    final confirmed = await _confirmBackupAction(
+      'Backup-Thema anlegen',
+      'Ein neues Thema namens „_backend“ wird in dieser Speichergruppe angelegt und für künftige Ordner-Backups verwendet.',
+    );
+    if (!confirmed || !mounted) return;
+    if (await widget.workspace.readBackupTopic() != null) {
+      await _reset();
+      return;
+    }
+    final topic = await widget.storage.createTopic(widget.group, '_backend');
+    await widget.workspace.bindBackupTopic(topic.ref);
+    await _reset();
+  });
+
+  Future<void> _forgetBackupTopic(StorageTopicRef ref) => _run(() async {
+    final confirmed = await _confirmBackupAction(
+      'Backup-Themenbindung lösen',
+      'Dieses Gerät gibt die Verknüpfung zum bisherigen Backup-Thema frei. Danach kannst du ein vorhandenes Thema auswählen oder ein neues anlegen.',
+    );
+    if (!confirmed || !mounted) return;
+    await widget.workspace.forgetBackupTopic(ref);
+    if (mounted) setState(() => _backupTopic = null);
+  });
+
+  Future<bool> _confirmBackupAction(String title, String message) async =>
+      await showTelegramGroupDialog<bool>(
+        context,
+        widget.workspace,
+        widget.group,
+        (dialog) => AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Bestätigen'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
@@ -171,22 +349,36 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
           if (_loading) const LinearProgressIndicator(),
           if (_error case final error?)
             Semantics(liveRegion: true, child: Text(error)),
+          if (widget.vault != null && _group != null) ...[
+            if (_backupTopic case final backup?) ...[
+              OutlinedButton.icon(
+                onPressed: _loading ? null : () => _openBoundBackup(backup),
+                icon: const Icon(Icons.settings_backup_restore_outlined),
+                label: const Text('Ordner-Backups öffnen'),
+              ),
+              TextButton(
+                onPressed: _loading ? null : () => _forgetBackupTopic(backup),
+                child: const Text('Backup-Themenbindung lösen'),
+              ),
+            ] else ...[
+              OutlinedButton.icon(
+                onPressed: _loading ? null : _discoverBackups,
+                icon: const Icon(Icons.search),
+                label: const Text('Vorhandene Backup-Themen suchen'),
+              ),
+              if (_group?.canCreateTopics == true)
+                TextButton(
+                  onPressed: _loading ? null : _createBackupTopic,
+                  child: const Text('Backup-Thema anlegen'),
+                ),
+            ],
+          ],
           if (!_loading && _topics.isEmpty && _end)
             const Text('Keine Themen gefunden.'),
           for (final topic in _topics.values)
             ListTile(
               title: Text(topic.name),
-              onTap: _loading
-                  ? null
-                  : () {
-                      showTopicFiles(
-                        context,
-                        widget.storage,
-                        topic,
-                        widget.vault,
-                        canSend: _group?.canSendDocuments == true,
-                      );
-                    },
+              onTap: _loading ? null : () => _openTopic(topic),
               subtitle: topic.isClosed ? const Text('Geschlossen') : null,
               trailing: _group?.canManageTopics == true || topic.isOwned
                   ? PopupMenuButton<String>(

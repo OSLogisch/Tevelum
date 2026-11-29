@@ -10,10 +10,11 @@ import '../../services/storage_transport.dart';
 /// must be private to the application and excluded from device backup.
 final class TdlibBackupTransport implements BackupTransport {
   TdlibBackupTransport(this._storage, this._topic, this._scratch);
+  TdlibBackupTransport.readOnly(this._storage, this._topic) : _scratch = null;
 
   final StorageTransport _storage;
   final StorageTopicRef _topic;
-  final Directory _scratch;
+  final Directory? _scratch;
 
   static final _name = RegExp(r'^[0-9a-f]{32}\.tvlb$');
   static const _outgoingLimit =
@@ -24,13 +25,22 @@ final class TdlibBackupTransport implements BackupTransport {
       TvlHeader.length + 27 * TvlHeader.maxMetadataBytes;
 
   @override
-  Stream<BackupDocument> listNewestFirst() async* {
+  Stream<BackupDocument> listNewestFirst({
+    int? maxPages,
+    void Function()? onPageLimit,
+  }) async* {
     int? cursor;
     int? last;
+    var pages = 0;
     final cursors = <int>{};
     final seen = <int>{};
     do {
+      if (maxPages != null && pages >= maxPages) {
+        onPageLimit?.call();
+        return;
+      }
       final page = await _storage.listDocuments(_topic, cursor: cursor);
+      pages++;
       final documents = page.items.toList()
         ..sort((a, b) => b.ref.messageId.compareTo(a.ref.messageId));
       for (final document in documents) {
@@ -48,7 +58,10 @@ final class TdlibBackupTransport implements BackupTransport {
   }
 
   @override
-  Stream<List<int>> open(BackupDocument document) async* {
+  Stream<List<int>> open(
+    BackupDocument document, {
+    int Function(int? size, int maxBytes)? downloadBudget,
+  }) async* {
     final id = int.tryParse(document.id);
     if (id == null ||
         id <= 0 ||
@@ -67,15 +80,17 @@ final class TdlibBackupTransport implements BackupTransport {
         'Backup size invalid',
       );
     }
+    final maxBytes =
+        downloadBudget?.call(size, _incomingLimit) ?? size ?? _incomingLimit;
     final file = await downloadStorageDocument(
       _storage,
       ref,
-      maxBytes: size ?? _incomingLimit,
+      maxBytes: maxBytes,
     );
     try {
       final input = await file.open();
       try {
-        var remaining = _incomingLimit;
+        var remaining = maxBytes;
         while (true) {
           final bytes = await input.read(
             min(TvlRecords.maxPlaintextBytes, remaining + 1),
@@ -104,8 +119,10 @@ final class TdlibBackupTransport implements BackupTransport {
     Stream<List<int>> ciphertext,
   ) async {
     if (!_validName(name)) throw _invalid;
-    await _scratch.create(recursive: true);
-    final directory = await _scratch.createTemp('backup-send-');
+    final scratch = _scratch;
+    if (scratch == null) throw UnsupportedError('Read-only backup transport');
+    await scratch.create(recursive: true);
+    final directory = await scratch.createTemp('backup-send-');
     var dispatchStarted = false;
     var confirmed = false;
     try {

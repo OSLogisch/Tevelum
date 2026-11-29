@@ -1,5 +1,6 @@
 import Darwin
 import Flutter
+import LocalAuthentication
 import Security
 import UIKit
 
@@ -21,6 +22,12 @@ import UIKit
     )
     documentChannel.setMethodCallHandler(documentSources.handle)
   }
+}
+
+enum PrivateStoragePaths {
+  static let rootName = "TevelumPrivateStorage-v1"
+  static let restoreScratchName = "restore-scratch"
+  static let restoreScratchComponents = [rootName, restoreScratchName]
 }
 
 private enum StorageFailure: String, Error {
@@ -53,7 +60,9 @@ private final class PrivateStorage {
       let id = try recordID(arguments)
       return try readSecret(id).map { FlutterStandardTypedData(bytes: $0) }
     case "secretWrite":
-      guard arguments["access"] as? String == "deviceBound" else {
+      let id = try recordID(arguments)
+      let presence = requiresUserPresence(id)
+      guard arguments["access"] as? String == (presence ? "userPresence" : "deviceBound") else {
         throw StorageFailure.unavailable
       }
       guard let value = arguments["value"] as? FlutterStandardTypedData,
@@ -61,13 +70,14 @@ private final class PrivateStorage {
       else {
         throw StorageFailure.accessDenied
       }
-      try writeSecret(recordID(arguments), value: value.data)
+      try writeSecret(id, value: value.data)
       return nil
     case "secretDelete":
       try deleteSecret(recordID(arguments))
       return nil
-    case "backupDirectory":
-      let directory = try storageRoot().appendingPathComponent("backups", isDirectory: true)
+    case "backupDirectory", "restoreScratchDirectory":
+      let name = call.method == "backupDirectory" ? "backups" : PrivateStoragePaths.restoreScratchName
+      let directory = try storageRoot().appendingPathComponent(name, isDirectory: true)
       try ensureDirectory(directory)
       return directory.path
     case "sessionAcquire":
@@ -151,16 +161,38 @@ private final class PrivateStorage {
 
   private func secretQuery(_ id: String) throws -> [String: Any] {
     let installation = try installationID()
+    // Use a new service for presence records so legacy device-bound records
+    // cannot be read or replaced as if they had a presence policy.
+    let service = requiresUserPresence(id)
+      ? "app.tevelum.private-storage.user-presence.v1"
+      : "app.tevelum.private-storage.v1"
     return [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "app.tevelum.private-storage.v1",
+      kSecAttrService as String: service,
       kSecAttrAccount as String: "\(installation).\(id)",
       kSecAttrSynchronizable as String: false,
     ]
   }
 
+  private func requiresUserPresence(_ id: String) -> Bool {
+    id.hasPrefix("vaultQuickAccess.")
+  }
+
+  private func userPresenceContext(reason: String) -> LAContext {
+    let context = LAContext()
+    context.localizedReason = reason
+    return context
+  }
+
   private func readSecret(_ id: String) throws -> Data? {
     var query = try secretQuery(id)
+    let context = requiresUserPresence(id)
+      ? userPresenceContext(reason: "Tevelum-Tresor entsperren")
+      : nil
+    defer { context?.invalidate() }
+    if let context {
+      query[kSecUseAuthenticationContext as String] = context
+    }
     query[kSecReturnData as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     var value: CFTypeRef?
@@ -174,16 +206,30 @@ private final class PrivateStorage {
   }
 
   private func writeSecret(_ id: String, value: Data) throws {
-    let query = try secretQuery(id)
+    var query = try secretQuery(id)
+    let context = requiresUserPresence(id)
+      ? userPresenceContext(reason: "Geschützten Tevelum-Tresorschlüssel ersetzen")
+      : nil
+    defer { context?.invalidate() }
+    if let context {
+      query[kSecUseAuthenticationContext as String] = context
+    }
     var item = query
-    item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    if context != nil {
+      guard let control = SecAccessControlCreateWithFlags(
+        nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil
+      ) else { throw StorageFailure.unavailable }
+      item[kSecAttrAccessControl as String] = control
+    } else {
+      item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    }
     item[kSecValueData as String] = value
     let status = SecItemAdd(item as CFDictionary, nil)
     if status == errSecDuplicateItem {
-      let changes: [String: Any] = [
-        kSecValueData as String: value,
-        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-      ]
+      var changes: [String: Any] = [kSecValueData as String: value]
+      if context == nil {
+        changes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      }
       try checkKeychainStatus(SecItemUpdate(query as CFDictionary, changes as CFDictionary))
     } else {
       try checkKeychainStatus(status)
@@ -255,7 +301,7 @@ private final class PrivateStorage {
   private func storageRoot() throws -> URL {
     var root = try manager
       .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-      .appendingPathComponent("TevelumPrivateStorage-v1", isDirectory: true)
+      .appendingPathComponent(PrivateStoragePaths.rootName, isDirectory: true)
     try ensureDirectory(root)
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true

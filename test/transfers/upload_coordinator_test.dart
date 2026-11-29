@@ -74,6 +74,23 @@ void main() {
     journal = openJournal();
   }
 
+  test('pauses after staging without journaling an unsent intent', () async {
+    final staging = _Staging();
+    final wire = _Wire(() => journal);
+    final coordinator = UploadCoordinator(journal, staging, wire);
+
+    final result = await coordinator.resume(
+      _id,
+      shouldPause: () async => staging.built.isNotEmpty,
+    );
+
+    expect(result, UploadResult.paused);
+    expect(journal.checkpoint(_id).nextOrdinal, 1);
+    expect(journal.readPart(_id, 1), isNull);
+    expect(wire.sends, isEmpty);
+    expect(staging.released, isEmpty);
+  });
+
   test(
     'reconciles a lost receipt after restart and sends the manifest last',
     () async {

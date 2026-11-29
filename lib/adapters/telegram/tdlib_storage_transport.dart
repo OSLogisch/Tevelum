@@ -9,7 +9,7 @@ import 'tdlib_client.dart';
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
 final class TdlibStorageTransport
-    implements StorageTransport, BoundedStorageDownloads {
+    implements StorageTransport, StorageTopicLookup, BoundedStorageDownloads {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -29,6 +29,8 @@ final class TdlibStorageTransport
   final TdlibClient _client;
   final int accountId;
   final bool Function() _isAccountReady;
+
+  bool get isReady => _isAccountReady();
   final Duration confirmationTimeout;
   final Directory? downloadCache;
 
@@ -318,6 +320,12 @@ final class TdlibStorageTransport
         await _request('deleteForumTopic', _topicIds(ref), expects: 'ok');
       });
 
+  @override
+  Future<StorageTopic> inspectTopic(StorageTopicRef ref) => _mapped(() async {
+    await _loadGroup(ref.scope);
+    return _readTopic(ref);
+  });
+
   Future<StorageTopic> _readTopic(StorageTopicRef ref) async {
     final response = await _request(
       'getForumTopic',
@@ -407,14 +415,24 @@ final class TdlibStorageTransport
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
   }) => _mapped(() async {
-    await _loadGroup(ref.topic.scope);
-    return (await _loadDocument(ref, includeNonstandardName)).document;
+    try {
+      await _loadGroup(ref.topic.scope);
+    } on TdlibRequestError catch (error) {
+      if (error.code != 404) rethrow;
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    return (await _loadDocument(
+      ref,
+      includeNonstandardName,
+      exact: true,
+    )).document;
   });
 
   Future<({StorageDocument document, int fileId})> _loadDocument(
     StorageDocumentRef ref,
-    bool includeNonstandardName,
-  ) async {
+    bool includeNonstandardName, {
+    bool exact = false,
+  }) async {
     final message = await _request('getMessage', {
       'chat_id': ref.topic.scope.chatId,
       'message_id': ref.messageId,
@@ -425,7 +443,11 @@ final class TdlibStorageTransport
       includeNonstandardName: includeNonstandardName,
     );
     if (candidate == null || candidate.document.ref != ref) {
-      throw const StorageTransportException(StorageTransportProblem.notFound);
+      throw StorageTransportException(
+        exact
+            ? StorageTransportProblem.invalidDocument
+            : StorageTransportProblem.notFound,
+      );
     }
     return candidate;
   }

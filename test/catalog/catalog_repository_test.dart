@@ -7,6 +7,7 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/services/backup_snapshot.dart';
 
 void _openSqliteForLinux() => open.overrideFor(
   OperatingSystem.linux,
@@ -87,6 +88,204 @@ void main() {
     expect(repository.revision, 3);
   });
 
+  test('moves topic placements atomically within one account and chat', () {
+    final destination = _id(2);
+    repository.createFolder(id: destination, name: 'Reports');
+    final foreign = open(workspace: 9);
+    addTearDown(foreign.close);
+    foreign.createFolder(id: _id(3), name: 'Other workspace');
+    expect(
+      repository.topicPlacements(accountId: 7, chat: '-42', topicIds: ['0']),
+      isEmpty,
+    );
+    expect(
+      () => repository.moveTopics(
+        accountId: 7,
+        chat: '-42',
+        topicIds: ['0', '2'],
+        parent: _id(3),
+      ),
+      throwsA(
+        isA<CatalogException>().having(
+          (error) => error.code,
+          'code',
+          CatalogError.missingFolder,
+        ),
+      ),
+    );
+    expect(
+      () => repository.moveTopics(
+        accountId: 7,
+        chat: '-42',
+        topicIds: ['0', '-2'],
+        parent: destination,
+      ),
+      throwsArgumentError,
+    );
+    expect(repository.revision, 1);
+    expect(
+      repository.topicsInFolder(accountId: 7, chat: '-42', parent: destination),
+      isEmpty,
+    );
+
+    repository.moveTopics(
+      accountId: 7,
+      chat: '-42',
+      topicIds: ['2', '0', '2'],
+      parent: destination,
+    );
+    expect(
+      repository.topicPlacements(
+        accountId: 7,
+        chat: '-42',
+        topicIds: ['0', '1', '2'],
+      ),
+      {
+        '0': (parent: destination, order: 1),
+        '2': (parent: destination, order: 0),
+      },
+    );
+    expect(
+      repository.topicPlacements(accountId: 8, chat: '-42', topicIds: ['0']),
+      isEmpty,
+    );
+    expect(
+      repository.topicPlacements(accountId: 7, chat: '-43', topicIds: ['0']),
+      isEmpty,
+    );
+    expect(
+      foreign.topicPlacements(accountId: 7, chat: '-42', topicIds: ['0']),
+      isEmpty,
+    );
+    expect(repository.revision, 2);
+
+    repository.moveTopics(
+      accountId: 7,
+      chat: '-42',
+      topicIds: ['0'],
+      parent: destination,
+    );
+    expect(repository.revision, 2);
+    repository.moveTopics(accountId: 7, chat: '-42', topicIds: ['0', '1']);
+    expect(repository.revision, 3);
+    expect(repository.topicsInFolder(accountId: 7, chat: '-42'), [
+      (id: '0', order: 0),
+    ]);
+    expect(
+      repository
+          .readBackupTree(accountId: 7, chat: '-42')
+          .topics
+          .map((topic) => (topic.topic, topic.parent, topic.order)),
+      [('0', null, 0), ('2', destination, 0)],
+    );
+  });
+
+  test(
+    'paginates restored refs in order and preserves refs outside the move',
+    () {
+      final folder = _id(2);
+      final snapshot = BackupSnapshot(
+        id: _id(3),
+        vault: _id(1),
+        chat: '-42',
+        device: _id(4),
+        created: DateTime.utc(2026, 1, 1),
+        generation: 1,
+        parents: const [],
+        folders: [
+          BackupFolder(id: folder, name: 'Reports', parent: null, order: 0),
+        ],
+        topics: [
+          for (var i = 100; i < 152; i++)
+            BackupTopic(topic: '$i', parent: folder, order: 9),
+          const BackupTopic(topic: '50', parent: null, order: 80),
+        ],
+      );
+      expect(
+        repository.restoreBackupIfCurrent(
+          0,
+          snapshot,
+          accountId: 7,
+          chat: '-42',
+        ),
+        isTrue,
+      );
+      final first = repository.topicsInFolder(
+        accountId: 7,
+        chat: '-42',
+        parent: folder,
+      );
+      expect(first, hasLength(50));
+      expect(first.first, (id: '100', order: 9));
+      expect(first.last, (id: '149', order: 9));
+      expect(
+        repository.topicsInFolder(
+          accountId: 7,
+          chat: '-42',
+          parent: folder,
+          after: first.last,
+        ),
+        [(id: '150', order: 9), (id: '151', order: 9)],
+      );
+
+      repository.moveTopics(accountId: 7, chat: '-42', topicIds: ['150']);
+      final tree = repository.readBackupTree(accountId: 7, chat: '-42');
+      expect(tree.revision, 2);
+      expect(tree.savedRevision, 1);
+      expect(tree.topics, hasLength(53));
+      expect(
+        repository.topicPlacements(
+          accountId: 7,
+          chat: '-42',
+          topicIds: ['50', '150', '151'],
+        ),
+        {
+          '50': (parent: null, order: 80),
+          '150': (parent: null, order: 81),
+          '151': (parent: folder, order: 9),
+        },
+      );
+    },
+  );
+
+  test(
+    'accounts for topic leaves when moving folders up to the depth limit',
+    () {
+      final parent = _id(2);
+      final child = _id(3);
+      repository.createFolder(id: parent, name: 'Parent');
+      repository.createFolder(id: child, name: 'Child', parent: parent);
+      repository.moveTopics(
+        accountId: 7,
+        chat: '-42',
+        topicIds: ['22'],
+        parent: child,
+      );
+      String? deepest;
+      for (var i = 4; i < 258; i++) {
+        final folder = _id(i);
+        repository.createFolder(id: folder, name: 'Ancestor', parent: deepest);
+        deepest = folder;
+      }
+      final revision = repository.revision;
+      expect(
+        () => repository.moveFolder(parent, parent: deepest, order: 0),
+        throwsA(
+          isA<CatalogException>().having(
+            (error) => error.code,
+            'code',
+            CatalogError.limit,
+          ),
+        ),
+      );
+      expect(repository.revision, revision);
+      expect(
+        repository.topicsInFolder(accountId: 7, chat: '-42', parent: child),
+        [(id: '22', order: 0)],
+      );
+    },
+  );
+
   test('normalizes Unicode prefixes and checks words beyond 16 scalars', () {
     repository.createFolder(id: _id(2), name: 'Énergie 東京 Straße １２３');
     repository.putFile(id: _id(3), name: 'abcdefghijklmnop-Archive');
@@ -105,6 +304,38 @@ void main() {
     repository.renameFolder(_id(2), 'Praxis');
     expect(repository.search('éner'), isEmpty);
     expect(repository.search('prax').single.id, _id(2));
+  });
+
+  test('reads encrypted file details alongside legacy metadata', () {
+    const size = 123456789123;
+    final uploaded = DateTime.utc(2025, 3, 9, 12);
+    final modified = DateTime.utc(2024, 12, 2, 14);
+    repository.putFile(id: _id(2), name: 'Legacy', mime: 'text/plain');
+    repository.putFile(
+      id: _id(3),
+      name: 'Detailed',
+      size: size,
+      uploaded: uploaded,
+      modified: modified,
+    );
+    repository.close();
+    repository = open();
+
+    final [legacy, detailed] = repository.listChildren(CatalogItemKind.file);
+    expect(legacy.mime, 'text/plain');
+    expect(legacy.size, isNull);
+    expect(legacy.uploaded, isNull);
+    expect(legacy.modified, isNull);
+    expect(detailed.size, size);
+    expect(detailed.uploaded, uploaded);
+    expect(detailed.modified, modified);
+    expect(repository.search('detail').single.size, size);
+    for (final file in directory.listSync().whereType<File>()) {
+      final contents = String.fromCharCodes(file.readAsBytesSync());
+      expect(contents, isNot(contains(size.toString())));
+      expect(contents, isNot(contains(uploaded.toIso8601String())));
+      expect(contents, isNot(contains(modified.toIso8601String())));
+    }
   });
 
   test('paginates children and search stably across equal sort values', () {

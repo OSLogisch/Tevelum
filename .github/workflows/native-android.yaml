@@ -27,17 +27,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build gperf tcl libssl-dev zlib1g-dev
-          sdkmanager "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" 'platforms;android-36'
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS_VERSION" 'platforms;android-36'
       - name: Bootstrap and compile native libraries
         run: |
+          df -h .
           flutter pub get --enforce-lockfile
           dart run tool/bootstrap_native.dart android
           python3 native/android/build.py --ndk "$ANDROID_HOME/ndk/$NDK_VERSION" \
             --abi arm64-v8a --abi x86_64
+      - name: Discard native build intermediates
+        run: |
+          df -h .
+          du -sh build/native/android/work
+          # Gradle packaging and APK verification use the staged jniLibs.
+          rm -rf -- build/native/android/work
+          df -h .
       - name: Build unsigned per-ABI release APKs
         run: |
-          flutter build apk --release --split-per-abi --no-pub \
+          flutter build apk --release --split-per-abi \
             --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.lock
       - name: Verify APK contents and 16 KiB ZIP alignment
         run: |
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"

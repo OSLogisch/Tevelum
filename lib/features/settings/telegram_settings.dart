@@ -4,6 +4,7 @@ import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import 'offline_remote_catalog_dialog.dart';
 import 'storage_group_dialog.dart';
 import 'storage_topics_dialog.dart';
 
@@ -35,11 +36,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _refreshProfile() async {
     try {
-      final configured = await widget.workspace?.hasProfile() ?? false;
+      final autoOpen = await widget.workspace?.autoOpen();
       final group = await widget.workspace?.readGroup();
       if (mounted) {
         setState(() {
-          _configured = configured;
+          _configured = autoOpen != null;
+          if (autoOpen != null) _autoOpen = autoOpen;
           _scope = group;
         });
       }
@@ -103,16 +105,25 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _selectGroup(TelegramWorkspace workspace) async {
     final storage = workspace.storage;
-    if (storage == null) return;
-    final scope = await showStorageGroups(context, storage);
+    final authorization = workspace.auth.readyAuthorization;
+    if (storage == null || authorization == null) return;
+    final scope = await showStorageGroups(
+      context,
+      storage,
+      workspace,
+      authorization,
+    );
     if (scope != null && mounted) {
-      await _run(() => workspace.selectGroup(scope));
+      await _run(
+        () => workspace.selectGroup(scope, authorization: authorization),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
+    final isIOS = Theme.of(context).platform == TargetPlatform.iOS;
     if (workspace == null || !workspace.liveApproved) {
       return ListTile(
         leading: const Icon(Icons.link_off),
@@ -120,6 +131,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         subtitle: Text(
           workspace == null
               ? 'Kein Telegram-Profil eingerichtet'
+              : isIOS
+              ? 'Die Telegram-Anmeldung ist in dieser Version deaktiviert. '
+                    'Deinen Tresor kannst du offline verwenden.'
               : 'Telegram ist für diesen Build gesperrt.',
         ),
       );
@@ -132,6 +146,19 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         final state = snapshot.data ?? auth.state;
         final step = state.step;
         final problem = _problem(state.problem);
+        void submitLogin() {
+          if (_working) return;
+          _run(() {
+            final input = _input.text;
+            _input.clear();
+            return switch (step) {
+              TelegramAuthStep.phone => auth.submitPhone(input),
+              TelegramAuthStep.code => auth.submitCode(input),
+              _ => auth.submitPassword(input),
+            };
+          });
+        }
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -177,6 +204,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                               active,
                               _scope!,
                               widget.vault,
+                              workspace,
                             );
                         },
                   child: const Text('Themen der Speichergruppe'),
@@ -191,24 +219,29 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 obscureText: step != TelegramAuthStep.phone,
                 autocorrect: false,
                 enableSuggestions: false,
-                keyboardType: step == TelegramAuthStep.phone
-                    ? TextInputType.phone
-                    : TextInputType.text,
+                keyboardType: switch (step) {
+                  TelegramAuthStep.phone => TextInputType.phone,
+                  TelegramAuthStep.code when isIOS => TextInputType.number,
+                  _ => TextInputType.text,
+                },
+                autofillHints: isIOS
+                    ? switch (step) {
+                        TelegramAuthStep.phone => const [
+                          AutofillHints.telephoneNumber,
+                        ],
+                        TelegramAuthStep.code => const [
+                          AutofillHints.oneTimeCode,
+                        ],
+                        _ => null,
+                      }
+                    : null,
+                textInputAction: isIOS ? TextInputAction.go : null,
+                onSubmitted: isIOS ? (_) => submitLogin() : null,
                 decoration: InputDecoration(labelText: _label(state)),
               ),
               const SizedBox(height: 8),
               FilledButton(
-                onPressed: _working
-                    ? null
-                    : () => _run(() {
-                        final input = _input.text;
-                        _input.clear();
-                        return switch (step) {
-                          TelegramAuthStep.phone => auth.submitPhone(input),
-                          TelegramAuthStep.code => auth.submitCode(input),
-                          _ => auth.submitPassword(input),
-                        };
-                      }),
+                onPressed: _working ? null : submitLogin,
                 child: const Text('Weiter'),
               ),
             ] else if (step == TelegramAuthStep.extraVerification)
@@ -218,9 +251,20 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             else if (_configured)
               FilledButton(
                 onPressed: _working ? null : () => _run(workspace.start),
-                child: const Text('Telegram öffnen'),
+                child: Text(
+                  state.problem == TelegramAuthProblem.sessionRevoked
+                      ? 'Erneut bei Telegram anmelden'
+                      : 'Telegram öffnen',
+                ),
               )
             else ...[
+              if (isIOS) ...[
+                const Text(
+                  'Gib die API-ID und den API-Hash für Tevelum ein. '
+                  'Die Zugangsdaten werden auf diesem Gerät gespeichert.',
+                ),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 controller: _apiId,
                 keyboardType: TextInputType.number,
@@ -264,8 +308,16 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             ],
             if (_configured) ...[
               const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _autoOpen,
+                onChanged: _working
+                    ? null
+                    : (value) => _run(() => workspace.setAutoOpen(value)),
+                title: const Text('Telegram beim Start öffnen'),
+              ),
               OutlinedButton(
-                onPressed: _working ? null : () => _run(auth.close),
+                onPressed: _working ? null : () => _run(workspace.workOffline),
                 child: const Text('Offline arbeiten'),
               ),
               if (step == TelegramAuthStep.ready)
@@ -278,6 +330,20 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 child: const Text('Nur von diesem Gerät entfernen'),
               ),
             ],
+            if (_scope case final scope? when workspace.canReadGroup(scope))
+              if (widget.vault case final vault?)
+                OutlinedButton.icon(
+                  onPressed: _working
+                      ? null
+                      : () => showOfflineRemoteCatalog(
+                          context,
+                          vault,
+                          scope,
+                          workspace: workspace,
+                        ),
+                  icon: const Icon(Icons.inventory_2_outlined),
+                  label: const Text('Gespeicherten Telegram-Katalog öffnen'),
+                ),
           ],
         );
       },

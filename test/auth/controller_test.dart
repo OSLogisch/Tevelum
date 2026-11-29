@@ -2,11 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/features/settings/storage_group_dialog.dart';
+import 'package:tevelum/features/settings/telegram_group_dialog.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_workspace.dart';
 
 class _Secrets implements DeviceSecretStore {
   final records = <DeviceSecretId, Uint8List>{};
@@ -72,6 +77,7 @@ class _Wire implements TdlibWire {
   final _events = StreamController<TdlibJson>.broadcast(sync: true);
   final requests = <TdlibJson>[];
   final replies = <String, TdlibJson>{};
+  final deferred = <String>{};
 
   @override
   Stream<TdlibJson> get messages => _events.stream;
@@ -85,10 +91,13 @@ class _Wire implements TdlibWire {
     final type = request['@type']! as String;
     if (type == 'close') {
       unawaited(finish());
-    } else {
-      final response = replies.remove(type) ?? {'@type': 'ok'};
-      _events.add({...response, '@extra': request['@extra']});
+    } else if (!deferred.contains(type)) {
+      respond(request, replies.remove(type) ?? {'@type': 'ok'});
     }
+  }
+
+  void respond(TdlibJson request, TdlibJson response) {
+    _events.add({...response, '@extra': request['@extra']});
   }
 
   void auth(String step, [TdlibJson metadata = const {}]) {
@@ -109,6 +118,22 @@ class _Wire implements TdlibWire {
     auth('Closed');
     await _events.close();
   }
+}
+
+final class _GroupList implements StorageTransport {
+  const _GroupList(this.group);
+  final StorageGroup group;
+
+  @override
+  Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
+    StorageGroupCursor? cursor,
+  }) async => StoragePage([group], null);
+
+  @override
+  Future<StorageGroup> inspectGroup(StorageScope scope) async => group;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Fixture {
@@ -162,6 +187,370 @@ void main() {
   });
 
   tearDown(() => auth.dispose());
+
+  testWidgets('group views close access after their authorization changes', (
+    tester,
+  ) async {
+    const scope = (accountId: 42, chatId: -12);
+    final (workspace, wire) = (await tester.runAsync(() async {
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      );
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      final ready = workspace.auth.states.firstWhere(
+        (state) => state.onlineReady,
+      );
+      wire.connection('Ready');
+      wire.replies['getMe'] = {'@type': 'user', 'id': scope.accountId};
+      wire.auth('Ready');
+      await ready.timeout(const Duration(seconds: 2));
+      return (workspace, wire);
+    }))!;
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Column(
+              children: [
+                TextButton(
+                  onPressed: () => showTelegramGroupDialog(
+                    context,
+                    workspace,
+                    scope,
+                    (_) => const AlertDialog(
+                      content: Text('Privater Katalogeintrag'),
+                    ),
+                  ),
+                  child: const Text('Katalog öffnen'),
+                ),
+                TextButton(
+                  onPressed: () => showStorageGroups(
+                    context,
+                    const _GroupList(
+                      StorageGroup(
+                        scope: scope,
+                        title: 'Private Testgruppe',
+                        memberCount: 1,
+                        autoDelete: Duration.zero,
+                        canSendDocuments: true,
+                        canCreateTopics: true,
+                        canManageTopics: true,
+                        canDeleteMessages: true,
+                      ),
+                    ),
+                    workspace,
+                    workspace.auth.readyAuthorization!,
+                  ),
+                  child: const Text('Gruppenliste öffnen'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Katalog öffnen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Privater Katalogeintrag'), findsOneWidget);
+
+      Future<void> switchAccount(int id) async {
+        await tester.runAsync(() async {
+          final ready = workspace.auth.states.firstWhere(
+            (state) => state.accountId == id,
+          );
+          wire.auth('WaitPhoneNumber');
+          wire.replies['getMe'] = {'@type': 'user', 'id': id};
+          wire.auth('Ready');
+          await ready.timeout(const Duration(seconds: 2));
+        });
+        await tester.pumpAndSettle();
+        expect(workspace.auth.state.accountId, id);
+      }
+
+      await switchAccount(43);
+      expect(find.text('Privater Katalogeintrag'), findsNothing);
+      expect(find.textContaining('anderen Telegram-Konto'), findsOneWidget);
+      await switchAccount(42);
+      expect(find.text('Privater Katalogeintrag'), findsNothing);
+      await tester.tap(find.text('Schließen'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+
+      await tester.tap(find.text('Gruppenliste öffnen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Private Testgruppe'), findsOneWidget);
+      await tester.tap(find.text('Private Testgruppe'));
+      await tester.pumpAndSettle();
+      final confirm = find.widgetWithText(FilledButton, 'Auswählen');
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+      Future<void> connection(
+        String native,
+        TelegramConnection expected,
+      ) async {
+        await tester.runAsync(() async {
+          final changed = workspace.auth.states.firstWhere(
+            (state) => state.connection == expected,
+          );
+          wire.connection(native);
+          await changed.timeout(const Duration(seconds: 2));
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await connection('WaitingForNetwork', TelegramConnection.offline);
+      expect(find.text('Private Testgruppe'), findsOneWidget);
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await connection('Ready', TelegramConnection.online);
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+
+      final authorization = workspace.auth.readyAuthorization!;
+      await switchAccount(42);
+      expect(find.text('Private Testgruppe'), findsNothing);
+      expect(confirm, findsNothing);
+      final previousRequestCount = wire.requests.length;
+      await expectLater(
+        workspace.selectGroup(scope, authorization: authorization),
+        throwsA(
+          isA<StorageTransportException>().having(
+            (error) => error.problem,
+            'problem',
+            StorageTransportProblem.outOfScope,
+          ),
+        ),
+      );
+      expect(wire.requests, hasLength(previousRequestCount));
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(workspace.auth.dispose);
+    }
+  });
+
+  test(
+    'offline preference survives restart and can be changed without reconfiguring',
+    () async {
+      final wires = <_Wire>[];
+      TelegramWorkspace workspace() => TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () {
+          final wire = _Wire();
+          wires.add(wire);
+          return TdlibClient(() => wire);
+        },
+      );
+      final first = workspace();
+      addTearDown(first.auth.dispose);
+      await first.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: true,
+      );
+      expect(wires, hasLength(1));
+      await first.workOffline();
+      expect(await first.autoOpen(), isFalse);
+
+      final restarted = workspace();
+      addTearDown(restarted.auth.dispose);
+      await restarted.start(onlyAutoOpen: true);
+      expect(wires, hasLength(1));
+      await restarted.start();
+      expect(wires, hasLength(2));
+      expect(await restarted.autoOpen(), isFalse);
+
+      await restarted.setAutoOpen(true);
+      await restarted.auth.close();
+      await restarted.start(onlyAutoOpen: true);
+      expect(wires, hasLength(3));
+    },
+  );
+
+  test(
+    'retains the explicitly bound backup topic in the selected scope',
+    () async {
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      );
+      addTearDown(workspace.auth.dispose);
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.connection('Ready');
+      final ready = workspace.auth.states.firstWhere(
+        (state) => state.onlineReady,
+      );
+      wire.auth('Ready');
+      await ready.timeout(const Duration(seconds: 2));
+
+      const groupPointer = DeviceSecretId(
+        DeviceSecretNamespace.telegramProfile,
+        'ffffffffffffffffffffffffffffffff',
+      );
+      Future<void> selectChat(int chatId) async {
+        final bytes = ByteData(16)
+          ..setInt64(0, 42, Endian.little)
+          ..setInt64(8, chatId, Endian.little);
+        await fixture.secrets.write(
+          groupPointer,
+          bytes.buffer.asUint8List(),
+          access: DeviceSecretAccess.deviceBound,
+        );
+      }
+
+      const topic = (scope: (accountId: 42, chatId: -12), topicId: 7);
+      await selectChat(-12);
+      await workspace.bindBackupTopic(topic);
+      await workspace.bindBackupTopic(topic);
+      await expectLater(
+        workspace.bindBackupTopic((scope: topic.scope, topicId: 8)),
+        throwsA(isA<StorageTransportException>()),
+      );
+      expect(await workspace.readGroup(), topic.scope);
+      expect(await workspace.readBackupTopic(), topic);
+
+      wire.auth('WaitPhoneNumber');
+      await Future<void>.delayed(Duration.zero);
+      wire.replies['getMe'] = {'@type': 'user', 'id': 43};
+      final switched = workspace.auth.states.firstWhere(
+        (state) => state.accountId == 43,
+      );
+      wire.auth('Ready');
+      await switched.timeout(const Duration(seconds: 2));
+      expect(await workspace.readGroup(), isNull);
+      expect(await workspace.readBackupTopic(), isNull);
+      await expectLater(
+        workspace.forgetBackupTopic(topic),
+        throwsA(isA<StorageTransportException>()),
+      );
+
+      await workspace.auth.close();
+      final restarted = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+      );
+      addTearDown(restarted.auth.dispose);
+      expect(await restarted.readBackupTopic(), topic);
+      await selectChat(-15);
+      expect(await restarted.readBackupTopic(), isNull);
+      await expectLater(
+        restarted.forgetBackupTopic(topic),
+        throwsA(isA<StorageTransportException>()),
+      );
+      await selectChat(-12);
+      await restarted.forgetBackupTopic(topic);
+      expect(await restarted.readBackupTopic(), isNull);
+    },
+  );
+
+  test(
+    'reuses transport after network loss and retires it on reauthorization',
+    () async {
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      );
+      addTearDown(workspace.auth.dispose);
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      Future<void> identify() async {
+        final ready = workspace.auth.states.firstWhere(
+          (state) => state.onlineReady,
+        );
+        wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+        wire.auth('Ready');
+        await ready.timeout(const Duration(seconds: 2));
+      }
+
+      final unavailable = throwsA(
+        isA<StorageTransportException>().having(
+          (error) => error.problem,
+          'problem',
+          StorageTransportProblem.unavailable,
+        ),
+      );
+      void allowList() {
+        wire.replies['getChats'] = {
+          '@type': 'chats',
+          'chat_ids': List.generate(50, (index) => index + 1),
+        };
+      }
+
+      wire.connection('Ready');
+      await identify();
+      final first = workspace.storage!;
+      final connectivity = <bool>[];
+      final listener = workspace
+          .connectivityFor(first)
+          .listen(connectivity.add);
+      addTearDown(listener.cancel);
+      wire.connection('WaitingForNetwork');
+      await Future<void>.delayed(Duration.zero);
+      expect(workspace.auth.state.step, TelegramAuthStep.ready);
+      expect(workspace.storage, isNull);
+      await expectLater(first.listGroups(), unavailable);
+
+      wire.connection('Ready');
+      await Future<void>.delayed(Duration.zero);
+      allowList();
+      await first.listGroups();
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
+      expect(
+        wire.requests.where(
+          (r) => r['@type'] == 'setAuthenticationPhoneNumber',
+        ),
+        isEmpty,
+      );
+
+      wire.auth('WaitPhoneNumber');
+      await Future<void>.delayed(Duration.zero);
+      expect(workspace.auth.state.problem, TelegramAuthProblem.sessionRevoked);
+      await identify();
+      final before = wire.requests.length;
+      await expectLater(first.listGroups(), unavailable);
+      expect(wire.requests, hasLength(before));
+      expect(connectivity, [true, false, true, false]);
+
+      final current = workspace.storage!;
+      allowList();
+      await current.listGroups();
+      final failed = workspace.auth.states.firstWhere(
+        (state) => state.step == TelegramAuthStep.failed,
+      );
+      await wire.finish();
+      expect(
+        (await failed.timeout(const Duration(seconds: 2))).problem,
+        TelegramAuthProblem.sessionRevoked,
+      );
+      expect(workspace.storage, isNull);
+      expect(
+        fixture.secrets.records.keys.any(
+          (id) => id.namespace == DeviceSecretNamespace.telegramDatabase,
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test(
     'explicit offline startup skips an auto-open profile entirely',
@@ -271,6 +660,121 @@ void main() {
       ]);
     },
   );
+
+  for (final reconnectBeforeFailure in [false, true]) {
+    test(
+      'retries account identification after reconnect (early reconnect: $reconnectBeforeFailure)',
+      () async {
+        await auth.start(fixture.profileId);
+        final wire = fixture.wire..deferred.add('getMe');
+        wire.connection('WaitingForNetwork');
+        wire.auth('Ready');
+        await Future<void>.delayed(Duration.zero);
+        final previous = wire.requests.singleWhere(
+          (r) => r['@type'] == 'getMe',
+        );
+
+        if (reconnectBeforeFailure) wire.connection('Ready');
+        wire.respond(previous, {'@type': 'error', 'code': 503});
+        if (!reconnectBeforeFailure) {
+          await fixture.until(TelegramAuthStep.failed);
+          expect(auth.state.problem, TelegramAuthProblem.network);
+          wire.connection('Ready');
+        }
+        wire.connection('Ready');
+        await Future<void>.delayed(Duration.zero);
+        final lookups = wire.requests.where((r) => r['@type'] == 'getMe');
+        expect(lookups, hasLength(2));
+        expect(auth.state.accountId, isNull);
+        wire.respond(lookups.last, {'@type': 'user', 'id': 42});
+        await fixture.until(TelegramAuthStep.ready);
+        expect(auth.state.accountId, 42);
+        expect(auth.state.onlineReady, isTrue);
+        expect(fixture.wires, hasLength(1));
+        expect(
+          wire.requests.where(
+            (r) => r['@type'] == 'setAuthenticationPhoneNumber',
+          ),
+          isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'explicit restart retries a transient lookup on the same session once',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.connection('Ready');
+      wire.replies['getMe'] = {'@type': 'error', 'code': 503};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.failed);
+      wire.connection('Ready');
+      await Future<void>.delayed(Duration.zero);
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
+
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      await Future.wait([
+        auth.start(fixture.profileId),
+        auth.start(fixture.profileId),
+      ]);
+      await fixture.until(TelegramAuthStep.ready);
+      expect(auth.state.accountId, 42);
+      expect(fixture.wires, hasLength(1));
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(2));
+    },
+  );
+
+  test(
+    'does not retry account identification after a session revocation',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.replies['getMe'] = {
+        '@type': 'error',
+        'code': 401,
+        'message': 'SESSION_REVOKED',
+      };
+      wire.connection('WaitingForNetwork');
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.failed);
+      expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
+      expect(auth.state.onlineReady, isFalse);
+      expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
+      expect(wire.requests.last['@type'], 'close');
+      await auth.start(fixture.profileId);
+      expect(fixture.wires, hasLength(2));
+    },
+  );
+
+  test('ignores account evidence from a superseded authorization', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire..deferred.add('getMe');
+    wire.connection('Ready');
+    wire.auth('Ready');
+    await Future<void>.delayed(Duration.zero);
+    final previous = wire.requests.singleWhere((r) => r['@type'] == 'getMe');
+
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
+    expect(auth.state.onlineReady, isFalse);
+    wire.auth('Ready');
+    await Future<void>.delayed(Duration.zero);
+    final current = wire.requests.last;
+    expect(current['@type'], 'getMe');
+    expect(current['@extra'], isNot(previous['@extra']));
+
+    wire.respond(previous, {'@type': 'user', 'id': 42});
+    await Future<void>.delayed(Duration.zero);
+    expect(auth.state.onlineReady, isFalse);
+    expect(auth.state.accountId, isNull);
+    wire.respond(current, {'@type': 'user', 'id': 43});
+    await fixture.until(TelegramAuthStep.ready);
+    expect(auth.state.accountId, 43);
+    expect(auth.state.onlineReady, isTrue);
+  });
 
   test(
     'offline logout persists and resumes before allowing online work',

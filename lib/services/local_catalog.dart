@@ -9,7 +9,19 @@ import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/catalog_repository.dart';
 import 'local_vault.dart';
 
-enum _Action { children, search, create, rename, move, delete, putFile, close }
+enum _Action {
+  children,
+  search,
+  create,
+  rename,
+  move,
+  delete,
+  putFile,
+  topicPlacements,
+  topicsInFolder,
+  moveTopics,
+  close,
+}
 
 typedef _Request = ({
   _Action action,
@@ -73,11 +85,48 @@ final class LocalCatalog {
 
   Future<void> deleteFolder(String id) => _request(_Action.delete, {'id': id});
 
+  Future<Map<String, TopicPlacement>> topicPlacements({
+    required int accountId,
+    required String chat,
+    required List<String> topicIds,
+  }) => _request(_Action.topicPlacements, {
+    'accountId': accountId,
+    'chat': chat,
+    'topicIds': topicIds,
+  });
+
+  Future<List<CatalogCursor>> topicsInFolder({
+    required int accountId,
+    required String chat,
+    String? parent,
+    CatalogCursor? after,
+  }) => _request(_Action.topicsInFolder, {
+    'accountId': accountId,
+    'chat': chat,
+    'parent': parent,
+    'after': after,
+  });
+
+  Future<void> moveTopics({
+    required int accountId,
+    required String chat,
+    required List<String> topicIds,
+    String? parent,
+  }) => _request(_Action.moveTopics, {
+    'accountId': accountId,
+    'chat': chat,
+    'topicIds': topicIds,
+    'parent': parent,
+  });
+
   Future<void> putFile(TvlManifest manifest, {String? parent}) =>
       _request(_Action.putFile, {
         'id': manifest.objectId,
         'name': manifest.name,
         'mime': manifest.mime,
+        'size': manifest.size,
+        'uploaded': manifest.uploaded,
+        'modified': manifest.modified,
         'parent': parent,
       });
 
@@ -194,6 +243,30 @@ final class LocalCatalog {
                 id: data['id']! as String,
                 name: data['name']! as String,
                 mime: data['mime'] as String?,
+                size: data['size'] as int?,
+                uploaded: data['uploaded'] as DateTime?,
+                modified: data['modified'] as DateTime?,
+                parent: data['parent'] as String?,
+              );
+              result = null;
+            case _Action.topicPlacements:
+              result = active.topicPlacements(
+                accountId: data['accountId']! as int,
+                chat: data['chat']! as String,
+                topicIds: data['topicIds']! as List<String>,
+              );
+            case _Action.topicsInFolder:
+              result = active.topicsInFolder(
+                accountId: data['accountId']! as int,
+                chat: data['chat']! as String,
+                parent: data['parent'] as String?,
+                after: data['after'] as CatalogCursor?,
+              );
+            case _Action.moveTopics:
+              active.moveTopics(
+                accountId: data['accountId']! as int,
+                chat: data['chat']! as String,
+                topicIds: data['topicIds']! as List<String>,
                 parent: data['parent'] as String?,
               );
               result = null;

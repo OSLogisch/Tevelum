@@ -8,6 +8,13 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
+import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
+import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
+import 'package:tevelum/services/local_archive_inputs.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/offline_remote_catalog.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -25,6 +32,7 @@ void main() {
   late _Transport transport;
 
   setUpAll(() async {
+    configureNativeSqlite();
     final library = DynamicLibrary.open('libsodium.so.23');
     sodium = await SodiumInit.init(() => library);
     codec = TvlCodec(sodium, library);
@@ -89,6 +97,220 @@ void main() {
     sodium,
     _topic,
     availableBytes: free == null ? null : () async => free,
+  );
+
+  SqliteRemoteCatalog openCache(
+    String path, {
+    StorageTopicRef topic = _topic,
+  }) => SqliteRemoteCatalog.open(
+    path: path,
+    sodium: sodium,
+    masterKey: master,
+    installationId: Uint8List(16),
+    workspace: 'f' * 32,
+    topic: topic,
+  );
+
+  test(
+    'enumerates selected group topics and opens authenticated files offline',
+    () async {
+      final root = transport.cache;
+      final vault = LocalVault(directory: () async => root);
+      const password = 'fixture catalog password';
+      await vault.create(
+        TvlVaultCrypto(await LocalVault.openSodium()).wrap(master, password),
+      );
+      final reader = await OfflineRemoteCatalog.unlock(
+        vault,
+        password,
+        _topic.scope,
+      );
+      addTearDown(reader.close);
+      final path = '${root.path}/remote-catalog.sqlite3';
+      expect((await reader.topics()).items, isEmpty);
+      expect(await File(path).exists(), isFalse);
+
+      final payload = await fixture();
+      final installationId = Uint8List(16);
+      await File('${root.path}/installation-id').writeAsBytes(installationId);
+      final workspace = LocalArchiveInputs.hex(
+        sodium.crypto
+            .genericHash(
+              message: TvlKeyDomains.vault(),
+              key: master,
+              outLen: 32,
+            )
+            .sublist(0, 16),
+      );
+
+      Future<void> seed(StorageTopicRef topic, String vaultWorkspace) async {
+        final source = _Transport(root, expectedTopic: topic);
+        final item = source.add(9, '$_id.tvlm', payload, topic: topic);
+        source.pages[null] = StoragePage([item], null);
+        final indexed = await RemoteManifestIndex(
+          source,
+          archive,
+          sodium,
+          topic,
+        ).scanPage(masterKey: master);
+        final cache = SqliteRemoteCatalog.open(
+          path: path,
+          sodium: sodium,
+          masterKey: master,
+          installationId: installationId,
+          workspace: vaultWorkspace,
+          topic: topic,
+        );
+        try {
+          cache.putPage(indexed.items);
+        } finally {
+          cache.close();
+        }
+      }
+
+      await seed(_topic, workspace);
+      await seed((scope: _topic.scope, topicId: 15), workspace);
+      await seed((
+        scope: (accountId: 3, chatId: -100124),
+        topicId: 21,
+      ), workspace);
+      await seed((scope: _foreign.scope, topicId: 22), workspace);
+      await seed((scope: _topic.scope, topicId: 23), 'f' * 32);
+
+      expect((await reader.topics()).items, [11, 15]);
+      final first = SqliteRemoteCatalog.readTopics(
+        path: path,
+        workspace: workspace,
+        scope: _topic.scope,
+        limit: 1,
+      );
+      expect(first.items, [11]);
+      expect((await reader.topics(after: first.next)).items, [15]);
+      expect(
+        (await reader.manifests(15)).items.single.metadata.name,
+        'Archiv.txt',
+      );
+      expect((await reader.manifests(21)).items, isEmpty);
+      expect((await reader.manifests(22)).items, isEmpty);
+      expect((await reader.manifests(23)).items, isEmpty);
+    },
+  );
+
+  test(
+    'caches encrypted distinct revisions across pages and reopens offline',
+    () async {
+      final a = transport.add(
+        9,
+        '$_id.tvlm',
+        await fixture(name: 'Private name.txt'),
+      );
+      final b = transport.add(
+        8,
+        '$_id.tvlm',
+        await fixture(name: 'Older name.txt'),
+      );
+      transport.pages[null] = StoragePage([a], 8);
+      transport.pages[8] = StoragePage([b], null);
+      final first = await index().scanPage(masterKey: master);
+      final second = await index().scanPage(
+        masterKey: master,
+        cursor: first.next,
+      );
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(first.items);
+      cache.putPage(second.items);
+      cache.putPage(first.items);
+      cache.close();
+
+      final file = await File(path).readAsBytes();
+      expect(latin1.decode(file), isNot(contains('Private name.txt')));
+      expect(latin1.decode(file), isNot(contains('Older name.txt')));
+      final reopen = openCache(path);
+      addTearDown(reopen.close);
+      final page = reopen.readPage(limit: 1);
+      expect(page.items.single.ref, b.ref);
+      expect(page.items.single.metadata.name, 'Older name.txt');
+      final tail = reopen.readPage(after: page.next, limit: 1);
+      expect(tail.items.single.ref, a.ref);
+      expect(tail.items.single.metadata.name, 'Private name.txt');
+      expect(
+        tail.items.single.fingerprint,
+        isNot(page.items.single.fingerprint),
+      );
+      expect(tail.next, isNull);
+
+      final foreign = openCache(path, topic: _foreign);
+      addTearDown(foreign.close);
+      expect(foreign.readPage().items, isEmpty);
+      expect(() => foreign.putPage(first.items), throwsArgumentError);
+    },
+  );
+
+  test(
+    'blocks stale scan resurrection after an exact confirmed deletion',
+    () async {
+      final a = transport.add(9, '$_id.tvlm', await fixture());
+      final b = transport.add(
+        8,
+        '$_id.tvlm',
+        await fixture(name: 'Unverified.txt'),
+      );
+      transport.data[b.ref]![TvlHeader.length + 8] ^= 1;
+      transport.pages[null] = StoragePage([a, b], null);
+      final page = await index().scanPage(masterKey: master);
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(page.items);
+      final revision = cache.readPage().items.single;
+      expect(revision.ref, a.ref);
+      expect(
+        cache.recordVerifiedDeletion(a.ref, expectedFingerprint: '0' * 64),
+        isFalse,
+      );
+      expect(
+        cache.recordVerifiedDeletion(
+          a.ref,
+          expectedFingerprint: revision.fingerprint,
+        ),
+        isTrue,
+      );
+      cache.close();
+
+      final reopen = openCache(path);
+      addTearDown(reopen.close);
+      reopen.putPage(page.items);
+      expect(reopen.readPage().items, isEmpty);
+    },
+  );
+
+  test(
+    'authenticates metadata against the exact remote message identity',
+    () async {
+      final original = transport.add(9, '$_id.tvlm', await fixture());
+      transport.pages[null] = StoragePage([original], null);
+      final page = await index().scanPage(masterKey: master);
+      final path = '${transport.cache.path}/catalog.sqlite3';
+      final cache = openCache(path);
+      cache.putPage(page.items);
+      final raw = sqlite3.open(path);
+      try {
+        raw.execute('UPDATE remote_manifests SET message_id = 10');
+      } finally {
+        raw.dispose();
+      }
+      addTearDown(cache.close);
+      expect(
+        cache.readPage,
+        throwsA(
+          isA<CatalogException>().having(
+            (error) => error.code,
+            'code',
+            CatalogError.corrupt,
+          ),
+        ),
+      );
+    },
   );
 
   test(
@@ -193,9 +415,10 @@ void main() {
 }
 
 final class _Transport implements StorageTransport {
-  _Transport(this.cache);
+  _Transport(this.cache, {this.expectedTopic = _topic});
 
   final Directory cache;
+  final StorageTopicRef expectedTopic;
   final pages = <int?, StoragePage<StorageDocument, int>>{};
   final records = <StorageDocumentRef, StorageDocument>{};
   final data = <StorageDocumentRef, Uint8List>{};
@@ -228,7 +451,7 @@ final class _Transport implements StorageTransport {
     String? fileName,
     bool includeNonstandardNames = false,
   }) async {
-    expect(topic, _topic);
+    expect(topic, expectedTopic);
     expect(fileName, isNull);
     expect(includeNonstandardNames, isFalse);
     return pages[cursor]!;
@@ -250,7 +473,7 @@ final class _Transport implements StorageTransport {
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
   }) async {
-    expect(ref.topic, _topic);
+    expect(ref.topic, expectedTopic);
     expect(_leased, isNull);
     downloads.add(ref);
     final bytes = data[ref];

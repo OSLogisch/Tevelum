@@ -19,11 +19,15 @@ final class RemoteManifestRevision {
     this.document,
     this.manifest,
     this.fingerprint,
+    this.envelopeFingerprint,
   );
 
   final StorageDocument document;
   final RemoteManifestMetadata manifest;
   final String fingerprint;
+
+  /// Exact authenticated bytes selected online for a later change.
+  final String envelopeFingerprint;
 }
 
 typedef RemoteManifestMetadata = ({
@@ -192,41 +196,35 @@ final class RemoteManifestIndex {
         maxBytes: size,
       );
     } on StorageTransportException catch (error) {
-      if (error.problem == StorageTransportProblem.notFound) {
-        return RemoteManifestFile._(id, candidate, const [], false);
-      }
-      if (error.problem == StorageTransportProblem.invalidDocument) {
+      if (error.problem == StorageTransportProblem.notFound ||
+          error.problem == StorageTransportProblem.invalidDocument) {
         return RemoteManifestFile._(id, candidate, const [], true);
       }
       rethrow;
     }
 
     try {
-      final manifest = await _archive.readManifest(
-        _readExact(file, size),
-        masterKey,
-      );
+      final TvlManifest manifest;
+      final String envelopeFingerprint;
+      final digest = _sodium.crypto.genericHash.createConsumer(outLen: 32);
+      try {
+        manifest = await _archive.readManifest(
+          _readExact(file, size).map((chunk) {
+            digest.add(chunk);
+            return chunk;
+          }),
+          masterKey,
+        );
+      } finally {
+        envelopeFingerprint = LocalArchiveInputs.hex(await digest.close());
+      }
       if (manifest.objectId != id) {
         return RemoteManifestFile._(id, candidate, const [], true);
       }
-      final metadata = (
-        name: manifest.name,
-        size: manifest.size,
-        mime: manifest.mime,
-        uploaded: manifest.uploaded,
-        modified: manifest.modified,
-        partCount: manifest.parts.length,
-      );
-      final revision = RemoteManifestRevision._(
+      return await fromAuthenticatedManifest(
         candidate,
-        metadata,
-        await _fingerprint(manifest),
-      );
-      return RemoteManifestFile._(
-        id,
-        candidate,
-        List.unmodifiable([revision]),
-        false,
+        manifest,
+        envelopeFingerprint,
       );
     } on TvlException catch (error) {
       if (error.code == TvlErrorCode.ioFailure) rethrow;
@@ -234,6 +232,37 @@ final class RemoteManifestIndex {
     } finally {
       await _transport.releaseDownloadedDocument(candidate.ref);
     }
+  }
+
+  /// Projects an already authenticated manifest into an index row.
+  /// This preserves the catalog's semantic fingerprint across entry points.
+  Future<RemoteManifestFile> fromAuthenticatedManifest(
+    StorageDocument document,
+    TvlManifest manifest,
+    String envelopeFingerprint,
+  ) async {
+    _checkScope(document.ref);
+    if (document.name != '${manifest.objectId}.tvlm') throw _changed;
+    final metadata = (
+      name: manifest.name,
+      size: manifest.size,
+      mime: manifest.mime,
+      uploaded: manifest.uploaded,
+      modified: manifest.modified,
+      partCount: manifest.parts.length,
+    );
+    final revision = RemoteManifestRevision._(
+      document,
+      metadata,
+      await _fingerprint(manifest),
+      envelopeFingerprint,
+    );
+    return RemoteManifestFile._(
+      manifest.objectId,
+      document,
+      List.unmodifiable([revision]),
+      false,
+    );
   }
 
   void _checkScope(StorageDocumentRef ref) {

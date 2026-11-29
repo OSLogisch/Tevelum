@@ -1,19 +1,31 @@
 import 'package:flutter/material.dart';
 
 import '../../services/storage_transport.dart';
+import '../../services/telegram_workspace.dart';
+import 'telegram_group_dialog.dart';
 
 Future<StorageScope?> showStorageGroups(
   BuildContext context,
   StorageTransport storage,
-) => showDialog<StorageScope>(
-  context: context,
-  builder: (_) => _StorageGroupDialog(storage: storage),
+  TelegramWorkspace workspace,
+  Object authorization,
+) => showTelegramAuthorizationDialog<StorageScope>(
+  context,
+  workspace,
+  authorization,
+  (_) => _StorageGroupDialog(
+    storage: storage,
+    canConfirm: () =>
+        workspace.auth.state.onlineReady &&
+        identical(workspace.auth.readyAuthorization, authorization),
+  ),
 );
 
 class _StorageGroupDialog extends StatefulWidget {
-  const _StorageGroupDialog({required this.storage});
+  const _StorageGroupDialog({required this.storage, required this.canConfirm});
 
   final StorageTransport storage;
+  final bool Function() canConfirm;
 
   @override
   State<_StorageGroupDialog> createState() => _StorageGroupDialogState();
@@ -142,7 +154,12 @@ class _StorageGroupDialogState extends State<_StorageGroupDialog> {
         ),
         if (detail != null)
           FilledButton(
-            onPressed: () => Navigator.pop(context, detail.scope),
+            onPressed: !widget.canConfirm()
+                ? null
+                : () {
+                    if (widget.canConfirm())
+                      Navigator.pop(context, detail.scope);
+                  },
             child: const Text('Auswählen'),
           ),
       ],

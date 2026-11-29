@@ -149,7 +149,15 @@ abstract interface class UploadWire {
   Future<UploadEvidence> reconcile(UploadPlan plan, UploadPart part);
 }
 
-enum UploadResult { done, uncertain, needsSource, conflict, busy, waitingRetry }
+enum UploadResult {
+  done,
+  paused,
+  uncertain,
+  needsSource,
+  conflict,
+  busy,
+  waitingRetry,
+}
 
 /// Claims each dispatch durably. Only a proven rejection before acceptance
 /// allows another dispatch of the original immutable container.
@@ -167,23 +175,35 @@ final class UploadCoordinator {
   final DateTime Function() _now;
   bool _running = false;
 
-  Future<UploadResult> resume(String fileId) async {
+  Future<UploadResult> resume(
+    String fileId, {
+    Future<bool> Function()? shouldPause,
+    void Function(UploadCheckpoint)? onCheckpoint,
+  }) async {
     if (_running) return UploadResult.busy;
     _running = true;
     try {
-      return await _resume(fileId);
+      return await _resume(fileId, shouldPause, onCheckpoint);
     } finally {
       _running = false;
     }
   }
 
-  Future<UploadResult> _resume(String fileId) async {
+  Future<UploadResult> _resume(
+    String fileId,
+    Future<bool> Function()? shouldPause,
+    void Function(UploadCheckpoint)? onCheckpoint,
+  ) async {
     var verifiedSource = false;
     while (true) {
       final checkpoint = _journal.checkpoint(fileId);
+      onCheckpoint?.call(checkpoint);
       final plan = checkpoint.plan;
       final ordinal = checkpoint.nextOrdinal;
       if (ordinal > plan.manifestOrdinal) return UploadResult.done;
+      if (shouldPause != null && await shouldPause()) {
+        return UploadResult.paused;
+      }
 
       var part = _journal.readPart(fileId, ordinal);
       var dispatch = false;
@@ -193,9 +213,17 @@ final class UploadCoordinator {
           if (!await _staging.verifySource(plan, fragments)) {
             return UploadResult.needsSource;
           }
+          if (shouldPause != null && await shouldPause()) {
+            return UploadResult.paused;
+          }
           verifiedSource = true;
         }
         final artifact = await _staging.stage(plan, ordinal, fragments);
+        // Pause before reserving an unsent artifact. Staging can safely reuse
+        // it on resume, whereas a reserved slot would require reconciliation.
+        if (shouldPause != null && await shouldPause()) {
+          return UploadResult.paused;
+        }
         if (!_journal.writeIntent(fileId, ordinal, artifact)) {
           return UploadResult.busy;
         }

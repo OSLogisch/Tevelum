@@ -121,14 +121,17 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     request.result(value)
   }
 
-  /// Rebuild canonical paths from the system-provided cache location. Only
-  /// regular files one level below a single private TVL stage are exportable.
+  /// Rebuild paths from the allowed private roots. Every file must be a
+  /// regular file directly inside the same TVL stage.
   private static func exportURLs(_ paths: [String]) throws -> [URL] {
-    guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-    else { throw DocumentSourceFailure.ioFailure }
-    let canonicalCache = cache.resolvingSymlinksInPath().standardizedFileURL
-    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-    var stageName: String?
+    let manager = FileManager.default
+    let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask).first
+    let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    let roots = [
+      cache.map { ExportRoot(base: $0, components: []) },
+      support.map { ExportRoot(base: $0, components: PrivateStoragePaths.restoreScratchComponents) },
+    ].compactMap { $0 }
+    var openedStage: URL?
     var stageFD: Int32 = -1
     defer { if stageFD >= 0 { Darwin.close(stageFD) } }
     var seen = Set<String>()
@@ -140,18 +143,17 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
       let file = String(parts[parts.count - 1])
       let stage = String(parts[parts.count - 2])
       let parentPath = parts.dropLast(2).joined(separator: "/")
-      guard parentPath == cache.path || parentPath == canonicalCache.path,
+      guard let root = roots.first(where: { parentPath == $0.path || parentPath == $0.url.path }),
             stage.hasPrefix("tvl-stage-"), stage.count > "tvl-stage-".count,
             seen.insert(file).inserted
       else { throw DocumentSourceFailure.ioFailure }
 
-      if let stageName {
-        guard stage == stageName else { throw DocumentSourceFailure.ioFailure }
+      let stageURL = root.url.appendingPathComponent(stage, isDirectory: true)
+      if let openedStage {
+        guard stageURL == openedStage else { throw DocumentSourceFailure.ioFailure }
       } else {
-        let stagePath = "\(canonicalCache.path)/\(stage)"
-        stageFD = stagePath.withCString { Darwin.open($0, flags) }
-        guard stageFD >= 0 else { throw DocumentSourceFailure.ioFailure }
-        stageName = stage
+        stageFD = try root.openStage(stage)
+        openedStage = stageURL
       }
 
       var info = stat()
@@ -159,8 +161,37 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
       guard status == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
             info.st_nlink == 1
       else { throw DocumentSourceFailure.ioFailure }
-      return canonicalCache.appendingPathComponent(stage, isDirectory: true)
-        .appendingPathComponent(file, isDirectory: false)
+      return stageURL.appendingPathComponent(file, isDirectory: false)
+    }
+  }
+
+  private struct ExportRoot {
+    let path: String
+    let url: URL
+    private let canonicalBase: URL
+    private let components: [String]
+
+    init(base: URL, components: [String]) {
+      let canonicalBase = base.resolvingSymlinksInPath().standardizedFileURL
+      self.canonicalBase = canonicalBase
+      self.components = components
+      path = components.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }.path
+      url = components.reduce(canonicalBase) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
+    func openStage(_ stage: String) throws -> Int32 {
+      let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      var directory = canonicalBase.path.withCString { Darwin.open($0, flags) }
+      guard directory >= 0 else { throw DocumentSourceFailure.ioFailure }
+      // Resolve the system base above. Open each app-owned directory without
+      // following links, relative to its already checked parent descriptor.
+      for component in components + [stage] {
+        let child = component.withCString { Darwin.openat(directory, $0, flags) }
+        Darwin.close(directory)
+        guard child >= 0 else { throw DocumentSourceFailure.ioFailure }
+        directory = child
+      }
+      return directory
     }
   }
 

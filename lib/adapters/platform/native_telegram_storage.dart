@@ -7,8 +7,14 @@ import 'device_secret_store.dart';
 
 const _channel = MethodChannel('app.tevelum/private_storage');
 
-Future<Directory> nativeBackupDirectory() async {
-  final path = await _invokeDirectory<String>('backupDirectory', const {});
+Future<Directory> nativeBackupDirectory() =>
+    _protectedDirectory('backupDirectory');
+
+Future<Directory> nativeRestoreScratchDirectory() =>
+    _protectedDirectory('restoreScratchDirectory');
+
+Future<Directory> _protectedDirectory(String method) async {
+  final path = await _invokeDirectory<String>(method, const {});
   if (path == null || path.isEmpty || !Directory(path).isAbsolute) {
     throw const DeviceSecretStoreException(DeviceSecretStoreError.unavailable);
   }

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/sqlite/catalog_repository.dart';
@@ -15,11 +16,19 @@ import 'local_catalog.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
 
-enum _Action { history, save, load }
+enum _Action { history, overview, save, load }
 
-enum _Remote { list, inspect, download, release, send }
+enum _Remote { topics, list, inspect, download, release, send }
 
-typedef _Request = (SendPort, _Remote, int?, String?, int?);
+typedef _Request = ({
+  SendPort reply,
+  _Remote action,
+  StorageTopicRef? topic,
+  StorageTopicCursor? topicCursor,
+  int? id,
+  String? path,
+  int? maxBytes,
+});
 typedef _Input = ({
   SendPort events,
   String root,
@@ -31,6 +40,12 @@ typedef _Input = ({
   Set<String>? acceptedHeads,
   String? snapshotId,
   int? confirmedDirtyRevision,
+});
+
+typedef TelegramBackupOverview = ({
+  BackupHistory history,
+  bool dirty,
+  String? baseline,
 });
 
 /// Keeps catalog transactions, local staging and crypto in a worker. Telegram
@@ -52,6 +67,9 @@ final class TelegramBackupJobs {
 
   Future<BackupHistory> history({required String password}) =>
       _run(password, _Action.history);
+
+  Future<TelegramBackupOverview> overview({required String password}) =>
+      _run(password, _Action.overview);
 
   Future<BackupSaveResult> save({
     required String password,
@@ -80,8 +98,6 @@ final class TelegramBackupJobs {
       throw const BackupActionException(BackupActionError.operationInProgress);
     }
     _running = true;
-    final events = ReceivePort();
-    Isolate? worker;
     try {
       if (_topic.scope.accountId <= 0 ||
           _topic.scope.chatId >= 0 ||
@@ -91,102 +107,38 @@ final class TelegramBackupJobs {
         );
       }
       final root = await _vault.directory();
-      final _Input input = (
-        events: events.sendPort,
-        root: root.path,
-        privateBackups: _directory.path,
-        password: password,
-        wrapper: await _vault.readWrapper(),
-        topic: _topic,
-        action: action,
-        acceptedHeads: acceptedHeads == null ? null : Set.of(acceptedHeads),
-        snapshotId: snapshotId,
-        confirmedDirtyRevision: confirmedDirtyRevision,
-      );
-      worker = await Isolate.spawn(
+      final wrapper = await _vault.readWrapper();
+      return await _runBackupWorker<T, _Input>(
+        _storage,
+        _topic.scope,
         _execute,
-        input,
-        onError: events.sendPort,
-        onExit: events.sendPort,
+        (events) => (
+          events: events,
+          root: root.path,
+          privateBackups: _directory.path,
+          password: password,
+          wrapper: wrapper,
+          topic: _topic,
+          action: action,
+          acceptedHeads: acceptedHeads == null ? null : Set.of(acceptedHeads),
+          snapshotId: snapshotId,
+          confirmedDirtyRevision: confirmedDirtyRevision,
+        ),
+        boundTopic: _topic,
       );
-      await for (final event in events) {
-        if (event is _Request) {
-          await _serve(event);
-        } else if (event is Exception) {
-          throw event;
-        } else if (event is T) {
-          return event;
-        } else {
-          throw _unavailable;
-        }
-      }
-      throw _unavailable;
     } finally {
-      events.close();
-      worker?.kill();
       _running = false;
     }
   }
 
-  Future<void> _serve(_Request request) async {
-    final (reply, action, id, path, maxBytes) = request;
-    try {
-      final ref = (topic: _topic, messageId: id ?? 0);
-      final Object? result = switch (action) {
-        _Remote.list => await _storage.listDocuments(_topic, cursor: id),
-        _Remote.inspect => await _storage.inspectDocument(ref),
-        _Remote.download => (await downloadStorageDocument(
-          _storage,
-          ref,
-          maxBytes: maxBytes!,
-        )).path,
-        _Remote.release => await _release(ref),
-        _Remote.send => await (await _storage.sendDocument(
-          _topic,
-          File(path!),
-        )).confirmed,
-      };
-      reply.send(result);
-    } on StorageTransportException catch (error) {
-      reply.send(error);
-    } on Object {
-      reply.send(_unavailable);
-    }
-  }
-
-  Future<Null> _release(StorageDocumentRef ref) async {
-    await _storage.releaseDownloadedDocument(ref);
-    return null;
-  }
-
-  static Future<void> _execute(_Input input) async {
-    try {
-      final result = await _process(input);
-      input.events.send(result);
-    } on BackupActionException catch (error) {
-      input.events.send(error);
-    } on StorageTransportException catch (error) {
-      input.events.send(error);
-    } on TvlException catch (error) {
-      input.events.send(error);
-    } on Object {
-      input.events.send(_unavailable);
-    }
-  }
+  static Future<void> _execute(_Input input) =>
+      _completeBackupWorker(input.events, () => _process(input));
 
   static Future<Object> _process(_Input input) async {
     final sodium = await LocalVault.openSodium();
     final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
     try {
-      final workspace = LocalArchiveInputs.hex(
-        sodium.crypto
-            .genericHash(
-              message: TvlKeyDomains.vault(),
-              key: master,
-              outLen: 32,
-            )
-            .sublist(0, 16),
-      );
+      final workspace = _vaultId(sodium, master);
       final installation = await LocalCatalog.installationId(
         Directory(input.root),
         sodium.randombytes.buf(16),
@@ -207,12 +159,13 @@ final class TelegramBackupJobs {
       );
       try {
         final chat = '${input.topic.scope.chatId}';
+        final catalog = SqliteBackupCatalog(
+          repository,
+          accountId: input.topic.scope.accountId,
+          chat: chat,
+        );
         final service = BackupService(
-          catalog: SqliteBackupCatalog(
-            repository,
-            accountId: input.topic.scope.accountId,
-            chat: chat,
-          ),
+          catalog: catalog,
           transport: TdlibBackupTransport(
             _WorkerStorage(input.events, input.topic),
             input.topic,
@@ -228,6 +181,7 @@ final class TelegramBackupJobs {
         );
         return switch (input.action) {
           _Action.history => await service.history(),
+          _Action.overview => await _overview(service, catalog),
           _Action.save => await service.save(
             acceptedHeads: input.acceptedHeads,
           ),
@@ -244,6 +198,19 @@ final class TelegramBackupJobs {
     }
   }
 
+  static Future<TelegramBackupOverview> _overview(
+    BackupService service,
+    BackupCatalog catalog,
+  ) async {
+    final history = await service.history();
+    final tree = await catalog.readTree();
+    return (
+      history: history,
+      dirty: tree.dirty,
+      baseline: tree.remoteBaselineId,
+    );
+  }
+
   static Future<Directory> _subdirectory(Directory root, String name) async {
     final directory = Directory('${root.path}${Platform.pathSeparator}$name');
     if (await FileSystemEntity.type(directory.path, followLinks: false) ==
@@ -255,11 +222,6 @@ final class TelegramBackupJobs {
       throw _unavailable;
     return directory;
   }
-
-  static const _unavailable = TvlException(
-    TvlErrorCode.ioFailure,
-    'Backup unavailable',
-  );
 }
 
 final class _WorkerStorage
@@ -280,18 +242,14 @@ final class _WorkerStorage
     int? id,
     String? path,
     int? maxBytes,
-  }) async {
-    final receive = ReceivePort();
-    try {
-      final _Request request = (receive.sendPort, action, id, path, maxBytes);
-      _events.send(request);
-      final result = await receive.first;
-      if (result is Exception) throw result;
-      return result as T;
-    } finally {
-      receive.close();
-    }
-  }
+  }) => _requestStorage<T>(
+    _events,
+    action,
+    topic: _topic,
+    id: id,
+    path: path,
+    maxBytes: maxBytes,
+  );
 
   @override
   Future<StoragePage<StorageDocument, int>> listDocuments(
@@ -365,3 +323,303 @@ final class _WorkerStorage
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+typedef BackupDiscoveryResult = ({
+  List<StorageTopic> candidates,
+  bool incomplete,
+});
+
+typedef _DiscoveryInput = ({
+  SendPort events,
+  StorageScope scope,
+  String password,
+  Uint8List wrapper,
+});
+
+/// Finds topics with an authenticated snapshot for the selected chat and
+/// unlocked vault. This read-only action does not bind a candidate or open the
+/// local catalog. The caller chooses among the returned topics.
+final class TelegramBackupDiscovery {
+  TelegramBackupDiscovery(
+    this._vault,
+    this._storage, {
+    required StorageScope scope,
+  }) : _scope = scope;
+
+  static const _maxTopicPages = 4;
+  static const _maxDocumentPagesPerTopic = 3;
+  static const _maxDocumentsPerTopic = 12;
+  static const _maxDocuments = 100;
+  static const _maxDownloadBytes = 128 * 1024 * 1024;
+
+  final LocalVault _vault;
+  final StorageTransport _storage;
+  final StorageScope _scope;
+  bool _running = false;
+
+  Future<BackupDiscoveryResult> discover({required String password}) async {
+    if (_running) {
+      throw const BackupActionException(BackupActionError.operationInProgress);
+    }
+    if (_scope.accountId <= 0 || _scope.chatId >= 0) throw _outOfScope;
+
+    _running = true;
+    try {
+      final wrapper = await _vault.readWrapper();
+      return await _runBackupWorker<BackupDiscoveryResult, _DiscoveryInput>(
+        _storage,
+        _scope,
+        _execute,
+        (events) => (
+          events: events,
+          scope: _scope,
+          password: password,
+          wrapper: wrapper,
+        ),
+      );
+    } finally {
+      _running = false;
+    }
+  }
+
+  static Future<void> _execute(_DiscoveryInput input) =>
+      _completeBackupWorker(input.events, () => _scan(input));
+
+  static Future<BackupDiscoveryResult> _scan(_DiscoveryInput input) async {
+    final sodium = await LocalVault.openSodium();
+    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    try {
+      final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
+      final vault = _vaultId(sodium, master);
+      final chat = '${input.scope.chatId}';
+      final candidates = <StorageTopic>[];
+      final seenTopics = <StorageTopicRef>{};
+      final seenCursors = <StorageTopicCursor>{};
+      StorageTopicCursor? cursor;
+      var incomplete = false;
+      var remainingDocuments = _maxDocuments;
+      var remainingBytes = _maxDownloadBytes;
+
+      int reserveDownload(int? documentSize, int containerLimit) {
+        final bound =
+            documentSize ??
+            (remainingBytes < containerLimit ? remainingBytes : containerLimit);
+        if (bound > remainingBytes || bound <= 0) {
+          throw const _DiscoveryDownloadLimit();
+        }
+        remainingBytes -= bound;
+        return bound;
+      }
+
+      for (var pageNumber = 0; pageNumber < _maxTopicPages; pageNumber++) {
+        final page =
+            await _requestStorage<
+              StoragePage<StorageTopic, StorageTopicCursor>
+            >(input.events, _Remote.topics, topicCursor: cursor);
+        for (final topic in page.items) {
+          if (topic.ref.scope != input.scope || topic.ref.topicId <= 0) {
+            throw _outOfScope;
+          }
+          if (!seenTopics.add(topic.ref)) continue;
+          final transport = TdlibBackupTransport.readOnly(
+            _WorkerStorage(input.events, topic.ref),
+            topic.ref,
+          );
+          var topicDocuments = 0;
+          await for (final document in transport.listNewestFirst(
+            maxPages: _maxDocumentPagesPerTopic,
+            onPageLimit: () => incomplete = true,
+          )) {
+            if (topicDocuments >= _maxDocumentsPerTopic ||
+                remainingDocuments <= 0) {
+              incomplete = true;
+              break;
+            }
+            topicDocuments++;
+            remainingDocuments--;
+            try {
+              if (await BackupService.isCompatibleSnapshot(
+                transport.open(document, downloadBudget: reserveDownload),
+                codec: codec,
+                masterKey: master,
+                vault: vault,
+                chat: chat,
+              )) {
+                candidates.add(topic);
+                break;
+              }
+            } on _DiscoveryDownloadLimit {
+              incomplete = true;
+            } on StorageTransportException catch (error) {
+              if (error.problem != StorageTransportProblem.notFound &&
+                  error.problem != StorageTransportProblem.invalidDocument) {
+                rethrow;
+              }
+              incomplete = true;
+            }
+          }
+        }
+        cursor = page.next;
+        if (cursor == null) break;
+        if (!seenCursors.add(cursor)) {
+          throw const StorageTransportException(
+            StorageTransportProblem.malformedResponse,
+          );
+        }
+      }
+
+      return (
+        candidates: List<StorageTopic>.unmodifiable(candidates),
+        incomplete: incomplete || cursor != null,
+      );
+    } finally {
+      master.dispose();
+    }
+  }
+}
+
+final class _DiscoveryDownloadLimit implements Exception {
+  const _DiscoveryDownloadLimit();
+}
+
+Future<T> _runBackupWorker<T, I>(
+  StorageTransport storage,
+  StorageScope scope,
+  Future<void> Function(I) entryPoint,
+  I Function(SendPort) input, {
+  StorageTopicRef? boundTopic,
+}) async {
+  final events = ReceivePort();
+  Isolate? worker;
+  try {
+    worker = await Isolate.spawn(
+      entryPoint,
+      input(events.sendPort),
+      onError: events.sendPort,
+      onExit: events.sendPort,
+    );
+    await for (final event in events) {
+      if (event is _Request) {
+        await _serveBackupRequest(storage, scope, boundTopic, event);
+      } else if (event is Exception) {
+        throw event;
+      } else if (event is T) {
+        return event;
+      } else {
+        throw _unavailable;
+      }
+    }
+    throw _unavailable;
+  } finally {
+    events.close();
+    worker?.kill();
+  }
+}
+
+Future<void> _completeBackupWorker(
+  SendPort events,
+  Future<Object> Function() process,
+) async {
+  try {
+    events.send(await process());
+  } on BackupActionException catch (error) {
+    events.send(error);
+  } on StorageTransportException catch (error) {
+    events.send(error);
+  } on TvlException catch (error) {
+    events.send(error);
+  } on Object {
+    events.send(_unavailable);
+  }
+}
+
+Future<void> _serveBackupRequest(
+  StorageTransport storage,
+  StorageScope scope,
+  StorageTopicRef? boundTopic,
+  _Request request,
+) async {
+  final (:reply, :action, :topic, :topicCursor, :id, :path, :maxBytes) =
+      request;
+  try {
+    if (action == _Remote.topics && boundTopic == null) {
+      reply.send(await storage.listTopics(scope, cursor: topicCursor));
+      return;
+    }
+    if (topic == null ||
+        topic.scope != scope ||
+        (boundTopic != null && topic != boundTopic) ||
+        (action == _Remote.send && boundTopic == null)) {
+      throw _outOfScope;
+    }
+    final ref = (topic: topic, messageId: id ?? 0);
+    final Object? result = switch (action) {
+      _Remote.topics => throw _outOfScope,
+      _Remote.list => await storage.listDocuments(topic, cursor: id),
+      _Remote.inspect => await storage.inspectDocument(ref),
+      _Remote.download => (await downloadStorageDocument(
+        storage,
+        ref,
+        maxBytes: maxBytes!,
+      )).path,
+      _Remote.release => await _releaseDownload(storage, ref),
+      _Remote.send => await (await storage.sendDocument(
+        topic,
+        File(path!),
+      )).confirmed,
+    };
+    reply.send(result);
+  } on StorageTransportException catch (error) {
+    reply.send(error);
+  } on Object {
+    reply.send(_unavailable);
+  }
+}
+
+Future<Null> _releaseDownload(
+  StorageTransport storage,
+  StorageDocumentRef ref,
+) async {
+  await storage.releaseDownloadedDocument(ref);
+  return null;
+}
+
+Future<T> _requestStorage<T>(
+  SendPort events,
+  _Remote action, {
+  StorageTopicRef? topic,
+  StorageTopicCursor? topicCursor,
+  int? id,
+  String? path,
+  int? maxBytes,
+}) async {
+  final receive = ReceivePort();
+  try {
+    final _Request request = (
+      reply: receive.sendPort,
+      action: action,
+      topic: topic,
+      topicCursor: topicCursor,
+      id: id,
+      path: path,
+      maxBytes: maxBytes,
+    );
+    events.send(request);
+    final result = await receive.first;
+    if (result is Exception) throw result;
+    return result as T;
+  } finally {
+    receive.close();
+  }
+}
+
+String _vaultId(Sodium sodium, SecureKey master) => LocalArchiveInputs.hex(
+  sodium.crypto
+      .genericHash(message: TvlKeyDomains.vault(), key: master, outLen: 32)
+      .sublist(0, 16),
+);
+
+const _outOfScope = StorageTransportException(
+  StorageTransportProblem.outOfScope,
+);
+const _unavailable = TvlException(TvlErrorCode.ioFailure, 'Backup unavailable');

@@ -1,9 +1,13 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../adapters/platform/windows_archive_files.dart';
 import '../../services/local_archive_jobs.dart';
 import '../../services/local_vault.dart';
 import 'mobile_file_actions.dart';
@@ -20,11 +24,112 @@ class LocalFileActions extends StatefulWidget {
 }
 
 class _LocalFileActionsState extends State<LocalFileActions> {
+  static final _windowsDrops = _readWindowsDrops();
   final _jobs = const LocalArchiveJobs();
+  StreamSubscription<List<String>>? _drops;
   var _working = false;
   String? _status;
 
-  Future<void> _run({required bool restore}) async {
+  @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        LocalArchiveJobs.supportsNativePaths) {
+      _drops = _windowsDrops.listen((paths) => unawaited(_confirmDrop(paths)));
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_drops?.cancel());
+    super.dispose();
+  }
+
+  static Stream<List<String>> _readWindowsDrops() {
+    const channel = MethodChannel('app.tevelum/windows_file_drop');
+    final events = StreamController<List<String>>.broadcast();
+    channel.setMethodCallHandler((call) async {
+      final paths = call.arguments;
+      if (call.method == 'filesDropped' &&
+          paths is List<Object?> &&
+          paths.isNotEmpty &&
+          paths.length <= 1024 &&
+          paths.every((path) => path is String && path.length <= 32767)) {
+        events.add(paths.cast<String>());
+      }
+    });
+    return events.stream;
+  }
+
+  Future<void> _confirmDrop(List<String> paths) async {
+    if (!mounted || _working || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    const invalidPath =
+        'Nur Dateien auf einem lokalen Windows-Laufwerk werden unterstützt.';
+    final sources = <_LocalSource>[];
+    try {
+      for (final path in paths) {
+        sources.add((name: WindowsArchiveFiles.basename(path), path: path));
+      }
+    } on TvlException {
+      setState(() => _status = invalidPath);
+      return;
+    } on StateError {
+      setState(() => _status = invalidPath);
+      return;
+    }
+    final manifests = sources.where(
+      (file) => file.name.toLowerCase().endsWith('.tvlm'),
+    );
+    final fragments = sources.where(
+      (file) => file.name.toLowerCase().endsWith('.tvlf'),
+    );
+    final restore =
+        manifests.length == 1 && sources.length == fragments.length + 1;
+    if (!restore &&
+        (sources.length != 1 || fragments.isNotEmpty || manifests.isNotEmpty)) {
+      setState(
+        () => _status =
+            'Ziehe eine einzelne Datei oder ein TVL-Manifest mit seinen Fragmenten in das Fenster.',
+      );
+      return;
+    }
+    final name = restore ? manifests.single.name : sources.single.name;
+    final action = restore
+        ? 'TVL-Datei wiederherstellen'
+        : 'Lokale Datei verschlüsseln';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        scrollable: true,
+        title: Text(action),
+        content: Text(
+          restore
+              ? '$name\n${fragments.length} ${fragments.length == 1 ? 'Fragment' : 'Fragmente'}'
+              : name,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Weiter'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) {
+      await _run(restore: restore, droppedSources: sources);
+    }
+  }
+
+  Future<void> _run({
+    required bool restore,
+    List<_LocalSource>? droppedSources,
+  }) async {
     if (_working) return;
     final onEncrypted = widget.onEncrypted;
     setState(() {
@@ -32,16 +137,20 @@ class _LocalFileActionsState extends State<LocalFileActions> {
       _working = true;
     });
     try {
-      final sources = restore
-          ? await openFiles(
-              acceptedTypeGroups: const [
-                XTypeGroup(
-                  label: 'TVL-Dokumente',
-                  extensions: ['tvlm', 'tvlf'],
-                ),
-              ],
-            )
-          : [if (await openFile() case final XFile source) source];
+      final sources =
+          droppedSources ??
+          (restore
+                  ? await openFiles(
+                      acceptedTypeGroups: const [
+                        XTypeGroup(
+                          label: 'TVL-Dokumente',
+                          extensions: ['tvlm', 'tvlf'],
+                        ),
+                      ],
+                    )
+                  : [if (await openFile() case final XFile source) source])
+              .map((file) => (path: file.path, name: file.name))
+              .toList();
       if (sources.isEmpty || !mounted) return;
       final manifests = sources.where(
         (file) => file.name.toLowerCase().endsWith('.tvlm'),
@@ -140,6 +249,11 @@ class _LocalFileActionsState extends State<LocalFileActions> {
           title: const Text('TVL-Datei wiederherstellen'),
           onTap: _working ? null : () => _run(restore: true),
         ),
+        if (_drops != null)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Text('Dateien aus dem Explorer in dieses Fenster ziehen'),
+          ),
         if (_working) const LinearProgressIndicator(),
         if (_status case final status?)
           Padding(
@@ -150,3 +264,5 @@ class _LocalFileActionsState extends State<LocalFileActions> {
     );
   }
 }
+
+typedef _LocalSource = ({String path, String name});

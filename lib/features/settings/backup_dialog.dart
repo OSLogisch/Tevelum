@@ -7,15 +7,29 @@ import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_backup_jobs.dart';
 import '../files/vault_password_dialog.dart';
+import '../../services/telegram_workspace.dart';
+import 'telegram_group_dialog.dart';
 
 Future<void> showTopicBackups(
   BuildContext context,
   StorageTransport storage,
   StorageTopic topic,
-  LocalVault vault,
-) => showDialog<void>(
-  context: context,
-  builder: (_) => _BackupDialog(storage: storage, topic: topic, vault: vault),
+  LocalVault vault, {
+  required TelegramWorkspace workspace,
+  required bool alreadyBound,
+  required Future<void> Function() bind,
+}) => showTelegramGroupDialog(
+  context,
+  workspace,
+  topic.ref.scope,
+  (_) => _BackupDialog(
+    storage: storage,
+    topic: topic,
+    vault: vault,
+    workspace: workspace,
+    alreadyBound: alreadyBound,
+    bind: bind,
+  ),
 );
 
 class _BackupDialog extends StatefulWidget {
@@ -23,11 +37,17 @@ class _BackupDialog extends StatefulWidget {
     required this.storage,
     required this.topic,
     required this.vault,
+    required this.workspace,
+    required this.alreadyBound,
+    required this.bind,
   });
 
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault vault;
+  final TelegramWorkspace workspace;
+  final bool alreadyBound;
+  final Future<void> Function() bind;
 
   @override
   State<_BackupDialog> createState() => _BackupDialogState();
@@ -35,9 +55,12 @@ class _BackupDialog extends StatefulWidget {
 
 class _BackupDialogState extends State<_BackupDialog> {
   BackupHistory? _history;
+  bool? _dirty;
+  String? _baseline;
   String? _status;
   var _running = false;
-  var _accepted = false;
+  late var _accepted = widget.alreadyBound;
+  late var _bound = widget.alreadyBound;
 
   Future<void> _run(
     Future<void> Function(TelegramBackupJobs, String) work,
@@ -50,6 +73,10 @@ class _BackupDialogState extends State<_BackupDialog> {
       _status = null;
     });
     try {
+      if (!_bound) {
+        await widget.bind();
+        _bound = true;
+      }
       final directory = await nativeBackupDirectory();
       final jobs = TelegramBackupJobs(
         widget.vault,
@@ -81,8 +108,13 @@ class _BackupDialogState extends State<_BackupDialog> {
   }
 
   Future<void> _reload(TelegramBackupJobs jobs, String password) async {
-    final history = await jobs.history(password: password);
-    if (mounted) setState(() => _history = history);
+    final overview = await jobs.overview(password: password);
+    if (mounted)
+      setState(() {
+        _history = overview.history;
+        _dirty = overview.dirty;
+        _baseline = overview.baseline;
+      });
   }
 
   Future<void> _save(TelegramBackupJobs jobs, String password) async {
@@ -155,13 +187,20 @@ class _BackupDialogState extends State<_BackupDialog> {
         confirmedDirtyRevision: revision,
       );
     }
-    if (mounted) setState(() => _status = 'Ordnerstand wiederhergestellt.');
+    if (mounted)
+      setState(() {
+        _dirty = false;
+        _baseline = snapshot.id;
+        _status = 'Ordnerstand wiederhergestellt.';
+      });
   });
 
   Future<bool> _confirm(String title, String message) async =>
-      (await showDialog<bool>(
-        context: context,
-        builder: (dialog) => AlertDialog(
+      (await showTelegramGroupDialog<bool>(
+        context,
+        widget.workspace,
+        widget.topic.ref.scope,
+        (dialog) => AlertDialog(
           title: Text(title),
           content: Text(message),
           actions: [
@@ -182,6 +221,14 @@ class _BackupDialogState extends State<_BackupDialog> {
   Widget build(BuildContext context) {
     final history = _history;
     final localizations = MaterialLocalizations.of(context);
+    final baseline = history?.versions
+        .where((snapshot) => snapshot.id == _baseline)
+        .firstOrNull;
+    String describeDate(DateTime value) {
+      final date = value.toLocal();
+      return '${localizations.formatMediumDate(date)}, ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date))}';
+    }
+
     return PopScope(
       canPop: !_running,
       child: AlertDialog(
@@ -192,19 +239,32 @@ class _BackupDialogState extends State<_BackupDialog> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              CheckboxListTile(
-                value: _accepted,
-                onChanged: _running
-                    ? null
-                    : (value) => setState(() => _accepted = value == true),
-                title: Text(
-                  '„${widget.topic.name}“ als Backup-Thema verwenden',
+              if (_bound)
+                Text('Backup-Thema „${widget.topic.name}“')
+              else
+                CheckboxListTile(
+                  value: _accepted,
+                  onChanged: _running
+                      ? null
+                      : (value) => setState(() => _accepted = value == true),
+                  title: Text(
+                    '„${widget.topic.name}“ als Backup-Thema verwenden',
+                  ),
                 ),
-              ),
               if (_running) const LinearProgressIndicator(),
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
               if (history != null) ...[
+                if (_dirty case final dirty?)
+                  Text(
+                    dirty
+                        ? 'Ungesicherte lokale Änderungen'
+                        : 'Lokaler Ordnerstand gesichert',
+                  ),
+                if (baseline != null)
+                  Text(
+                    'Lokaler Basisstand vom ${describeDate(baseline.created)}',
+                  ),
                 if (history.graph.hasConflict)
                   const Text('Mehrere unabhängige Sicherungsstände.'),
                 if (history.skipped > 0)
@@ -217,9 +277,7 @@ class _BackupDialogState extends State<_BackupDialog> {
                       'Generation ${snapshot.generation} · ${snapshot.id.substring(0, 8)}',
                     ),
                     subtitle: Text(
-                      localizations.formatMediumDate(
-                        snapshot.created.toLocal(),
-                      ),
+                      '${describeDate(snapshot.created)} · Gerät ${snapshot.device.substring(0, 8)}',
                     ),
                     onTap: _running || !_accepted
                         ? null
