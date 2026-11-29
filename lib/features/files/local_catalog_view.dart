@@ -693,7 +693,10 @@ class _LocalFolderRowState extends State<_LocalFolderRow> {
       onSecondaryTapUp: widget.enabled ? _showContextMenu : null,
       child: ListTile(
         leading: Theme.of(context).platform == TargetPlatform.iOS
-            ? Icon(Icons.folder_rounded, color: Theme.of(context).colorScheme.primary)
+            ? Icon(
+                Icons.folder_rounded,
+                color: Theme.of(context).colorScheme.primary,
+              )
             : const Icon(Icons.folder_outlined),
         title: Text(widget.name),
         focusNode: _rowFocus,
