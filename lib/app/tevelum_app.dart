@@ -264,6 +264,14 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.fromLTRB(24, 26, 24, 24),
                 children: [
+                  if (workspace?.useTestDc == true) ...[
+                    const ListTile(
+                      leading: Icon(Icons.science_outlined),
+                      title: Text('Telegram-Testserver'),
+                      subtitle: Text('Nur synthetische Dateien verwenden.'),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   if (!onboarding) ...[
                     Row(
                       children: [

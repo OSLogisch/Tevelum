@@ -138,6 +138,9 @@ final class _GroupList implements StorageTransport {
 }
 
 class _Fixture {
+  _Fixture({this.useTestDc = false});
+
+  final bool useTestDc;
   final secrets = _Secrets();
   final directories = _Directories();
   final wires = <_Wire>[];
@@ -154,6 +157,7 @@ class _Fixture {
     },
     systemLanguageCode: 'de',
     deviceModel: 'Synthetic fixture',
+    useTestDc: useTestDc,
     appVersion: '0.0.0',
     now: () => now,
   );
@@ -188,6 +192,43 @@ void main() {
   });
 
   tearDown(() => auth.dispose());
+
+  test(
+    'test-DC authorization rejects production phone numbers locally',
+    () async {
+      final testFixture = _Fixture(useTestDc: true);
+      final controller = testFixture.controller;
+      addTearDown(controller.dispose);
+      await testFixture.configure();
+      await controller.start(testFixture.profileId);
+      final wire = testFixture.wire;
+      wire.auth('WaitPhoneNumber');
+      await testFixture.until(TelegramAuthStep.phone);
+      expect(
+        wire.requests
+            .where((request) => request['@type'] == 'setTdlibParameters')
+            .single,
+        containsPair('use_test_dc', true),
+      );
+      await controller.submitPhone('+491234567890');
+      expect(controller.state.problem, TelegramAuthProblem.invalidPhone);
+      expect(
+        wire.requests.where(
+          (request) => request['@type'] == 'setAuthenticationPhoneNumber',
+        ),
+        isEmpty,
+      );
+      await controller.submitPhone('+9996611234');
+      expect(
+        wire.requests
+            .where(
+              (request) => request['@type'] == 'setAuthenticationPhoneNumber',
+            )
+            .single,
+        containsPair('phone_number', '+9996611234'),
+      );
+    },
+  );
 
   List<bool> presence(_Wire wire) => [
     for (final request in wire.requests)

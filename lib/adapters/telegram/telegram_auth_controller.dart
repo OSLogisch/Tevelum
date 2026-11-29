@@ -79,6 +79,7 @@ final class TelegramAuthController {
     required this.systemLanguageCode,
     required this.deviceModel,
     required this.appVersion,
+    this.useTestDc = false,
     this.onSessionClient,
     DateTime Function()? now,
   }) : _profiles = profiles,
@@ -91,6 +92,7 @@ final class TelegramAuthController {
   final String systemLanguageCode;
   final String deviceModel;
   final String appVersion;
+  final bool useTestDc;
   final void Function(TdlibClient client, String filesDirectory)?
   onSessionClient;
   final _states = StreamController<TelegramAuthState>.broadcast();
@@ -380,7 +382,7 @@ final class TelegramAuthController {
     try {
       await run.client!.request({
         '@type': 'setTdlibParameters',
-        'use_test_dc': false,
+        'use_test_dc': useTestDc,
         'database_directory': session.databaseDirectory,
         'files_directory': session.filesDirectory,
         'database_encryption_key': base64Encode(session.databaseKey),
@@ -472,7 +474,11 @@ final class TelegramAuthController {
   Future<void> submitPhone(String phone) => _submit(
     TelegramAuthStep.phone,
     {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
-    invalid: !RegExp(r'^\+[1-9]\d{1,14}$').hasMatch(phone)
+    invalid:
+        !(useTestDc
+                ? RegExp(r'^\+99966[1-3]\d{4}$')
+                : RegExp(r'^\+[1-9]\d{1,14}$'))
+            .hasMatch(phone)
         ? TelegramAuthProblem.invalidPhone
         : null,
   );

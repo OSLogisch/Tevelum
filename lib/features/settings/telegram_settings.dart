@@ -184,8 +184,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             else
               title,
             const SizedBox(height: 8),
-            const Text(
-              'Tevelum ist unabhängig und verbindet dein Gerät über die Telegram-API.',
+            Text(
+              workspace.useTestDc
+                  ? 'Telegram-Testserver. Nur reservierte Testnummern und synthetische Dateien verwenden.'
+                  : 'Tevelum ist unabhängig und verbindet dein Gerät über die Telegram-API.',
             ),
             const SizedBox(height: 16),
             if (_error case final error?)
