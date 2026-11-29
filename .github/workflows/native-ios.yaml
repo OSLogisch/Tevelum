@@ -1,10 +1,17 @@
 name: Native iOS and iPadOS unsigned package
 
 on:
+  push:
+    branches: [main]
   pull_request:
     paths:
       - .github/workflows/native-ios.yaml
       - native/ios/**
+      - ios/**
+      - lib/**
+      - packages/tvl_core/**
+      - pubspec.yaml
+      - pubspec.lock
   workflow_dispatch:
     inputs:
       xcode_build:
@@ -23,6 +30,10 @@ on:
         description: Exact GNU gperf version
         required: true
         type: string
+
+concurrency:
+  group: native-ios-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -131,4 +142,4 @@ jobs:
           name: tevelum-ios-arm64-unsigned
           path: build/tevelum-ios-arm64-unsigned/
           if-no-files-found: error
-          compression-level: 0
+          compression-level: 6

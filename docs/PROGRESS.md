@@ -51,3 +51,27 @@ während der Kontingentpause kein neuer GitHub-Actions-Lauf ausgelöst.
 PR #3 bis #9 bestanden die Flutter-Buildjobs für Android Debug, iOS unsigned und Windows x64 Release. Die Jobs bauen die Runner ohne die vollständigen Projektversionen der nativen Bibliotheken. Das [native iOS/iPadOS-ARM64-Paket](https://github.com/OSLogisch/Tevelum/actions/runs/46058627778) wurde erfolgreich unsigniert gebaut, geprüft und als Artefakt bereitgestellt. Der Android-Runner erreichte wegen fehlenden Speicherplatzes keinen APK-Abschluss. Im Linux-Executor wurden beide unsignierten APKs für Commit `1ac4cf4` gebaut und geprüft. Die Android-Engine stammt aus dem digest-geprüften Cirrus-Image für Flutter 3.41.6. Die Gradle-POMs wurden mit dem gepinnten Flutter-Werkzeug erzeugt und die drei benötigten lokalen Maven-JARs aus unveränderten SDK-Payloads gepackt. ARM64-APK SHA-256 `d830fbc588b7dc4323db4a9e153b230e65c4c9763a00ee60b40cf007ec16c6c5`, x86_64-APK SHA-256 `a665b0f438d6619a2beb9f86b1185b191ed1bd38a285babf22a6eca5ea1fdbae`. Windows bestand die ABI-Prüfung, die Pfadtests und den nativen Codec-Test, dann scheiterte der Start der zweiten Flutter-Test-App. PR #10 enthält die beiden Workflow-Korrekturen. Laut Projektvorgabe ist das kostenlose GitHub-Actions-Kontingent bis zum 1. Dezember 2026 erschöpft. Die Anschlussläufe endeten vor ihrem ersten Schritt. Bis dahin laufen erreichbare Prüfungen lokal. Die bestehenden Workflows und Merge-Prüfungen bleiben in Kraft. Dadurch fehlen die erneute Windows-Geräteintegration auf dem Hosted Runner, die vollständig geprüfte Windows-Paketierung und der erneute vollständige gehostete Android-Paketjob. Windows-Paketierung und bestehender Workflow verwenden dasselbe `package.ps1` mit ZIP- und DLL-Hashprüfung. Die Paketprüfung verlangt die Flutter-Engine, den Datei-Picker, AOT-Daten und die erforderlichen Flutter-Assets. Sie prüft die x64-PE-Kennung von EXE und DLLs und nimmt die sechs nativen Lizenztexte ins ZIP auf. Die PowerShell-Prüfung unter Linux bestätigte die ZIP-Prüfsumme und verwarf synthetische Pakete mit fehlender Engine, leerer AOT-Datei, falscher Architektur oder fehlender Lizenz. Der vollständige Paketlauf und die Neustartprüfung benötigen weiterhin einen Windows-Host. Der Android-Gerätetest ist nachrangig. ADB konnte im lokalen Executor sein Konfigurationsverzeichnis nicht anlegen. Der Windows-Speicheradapter wurde unter Linux mit MinGW für x64 kompiliert und mit dem Flutter-Standardcodec gelinkt. Die Swift-Dateien des Exportpfads wurden syntaktisch geprüft. Der Xcode-Build dieses Stands und der Aufruf des Pickers auf physischen Geräten stehen aus. DPAPI, Android Keystore und iOS Keychain müssen auf den Zielplattformen nach einem Prozessneustart geprüft werden. Das Telegram-Live-Gate ist offen. Der Masterplan verlangt eine dokumentierte Zulässigkeitsentscheidung vor Tests mit einem echten Konto. Bis dahin werden FFI, Auth und Transport ohne Telegram-Konto und Netzwerkzugriff auf Telegram geprüft. Ein produktiver Build darf die Buildoption `TEVELUM_TELEGRAM_LIVE_APPROVED` erst entsprechend der dokumentierten Freigabe aktivieren.
 
 Die nativen Paketworkflows prüfen separate Build-Durchläufe mit den erforderlichen Projektbibliotheken. Der Android-Job nutzt den SDK-Manager aus dem installierten Command-line-Tools-Verzeichnis. Der iOS-PR-Job prüft die für den macOS-ARM64-Runner gesetzten Toolchain-Pins vor dem nativen Build. Die nächsten unabhängigen Arbeiten sind der Abschluss der nativen Zielpakete, weitere Transferzustände und die Geräteabnahme.
+
+## iOS-Zwischenpaket und Telegram-Entscheidung vom 29. November 2026
+
+Der GitHub-Artefakttransfer für Run 46058627778 war erfolgreich. Das
+unveränderte Runner-Archiv und seine Begleitdateien bestanden die veröffentlichten
+SHA-256-Prüfungen. Für die SideStore-IPA aus Commit `272ce46` wurden beim
+Verpacken die vorhandenen Signaturverzeichnisse der Frameworks entfernt.
+Die Prüfroutine konnte das IPA auslesen. Runner und Frameworks sind ARM64,
+und die erwarteten nativen Symbolnamen sind im Runner vorhanden. Die
+Signierprobe mit Apple-Werkzeugen und der Start auf einem Gerät stehen aus.
+Für den aktuellen Entwicklungscommit `159542c` meldete die Abfrage der
+PR-Workflow-Läufe noch keinen Build.
+
+Die [Telegram-Client-Bedingungen](https://core.telegram.org/api/terms)
+verlangen in Abschnitt 1.3 grundlegende Funktionen der Telegram-Apps auch
+im Drittanbieter-Client. Die vorgesehenen Tevelum-Abläufe beschränken sich
+auf die verschlüsselte Dateiablage in einer privaten Forengruppe. Die
+veröffentlichten Bedingungen geben dafür keine erkennbare Ausnahme. Die
+Live-Option bleibt für diesen Funktionsumfang deaktiviert, bis Telegram
+die Anwendbarkeit auf genau diesen Client schriftlich klärt oder eine
+qualifizierte Prüfung eine belastbare Entscheidung für den privaten
+Testbetrieb dokumentiert. Die Klärung muss insbesondere die fehlenden
+Messenger-Funktionen und nutzerbestätigte Dateitransfers im privaten Forum
+abdecken.
