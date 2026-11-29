@@ -45,6 +45,8 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
+      - name: Test IPA packaging and verification
+        run: python3 -m unittest discover -s native/ios
       - name: Select the exact native toolchain
         shell: bash
         run: |
@@ -104,14 +106,26 @@ jobs:
         run: |
           flutter build ios --release --no-codesign
           git diff --exit-code -- pubspec.lock
-          app=build/ios/iphoneos/Runner.app
-          python3 native/ios/build.py --verify-app "$app"
+          python3 native/ios/build.py --verify-app build/ios/iphoneos/Runner.app
+      - name: Package the unsigned device IPA
+        run: |
           package=build/tevelum-ios-arm64-unsigned
+          native=build/native/ios-arm64
           mkdir -p "$package"
-          ditto -c -k --keepParent "$app" "$package/Runner.app.zip"
-          cp build/native/ios-arm64/toolchain.json "$package/"
-          ditto build/native/ios-arm64/licenses "$package/licenses"
-          (cd "$package" && shasum -a 256 Runner.app.zip toolchain.json licenses/* > SHA256SUMS)
+          python3 native/ios/build.py --package-unsigned-ipa build/ios/iphoneos/Runner.app \
+            --ipa-output "$package/Tevelum.ipa"
+          python3 native/ios/build.py --verify-unsigned-ipa "$package/Tevelum.ipa"
+          cp "$native/toolchain.json" "$package/"
+          cp "$native/SHA256SUMS" "$package/native-SHA256SUMS"
+          ditto "$native/licenses" "$package/licenses"
+          {
+            printf 'git_commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'flutter_revision=%s\n' "$FLUTTER_REVISION"
+            printf 'build_command=flutter build ios --release --no-codesign\n'
+            shasum -a 256 native/sources.lock.json pubspec.lock
+          } > "$package/compile-provenance.txt"
+          (cd "$package" && shasum -a 256 Tevelum.ipa compile-provenance.txt native-SHA256SUMS \
+            toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tevelum-ios-arm64-unsigned

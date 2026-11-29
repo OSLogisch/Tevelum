@@ -1,14 +1,138 @@
-"""Regression tests for the local IPA verifier."""
+"""Regression tests for local IPA packaging and verification."""
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import os
 import plistlib
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
-from build import extract_ipa_app, check_provisioning
+from build import extract_ipa_app, check_provisioning, verify_app
+
+
+class UnsignedPackageTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.app = self.root / "Runner.app"
+        self.ipa = self.root / "Tevelum.ipa"
+        self.files = {
+            "Info.plist": plistlib.dumps({
+                "CFBundleIdentifier": "app.tevelum.tevelum",
+                "CFBundleExecutable": "Runner",
+                "CFBundleSupportedPlatforms": ["iPhoneOS"],
+                "UIDeviceFamily": [1, 2],
+            }),
+            "Runner": b"runner with native libraries linked in",
+            "Frameworks/App.framework/App": b"AOT code",
+            "Frameworks/Flutter.framework/Flutter": b"Flutter engine",
+            "Frameworks/App.framework/flutter_assets/AssetManifest.bin": b"assets",
+        }
+        for name, data in self.files.items():
+            path = self.app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            if name.endswith(("Runner", "/App", "/Flutter")):
+                path.chmod(0o755)
+
+    def package(self, output=None):
+        return subprocess.run([
+            sys.executable, str(Path(__file__).with_name("build.py")),
+            "--package-unsigned-ipa", str(self.app), "--ipa-output", str(output or self.ipa),
+        ], capture_output=True, text=True)
+
+    def test_packages_the_complete_app_under_payload(self):
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(self.ipa) as archive:
+            files = {entry.filename: archive.read(entry) for entry in archive.infolist()
+                     if not entry.is_dir()}
+            self.assertEqual(files, {"Payload/Runner.app/" + name: data
+                                     for name, data in self.files.items()})
+        bundle = extract_ipa_app(self.ipa, self.root / "unpacked")
+        self.assertEqual((bundle / "Runner").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((bundle / "Frameworks/App.framework/App").stat().st_mode & 0o777, 0o755)
+
+    def test_changes_in_source_timestamps_do_not_change_ipa_bytes(self):
+        first = self.package()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        for path in self.app.rglob("*"):
+            os.utime(path, (1700000000, 1700000000))
+        second_path = self.root / "second.ipa"
+        second = self.package(second_path)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.ipa.read_bytes(), second_path.read_bytes())
+
+    def test_rejects_embedded_provisioning_and_signature_resources(self):
+        for name in ("embedded.mobileprovision", "Frameworks/App.framework/_CodeSignature/CodeResources"):
+            with self.subTest(name=name):
+                path = self.app / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"private signing resource")
+                result = self.package()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("signing material", result.stderr)
+                self.assertFalse(self.ipa.exists())
+                path.unlink()
+                if path.parent.name == "_CodeSignature":
+                    path.parent.rmdir()
+
+    def test_rejects_symlinks(self):
+        (self.app / "linked").symlink_to(self.root / "outside")
+        result = self.package()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsafe IPA entry", result.stderr)
+        self.assertFalse(self.ipa.exists())
+
+    def test_rejects_output_inside_the_app(self):
+        output = self.app / "Tevelum.ipa"
+        result = self.package(output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside Runner.app", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_rejects_simulator_metadata(self):
+        info = plistlib.loads(self.files["Info.plist"])
+        info["CFBundleSupportedPlatforms"] = ["iPhoneSimulator"]
+        (self.app / "Info.plist").write_bytes(plistlib.dumps(info))
+        result = self.package()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("physical iPhone and iPad", result.stderr)
+        self.assertFalse(self.ipa.exists())
+
+    def test_rejects_missing_flutter_assets(self):
+        (self.app / "Frameworks/App.framework/flutter_assets/AssetManifest.bin").unlink()
+        result = self.package()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing the Flutter asset manifest", result.stderr)
+        self.assertFalse(self.ipa.exists())
+
+    def test_checks_bundled_frameworks_and_their_dependencies(self):
+        flutter = "@rpath/Flutter.framework/Flutter"
+
+        def capture(*args):
+            if args[-1] == "--show-sdk-path":
+                return str(self.root / "sdk")
+            if "-archs" in args:
+                return "arm64"
+            if "-show-build" in args:
+                return "      platform IOS\n         minos 13.0"
+            if "-L" in args:
+                return f"{args[-1]}:\n\t{dependency} (compatibility version 1.0.0)"
+            self.fail(f"Unexpected command: {args}")
+
+        with patch("build.check_symbols"), patch("build.capture", side_effect=capture):
+            dependency = flutter
+            verify_app(self.app)
+            dependency = "@rpath/Missing.framework/Missing"
+            with self.assertRaisesRegex(ValueError, "unbundled dependency"):
+                verify_app(self.app)
 
 
 class ArchiveTest(unittest.TestCase):

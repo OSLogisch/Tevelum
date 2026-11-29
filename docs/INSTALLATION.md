@@ -53,9 +53,23 @@ wird für Updates benötigt.
 ## iPhone und iPad
 
 Das [iOS-Rezept](../native/ios/README.md) baut ein gemeinsames arm64-Archiv
-für physische iPhones und iPads. Führe das Rezept auf einem Mac mit Xcode
-aus. `flutter build ios --release --no-codesign` liefert die unsignierte
-`Runner.app` für den Buildnachweis.
+für physische iPhones und iPads. Der native macOS-Workflow baut daraus die
+Release-App und verpackt sie als unsignierte `Tevelum.ipa`.
+
+### Mit SideStore installieren
+
+1. Im erfolgreichen GitHub-Lauf das Artefakt `tevelum-ios-arm64-unsigned`
+   herunterladen und entpacken. Den SHA-256-Wert von `Tevelum.ipa` mit
+   ihrem Eintrag in `SHA256SUMS` vergleichen. Unter macOS im entpackten
+   Verzeichnis `shasum -a 256 -c SHA256SUMS` ausführen.
+2. SideStore nach der offiziellen Anleitung auf dem iPhone oder iPad
+   einrichten. Ein persönlicher Apple Account genügt. [SideStore-Einrichtung](https://docs.sidestore.io/docs/installation/prerequisites.html)
+3. WLAN und LocalDevVPN verbinden. Die IPA in **Dateien** ablegen. In
+   SideStore unter **My Apps** auf **+**
+   tippen, `Tevelum.ipa` wählen und die Signierung und Installation
+   abwarten. Die App in SideStore vor Ablauf ihrer Signatur aktualisieren.
+4. Tevelum vom Home-Bildschirm öffnen. Der Standard-Build bietet lokale
+   Funktionen wie Tresor, Dateiimport und Offline-Wiederherstellung.
 
 ### Privat mit Xcode installieren
 

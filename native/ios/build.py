@@ -1,4 +1,4 @@
-"""Build or verify arm64 iOS/iPadOS libraries and device apps."""
+"""Build, package or verify arm64 iOS/iPadOS libraries and device apps."""
 
 import argparse
 from datetime import datetime, timezone
@@ -280,19 +280,134 @@ def check_symbols(binary):
         raise ValueError("Missing native ABI symbols: " + ", ".join(sorted(missing)))
 
 
-def verify_app(bundle):
+def app_metadata(bundle):
     info = plistlib.loads((bundle / "Info.plist").read_bytes())
     executable = info.get("CFBundleExecutable") if isinstance(info, dict) else None
     if (not isinstance(executable, str) or executable in ("", ".", "..")
             or any(char in executable for char in "/\\:\0")):
         raise ValueError("Invalid CFBundleExecutable in app.")
-    binary = bundle / executable
+    return info, bundle / executable
+
+
+def verify_app(bundle):
+    info, binary = app_metadata(bundle)
     check_symbols(binary)
-    build = capture(*apple("vtool"), "-show-build", binary)
-    if "platform IOS\n" not in build:
-        raise ValueError("App is not a physical iOS device build.")
+    frameworks = bundle / "Frameworks"
+    modules = [framework / framework.stem for framework in sorted(frameworks.glob("*.framework"))]
+    modules.extend(sorted(frameworks.glob("*.dylib")))
+    sdk = Path(capture("xcrun", "--sdk", "iphoneos", "--show-sdk-path"))
+    for module in (binary, *modules):
+        if capture(*apple("lipo"), "-archs", module) != "arm64":
+            raise ValueError(f"{module.name} is not a device arm64 binary.")
+        build = capture(*apple("vtool"), "-show-build", module)
+        if "platform IOS\n" not in build and "LC_VERSION_MIN_IPHONEOS" not in build:
+            raise ValueError(f"{module.name} is not a physical iOS device binary.")
+        for line in capture(*apple("otool"), "-L", module).splitlines()[1:]:
+            dependency = line.strip().split(" (compatibility version", 1)[0]
+            if dependency.startswith(("/System/Library/", "/usr/lib/")):
+                continue
+            for prefix, root in (("@executable_path/", bundle), ("@loader_path/", module.parent),
+                                 ("@rpath/", frameworks)):
+                if dependency.startswith(prefix):
+                    target = (root / dependency.removeprefix(prefix)).resolve()
+                    if target.is_relative_to(bundle.resolve()) and target.is_file():
+                        break
+                    # Swift libraries supplied by iOS may also be referenced via the Swift rpath.
+                    name = dependency.removeprefix(prefix)
+                    if (prefix == "@rpath/" and Path(name).name == name
+                            and name.startswith("libswift") and name.endswith(".dylib")
+                            and (sdk / "usr/lib/swift" / name).with_suffix(".tbd").is_file()):
+                        break
+            else:
+                raise ValueError(f"{module.name} has an unbundled dependency: {dependency}")
     print(f"Runner contains required arm64 native symbols: {binary}")
     return info
+
+
+def check_ipa_path(name, is_dir, mode, seen, paths):
+    parts = tuple(name.removesuffix("/").split("/"))
+    expected_type = stat.S_IFDIR if is_dir else stat.S_IFREG
+    if (len(parts) > 32 or len(name) > 1024
+            or any(part in ("", ".", "..") for part in parts)
+            or any(char in name for char in "\\:\0")
+            or stat.S_IFMT(mode) not in (0, expected_type)):
+        raise ValueError(f"Unsafe IPA entry: {name!r}")
+    if parts in seen:
+        raise ValueError(f"Conflicting IPA entries: {name!r}")
+    seen.add(parts)
+    for depth in range(1, len(parts) + 1):
+        path = parts[:depth]
+        key = tuple(unicodedata.normalize("NFD", part).casefold() for part in path)
+        directory = depth < len(parts) or is_dir
+        if paths.setdefault(key, (path, directory)) != (path, directory):
+            raise ValueError(f"Conflicting IPA entries: {name!r}")
+    return parts
+
+
+def package_unsigned_ipa(bundle, ipa):
+    if bundle.name != "Runner.app" or not stat.S_ISDIR(bundle.lstat().st_mode):
+        raise ValueError("Expected a real Runner.app directory from a verified device build.")
+    if ipa.resolve().is_relative_to(bundle.resolve()) or ipa.suffix.lower() != ".ipa":
+        raise ValueError("Choose an .ipa output outside Runner.app.")
+
+    seen = set()
+    paths = {}
+    entries = []
+    size = 0
+    for source in sorted((bundle, *bundle.rglob("*")), key=lambda path: path.as_posix()):
+        metadata = source.lstat()
+        is_dir = stat.S_ISDIR(metadata.st_mode)
+        name = "Payload/" + source.relative_to(bundle.parent).as_posix()
+        if is_dir:
+            name += "/"
+        parts = check_ipa_path(name, is_dir, metadata.st_mode, seen, paths)
+        folded_parts = tuple(part.casefold() for part in parts)
+        if "_codesignature" in folded_parts or any(
+            part.endswith((".mobileprovision", ".provisionprofile")) for part in folded_parts
+        ):
+            raise ValueError(f"Runner.app contains signing material: {name!r}")
+        if not is_dir:
+            size += metadata.st_size
+        entries.append((name, source, metadata.st_mode))
+    if len(entries) + 1 > IPA_MAX_ENTRIES or size > IPA_MAX_EXPANDED_BYTES:
+        raise ValueError("Runner.app exceeds the IPA entry count or 1 GiB expanded size limit.")
+
+    info, binary = app_metadata(bundle)
+    if (info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]
+            or info.get("UIDeviceFamily") not in ([1, 2], [2, 1])):
+        raise ValueError("Runner.app must target physical iPhone and iPad devices.")
+    bundle_id = info.get("CFBundleIdentifier")
+    if not isinstance(bundle_id, str) or not bundle_id:
+        raise ValueError("Runner.app is missing its bundle identifier.")
+    for executable in (binary, bundle / "Frameworks/App.framework/App",
+                       bundle / "Frameworks/Flutter.framework/Flutter"):
+        metadata = executable.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or not metadata.st_mode & 0o111 or not metadata.st_size:
+            raise ValueError(f"Expected a nonempty executable: {executable}")
+    assets = bundle / "Frameworks/App.framework/flutter_assets/AssetManifest.bin"
+    if not assets.is_file() or not assets.stat().st_size:
+        raise ValueError("Runner.app is missing the Flutter asset manifest.")
+
+    # Store bytes unchanged to give the same archive on hosts with different zlib versions.
+    with tempfile.TemporaryDirectory(prefix=".tevelum-ipa-", dir=ipa.parent) as temporary:
+        output = Path(temporary) / ipa.name
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.mkdir("Payload/", mode=0o755)
+            for name, source, mode in entries:
+                entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                entry.create_system = 3
+                if stat.S_ISDIR(mode):
+                    entry.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+                    archive.writestr(entry, b"")
+                else:
+                    permissions = 0o755 if mode & 0o111 else 0o644
+                    entry.external_attr = (stat.S_IFREG | permissions) << 16
+                    with source.open("rb") as data, archive.open(entry, "w") as target:
+                        shutil.copyfileobj(data, target)
+        if output.stat().st_size > IPA_MAX_ARCHIVE_BYTES:
+            raise ValueError("IPA exceeds the 512 MiB archive size limit.")
+        output.replace(ipa)
+    print(f"Packaged unsigned iPhone/iPad IPA: {ipa}")
 
 
 def extract_ipa_app(ipa, destination):
@@ -309,25 +424,11 @@ def extract_ipa_app(ipa, destination):
         payload = []
         for entry in entries:
             name = entry.orig_filename
-            parts = tuple(name.removesuffix("/").split("/"))
             mode = entry.external_attr >> 16
-            expected_type = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
-            if (len(parts) > 32 or len(name) > 1024
-                    or any(part in ("", ".", "..") for part in parts)
-                    or any(char in name for char in "\\:\0")
-                    or stat.S_IFMT(mode) not in (0, expected_type)
-                    or entry.flag_bits & (1 | 32 | 64)
+            if (entry.flag_bits & (1 | 32 | 64)
                     or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
                 raise ValueError(f"Unsafe IPA entry: {name!r}")
-            if parts in seen:
-                raise ValueError(f"Conflicting IPA entries: {name!r}")
-            seen.add(parts)
-            for depth in range(1, len(parts) + 1):
-                path = parts[:depth]
-                key = tuple(unicodedata.normalize("NFD", part).casefold() for part in path)
-                directory = depth < len(parts) or entry.is_dir()
-                if paths.setdefault(key, (path, directory)) != (path, directory):
-                    raise ValueError(f"Conflicting IPA entries: {name!r}")
+            parts = check_ipa_path(name, entry.is_dir(), mode, seen, paths)
 
             if len(parts) >= 2 and parts[0] == "Payload" and parts[1].endswith(".app"):
                 if len(parts) == 2 and not entry.is_dir():
@@ -416,12 +517,32 @@ def verify_ipa(ipa, device_udids):
     print(f"Verified signed iPhone/iPad IPA and registered-device provisioning: {ipa}")
 
 
+def verify_unsigned_ipa(ipa):
+    if platform.system() != "Darwin":
+        raise ValueError("IPA signing rehearsal requires macOS with Xcode.")
+    with tempfile.TemporaryDirectory(prefix="tevelum-ipa-") as temporary:
+        bundle = extract_ipa_app(ipa, Path(temporary))
+        verify_app(bundle)
+        frameworks = bundle / "Frameworks"
+        for component in (*sorted(frameworks.glob("*.framework")),
+                          *sorted(frameworks.glob("*.dylib")), bundle):
+            run("/usr/bin/codesign", "--force", "--sign", "-", component)
+        run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
+    print(f"Ad hoc signing rehearsal passed on an extracted copy: {ipa}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-sources", action="store_true", help="Verify the source cache on any host")
     mode.add_argument("--verify-app", type=Path, metavar="RUNNER.APP", help="Check a built device app on macOS")
     mode.add_argument("--verify-ipa", type=Path, metavar="TEVELUM.IPA", help="Check a signed device IPA on macOS")
+    mode.add_argument("--verify-unsigned-ipa", type=Path, metavar="TEVELUM.IPA",
+                      help="Verify an unsigned IPA and ad hoc sign an extracted copy on macOS")
+    mode.add_argument("--package-unsigned-ipa", type=Path, metavar="RUNNER.APP",
+                      help="Package a preverified unsigned device app for local signing")
+    parser.add_argument("--ipa-output", type=Path, metavar="TEVELUM.IPA",
+                        help="Write the unsigned IPA to this path")
     parser.add_argument("--device-udid", action="append", default=[], metavar="UDID",
                         help="Require this device in the IPA profile (repeat for each device)")
     parser.add_argument("--xcode-build", help="Exact Xcode build identifier")
@@ -432,9 +553,17 @@ def main():
     args = parser.parse_args()
     if args.device_udid and not args.verify_ipa:
         parser.error("--device-udid requires --verify-ipa.")
+    if bool(args.package_unsigned_ipa) != bool(args.ipa_output):
+        parser.error("--package-unsigned-ipa and --ipa-output must be used together.")
     try:
+        if args.package_unsigned_ipa:
+            package_unsigned_ipa(args.package_unsigned_ipa, args.ipa_output)
+            return
         if args.verify_ipa:
             verify_ipa(args.verify_ipa, args.device_udid)
+            return
+        if args.verify_unsigned_ipa:
+            verify_unsigned_ipa(args.verify_unsigned_ipa)
             return
         if args.verify_app:
             verify_app(args.verify_app)
