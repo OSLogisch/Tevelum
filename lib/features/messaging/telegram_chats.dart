@@ -141,8 +141,12 @@ class _Conversation extends StatefulWidget {
   State<_Conversation> createState() => _ConversationState();
 }
 
+enum _MessageAction { reply, markRead, edit, delete }
+
 class _ConversationState extends State<_Conversation> {
   final _draft = TextEditingController();
+  final _composerFocus = FocusNode();
+  int? _replyTo;
   final _messageList = <TelegramChatMessage>[];
   final _historyUpdates = <TdlibJson>[];
   late final StreamSubscription<TdlibJson> _updates;
@@ -273,9 +277,10 @@ class _ConversationState extends State<_Conversation> {
         });
       case 'updateDeleteMessages':
         if (ids is List && update['from_cache'] != true) {
-          setState(
-            () => _messageList.removeWhere((item) => ids.contains(item.id)),
-          );
+          setState(() {
+            _messageList.removeWhere((item) => ids.contains(item.id));
+            if (ids.contains(_replyTo)) _replyTo = null;
+          });
         }
       case 'updateMessageContent':
         final index = _messageList.indexWhere(
@@ -286,6 +291,13 @@ class _ConversationState extends State<_Conversation> {
         final edited = TdlibTextChats.readMessage({
           'id': previous.id,
           'is_outgoing': previous.outgoing,
+          'chat_id': _chatId,
+          if (previous.replyTo case final reply?)
+            'reply_to': {
+              '@type': 'messageReplyToMessage',
+              'chat_id': _chatId,
+              'message_id': reply,
+            },
           'content': update['new_content'],
         });
         setState(() {
@@ -341,11 +353,18 @@ class _ConversationState extends State<_Conversation> {
       _error = null;
     });
     try {
-      await widget.service.send(_chatId, text);
-      if (mounted) _draft.clear();
+      await widget.service.send(_chatId, text, replyTo: _replyTo);
+      if (mounted) {
+        _draft.clear();
+        _replyTo = null;
+      }
     } on Object {
       if (mounted) {
-        setState(() => _error = 'Telegram hat die Nachricht nicht bestätigt.');
+        setState(() {
+          _error =
+              'Telegram hat den Versand nicht bestätigt. '
+              'Prüfe den Chat vor dem erneuten Senden.';
+        });
       }
     } finally {
       _lastTyping = null;
@@ -488,6 +507,121 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
+  String _replyLabel(int id) {
+    for (final message in _messageList) {
+      if (message.id != id) continue;
+      if (message.text.isNotEmpty) return message.text;
+      if (message.documentName case final name?) return name;
+      if (message.hasPhoto) return 'Foto';
+    }
+    return 'Nachricht';
+  }
+
+  void _messageAction(_MessageAction action, TelegramChatMessage message) {
+    switch (action) {
+      case _MessageAction.reply:
+        setState(() => _replyTo = message.id);
+        _composerFocus.requestFocus();
+      case _MessageAction.markRead:
+        unawaited(_markRead(message));
+      case _MessageAction.edit:
+        unawaited(_edit(message));
+      case _MessageAction.delete:
+        unawaited(_delete(message));
+    }
+  }
+
+  Future<void> _edit(TelegramChatMessage message) async {
+    var draft = message.text;
+    final text = await showDialog<String>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Nachricht bearbeiten'),
+          content: TextFormField(
+            autofocus: true,
+            initialValue: draft,
+            minLines: 1,
+            maxLines: 4,
+            maxLength: 4096,
+            onChanged: (value) => setDialogState(() => draft = value),
+            decoration: const InputDecoration(labelText: 'Nachricht'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: draft.trim().isEmpty || draft.trim() == message.text
+                  ? null
+                  : () => Navigator.pop(dialog, draft.trim()),
+              child: const Text('Speichern'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (text == null || !mounted) return;
+    await _mutateMessage(() async {
+      final changed = await widget.service.editText(_chatId, message.id, text);
+      if (!mounted) return;
+      final index = _messageList.indexWhere((item) => item.id == message.id);
+      if (index >= 0) setState(() => _messageList[index] = changed);
+    }, 'Die Nachricht konnte nicht bearbeitet werden.');
+  }
+
+  Future<void> _delete(TelegramChatMessage message) async {
+    final confirmed = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (dialog) => CupertinoAlertDialog(
+        title: const Text('Für mich löschen?'),
+        content: const Text(
+          'Andere Chatmitglieder sehen die Nachricht weiterhin.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Abbrechen'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Löschen'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _mutateMessage(() async {
+      await widget.service.deleteForSelf(_chatId, message.id);
+      if (!mounted) return;
+      setState(() {
+        _messageList.removeWhere((item) => item.id == message.id);
+        if (_replyTo == message.id) _replyTo = null;
+        if (_mediaMessageId == message.id) _clearMedia();
+      });
+    }, 'Die Nachricht konnte nicht gelöscht werden.');
+  }
+
+  Future<void> _mutateMessage(
+    Future<void> Function() action,
+    String error,
+  ) async {
+    if (_sending) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      await action();
+    } on Object {
+      if (mounted) setState(() => _error = error);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   Future<void> _markRead(TelegramChatMessage message) async {
     try {
       await widget.service.markRead(_chatId, message.id);
@@ -512,6 +646,7 @@ class _ConversationState extends State<_Conversation> {
   @override
   void dispose() {
     _draft.dispose();
+    _composerFocus.dispose();
     _typingExpiry?.cancel();
     _clearMedia();
     unawaited(_sessionUpdates.cancel());
@@ -570,6 +705,15 @@ class _ConversationState extends State<_Conversation> {
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
+                                    if (message.replyTo case final reply?)
+                                      Text(
+                                        _replyLabel(reply),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.labelSmall,
+                                      ),
                                     if (message.hasPhoto &&
                                         !widget.chat.protected)
                                       if (_mediaMessageId == message.id &&
@@ -618,12 +762,37 @@ class _ConversationState extends State<_Conversation> {
                                   ],
                                 ),
                               ),
-                              if (!message.outgoing)
-                                IconButton(
-                                  tooltip: 'Bis hier als gelesen markieren',
-                                  onPressed: () => _markRead(message),
-                                  icon: const Icon(CupertinoIcons.check_mark),
-                                ),
+                              PopupMenuButton<_MessageAction>(
+                                tooltip: 'Nachrichtenaktionen',
+                                enabled: !_sending,
+                                icon: const Icon(CupertinoIcons.ellipsis),
+                                onSelected: (action) =>
+                                    _messageAction(action, message),
+                                itemBuilder: (context) => [
+                                  const PopupMenuItem(
+                                    value: _MessageAction.reply,
+                                    child: Text('Antworten'),
+                                  ),
+                                  if (!message.outgoing)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.markRead,
+                                      child: Text(
+                                        'Bis hier als gelesen markieren',
+                                      ),
+                                    ),
+                                  if (message.outgoing &&
+                                      !message.hasPhoto &&
+                                      message.documentName == null)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.edit,
+                                      child: Text('Bearbeiten'),
+                                    ),
+                                  const PopupMenuItem(
+                                    value: _MessageAction.delete,
+                                    child: Text('Für mich löschen'),
+                                  ),
+                                ],
+                              ),
                             ],
                           ),
                         ),
@@ -639,6 +808,23 @@ class _ConversationState extends State<_Conversation> {
                 ),
               if (_error case final error?)
                 Semantics(liveRegion: true, child: Text(error)),
+              if (_replyTo case final reply?)
+                ListTile(
+                  dense: true,
+                  title: const Text('Antwort auf'),
+                  subtitle: Text(
+                    _replyLabel(reply),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    tooltip: 'Antwort verwerfen',
+                    onPressed: _sending
+                        ? null
+                        : () => setState(() => _replyTo = null),
+                    icon: const Icon(CupertinoIcons.xmark),
+                  ),
+                ),
               if (_opened)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
@@ -647,6 +833,7 @@ class _ConversationState extends State<_Conversation> {
                       Expanded(
                         child: TextField(
                           controller: _draft,
+                          focusNode: _composerFocus,
                           enabled: !_sending,
                           minLines: 1,
                           maxLines: 4,

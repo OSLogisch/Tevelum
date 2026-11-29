@@ -12,6 +12,7 @@ typedef TelegramChatMessage = ({
   bool outgoing,
   bool hasPhoto,
   String? documentName,
+  int? replyTo,
 });
 
 typedef _MediaFile = ({int id, int bytes, String? name});
@@ -75,6 +76,7 @@ final class TdlibTextChats {
 
   Future<TelegramTextChat?> _supportedChat(int chatId) async {
     final chat = await _request({'@type': 'getChat', 'chat_id': chatId});
+    if (chat['@type'] != 'chat' || chat['id'] != chatId) return null;
     final type = chat['type'];
     if (type is! TdlibJson) return null;
     switch (type['@type']) {
@@ -158,12 +160,22 @@ final class TdlibTextChats {
       _ => null,
     };
     if (text is! TdlibJson || text['text'] is! String) return null;
+    final reply = value['reply_to'];
+    final chatId = value['chat_id'];
+    final replyTo =
+        reply is TdlibJson &&
+            reply['@type'] == 'messageReplyToMessage' &&
+            chatId is int &&
+            reply['chat_id'] == chatId
+        ? reply['message_id']
+        : null;
     return (
       id: value['id'] as int,
       text: text['text'] as String,
       outgoing: value['is_outgoing'] == true,
       hasPhoto: hasPhoto,
       documentName: document?.name,
+      replyTo: replyTo is int && replyTo > 0 ? replyTo : null,
     );
   }
 
@@ -473,15 +485,99 @@ final class TdlibTextChats {
     });
   }
 
-  Future<void> send(int chatId, String text) async {
+  static TdlibJson _inputText(String text) => {
+    '@type': 'inputMessageText',
+    'text': {'@type': 'formattedText', 'text': text, 'entities': []},
+    'clear_draft': false,
+  };
+
+  Future<void> _verifyMessageAction(
+    int chatId,
+    int messageId,
+    String permission, {
+    bool ownText = false,
+  }) async {
+    if (messageId <= 0 || await _supportedChat(chatId) == null) {
+      throw StateError('The message is outside the supported chat scope.');
+    }
+    final message = await _request({
+      '@type': 'getMessage',
+      'chat_id': chatId,
+      'message_id': messageId,
+    });
+    final parsed = readMessage(message);
+    if (message['chat_id'] != chatId ||
+        parsed?.id != messageId ||
+        message['sending_state'] != null ||
+        (ownText &&
+            (parsed?.outgoing != true ||
+                parsed?.hasPhoto == true ||
+                parsed?.documentName != null))) {
+      throw StateError('The message cannot be changed.');
+    }
+    final properties = await _request({
+      '@type': 'getMessageProperties',
+      'chat_id': chatId,
+      'message_id': messageId,
+    });
+    if (properties['@type'] != 'messageProperties' ||
+        properties[permission] != true) {
+      throw StateError('Telegram does not allow this message action.');
+    }
+  }
+
+  Future<void> send(int chatId, String text, {int? replyTo}) async {
+    if (replyTo != null) {
+      await _verifyMessageAction(chatId, replyTo, 'can_be_replied');
+    }
     await _request({
       '@type': 'sendMessage',
       'chat_id': chatId,
-      'input_message_content': {
-        '@type': 'inputMessageText',
-        'text': {'@type': 'formattedText', 'text': text, 'entities': []},
-        'clear_draft': false,
-      },
+      if (replyTo != null)
+        'reply_to': {
+          '@type': 'inputMessageReplyToMessage',
+          'message_id': replyTo,
+        },
+      'input_message_content': _inputText(text),
     });
+  }
+
+  Future<TelegramChatMessage> editText(
+    int chatId,
+    int messageId,
+    String text,
+  ) async {
+    await _verifyMessageAction(
+      chatId,
+      messageId,
+      'can_be_edited',
+      ownText: true,
+    );
+    final changed = await _request({
+      '@type': 'editMessageText',
+      'chat_id': chatId,
+      'message_id': messageId,
+      'input_message_content': _inputText(text),
+    });
+    final parsed = readMessage(changed);
+    if (parsed == null ||
+        parsed.id != messageId ||
+        changed['chat_id'] != chatId) {
+      throw StateError('Telegram did not confirm the edit.');
+    }
+    return parsed;
+  }
+
+  Future<void> deleteForSelf(int chatId, int messageId) async {
+    await _verifyMessageAction(chatId, messageId, 'can_be_deleted_for_self');
+    final result = await _request({
+      '@type': 'deleteMessages',
+      'chat_id': chatId,
+      'message_ids': [messageId],
+      'revoke': false,
+    });
+    if (result['@type'] != 'ok') {
+      throw StateError('Telegram did not confirm the deletion.');
+    }
   }
 }
