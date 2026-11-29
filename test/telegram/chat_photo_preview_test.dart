@@ -39,6 +39,7 @@ void main() {
       outgoing: false,
       hasPhoto: true,
       documentName: null,
+      replyTo: null,
     ));
   });
 

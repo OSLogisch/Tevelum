@@ -5,7 +5,20 @@ import 'package:tvl_core/tvl_core.dart';
 
 import 'tdlib_client.dart';
 
-typedef TelegramTextChat = ({int id, String title, int unread, bool protected});
+typedef TelegramTextChat = ({
+  int id,
+  String title,
+  int unread,
+  bool protected,
+  bool forum,
+});
+typedef TelegramChatTopic = ({
+  int chatId,
+  int id,
+  String title,
+  int unread,
+  bool closed,
+});
 typedef TelegramChatMessage = ({
   int id,
   String text,
@@ -28,20 +41,50 @@ enum _ChatMedia {
 /// The ordinary chat subset supported by the messaging prototype.
 final class TdlibTextChats {
   TdlibTextChats(
+    TdlibClient client, {
+    required bool Function() isReady,
+    required Directory mediaCache,
+    Future<bool> Function(int)? mayUseForum,
+  }) : this._(
+         client,
+         isReady: isReady,
+         mediaCache: mediaCache,
+         mayUseForum: mayUseForum,
+       );
+
+  TdlibTextChats._(
     this._client, {
     required bool Function() isReady,
     required Directory mediaCache,
+    required Future<bool> Function(int)? mayUseForum,
+    TelegramChatTopic? topic,
   }) : _isReady = isReady,
-       _mediaCache = mediaCache;
+       _mediaCache = mediaCache,
+       _mayUseForum = mayUseForum,
+       _topic = topic;
 
   static const maxPhotoSide = 1600;
 
   final TdlibClient _client;
   final Directory _mediaCache;
   final bool Function() _isReady;
+  final Future<bool> Function(int)? _mayUseForum;
+  final TelegramChatTopic? _topic;
   int? _pendingMediaFile;
 
-  Stream<TdlibJson> get updates => _client.updates.where((_) => _isReady());
+  Stream<TdlibJson> get updates => _client.updates.where((update) {
+    if (!_isReady()) return false;
+    final topic = _topic;
+    if (topic == null) return true;
+    final message = update['message'];
+    if (message is TdlibJson) {
+      return message['chat_id'] == topic.chatId &&
+          _matchesTopic(message['topic_id'], topic.id);
+    }
+    if (update['chat_id'] != topic.chatId) return false;
+    return update['@type'] != 'updateChatAction' ||
+        _matchesTopic(update['topic_id'], topic.id);
+  });
 
   Future<TdlibJson> _request(
     TdlibJson request, {
@@ -79,6 +122,7 @@ final class TdlibTextChats {
     if (chat['@type'] != 'chat' || chat['id'] != chatId) return null;
     final type = chat['type'];
     if (type is! TdlibJson) return null;
+    var forum = false;
     switch (type['@type']) {
       case 'chatTypePrivate':
         final user = await _request({
@@ -96,11 +140,13 @@ final class TdlibTextChats {
           '@type': 'getSupergroup',
           'supergroup_id': type['supergroup_id'],
         });
-        if (group['is_forum'] != false ||
+        if (group['is_forum'] is! bool ||
             group['is_direct_messages_group'] == true ||
             group['restriction_info'] != null) {
           return null;
         }
+        forum = group['is_forum'] == true;
+        if (forum && await _mayUseForum?.call(chatId) != true) return null;
       default:
         return null;
     }
@@ -109,11 +155,12 @@ final class TdlibTextChats {
       title: (chat['title'] as String?) ?? '',
       unread: (chat['unread_count'] as int?) ?? 0,
       protected: chat['has_protected_content'] == true,
+      forum: forum,
     );
   }
 
   Future<void> open(int chatId) async {
-    if (await _supportedChat(chatId) == null) {
+    if (await _conversationChat(chatId) == null) {
       throw StateError('Unsupported chat type.');
     }
     await _request({'@type': 'openChat', 'chat_id': chatId});
@@ -124,26 +171,134 @@ final class TdlibTextChats {
     await _request({'@type': 'closeChat', 'chat_id': chatId});
   }
 
-  Future<List<TelegramChatMessage>> history(int chatId) async {
+  Future<List<TelegramChatTopic>> forumTopics(int chatId) async {
+    if ((await _supportedChat(chatId))?.forum != true) {
+      throw StateError('This chat is not an available forum.');
+    }
     final response = await _request({
-      '@type': 'getChatHistory',
+      '@type': 'getForumTopics',
       'chat_id': chatId,
+      'query': '',
+      'offset_date': 0,
+      'offset_message_id': 0,
+      'offset_forum_topic_id': 0,
+      'limit': 50,
+    });
+    if (response['@type'] != 'forumTopics' ||
+        await _mayUseForum?.call(chatId) != true) {
+      throw StateError('The forum is no longer available.');
+    }
+    return (response['topics'] as List)
+        .map((topic) => _readTopic(topic, chatId))
+        .whereType<TelegramChatTopic>()
+        .toList();
+  }
+
+  TdlibTextChats forTopic(TelegramChatTopic topic) => TdlibTextChats._(
+    _client,
+    isReady: _isReady,
+    mediaCache: _mediaCache,
+    mayUseForum: _mayUseForum,
+    topic: topic,
+  );
+
+  static TelegramChatTopic? _readTopic(Object? value, int chatId) {
+    final info = value is TdlibJson ? value['info'] : null;
+    if (info is! TdlibJson || info['chat_id'] != chatId) return null;
+    final id = info['forum_topic_id'];
+    final name = info['name'];
+    if (id is! int ||
+        id <= 0 ||
+        name is! String ||
+        name.trim().isEmpty ||
+        name.trim().toLowerCase() == '_backend' ||
+        info['is_hidden'] == true) {
+      return null;
+    }
+    return (
+      chatId: chatId,
+      id: id,
+      title: name,
+      unread: (value as TdlibJson)['unread_count'] as int? ?? 0,
+      closed: info['is_closed'] == true,
+    );
+  }
+
+  Future<TelegramTextChat?> _conversationChat(
+    int chatId, {
+    bool requireWrite = false,
+  }) async {
+    final chat = await _supportedChat(chatId);
+    if (chat == null) return null;
+    final expected = _topic;
+    if (expected == null) return chat.forum ? null : chat;
+    if (!chat.forum || chatId != expected.chatId) return null;
+    final response = await _request({
+      '@type': 'getForumTopic',
+      'chat_id': chatId,
+      'forum_topic_id': expected.id,
+    });
+    final current = _readTopic(response, chatId);
+    return current?.id == expected.id &&
+            (!requireWrite || current?.closed == false)
+        ? chat
+        : null;
+  }
+
+  Future<void> _verifyTopic(int chatId, {bool requireWrite = false}) async {
+    if (_topic != null &&
+        await _conversationChat(chatId, requireWrite: requireWrite) == null) {
+      throw StateError('The forum topic is not available for this action.');
+    }
+  }
+
+  TdlibJson? get _messageTopic {
+    final topic = _topic;
+    return topic == null
+        ? null
+        : {'@type': 'messageTopicForum', 'forum_topic_id': topic.id};
+  }
+
+  static bool _matchesTopic(Object? topic, int id) =>
+      topic is TdlibJson &&
+      topic['@type'] == 'messageTopicForum' &&
+      topic['forum_topic_id'] == id;
+
+  TelegramChatMessage? decodeMessage(Object? value) {
+    final topic = _topic;
+    if (topic != null &&
+        (value is! TdlibJson || value['chat_id'] != topic.chatId)) {
+      return null;
+    }
+    return readMessage(value, forumTopicId: topic?.id);
+  }
+
+  Future<List<TelegramChatMessage>> history(int chatId) async {
+    await _verifyTopic(chatId);
+    final topic = _topic;
+    final response = await _request({
+      '@type': topic == null ? 'getChatHistory' : 'getForumTopicHistory',
+      'chat_id': chatId,
+      if (topic != null) 'forum_topic_id': topic.id,
       'from_message_id': 0,
       'offset': 0,
       'limit': 40,
-      'only_local': false,
+      if (topic == null) 'only_local': false,
     });
+    await _verifyTopic(chatId);
     return (response['messages'] as List)
-        .map(readMessage)
+        .map(decodeMessage)
         .whereType<TelegramChatMessage>()
         .toList();
   }
 
-  static TelegramChatMessage? readMessage(Object? value) {
+  static TelegramChatMessage? readMessage(Object? value, {int? forumTopicId}) {
     if (value is! TdlibJson ||
         value['self_destruct_type'] != null ||
         value['ephemeral_content'] != null ||
-        value['topic_id'] != null ||
+        (forumTopicId == null
+            ? value['topic_id'] != null
+            : !_matchesTopic(value['topic_id'], forumTopicId)) ||
         value['restriction_info'] != null ||
         (value['auto_delete_in'] as num? ?? 0) > 0 ||
         (value['paid_message_star_count'] as int? ?? 0) > 0) {
@@ -222,6 +377,12 @@ final class TdlibTextChats {
     final name = document['file_name'];
     final file = document['document'];
     if (name is! String || file is! TdlibJson) return null;
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.tvlf') ||
+        lower.endsWith('.tvlm') ||
+        lower.endsWith('.tvlb')) {
+      return null;
+    }
     try {
       TvlManifest.checkName(name);
     } on TvlException {
@@ -261,7 +422,7 @@ final class TdlibTextChats {
     int messageId,
     _ChatMedia media,
   ) async {
-    final chat = await _supportedChat(chatId);
+    final chat = await _conversationChat(chatId);
     if (chat == null || chat.protected) {
       throw StateError('This chat does not allow media access.');
     }
@@ -281,7 +442,7 @@ final class TdlibTextChats {
       'chat_id': chatId,
       'message_id': messageId,
     });
-    final parsed = readMessage(message);
+    final parsed = decodeMessage(message);
     final content = message['content'];
     if (message['chat_id'] == chatId &&
         parsed?.id == messageId &&
@@ -458,7 +619,22 @@ final class TdlibTextChats {
     }
   }
 
+  Future<void> _verifyTopicMessage(int chatId, int messageId) async {
+    final topic = _topic;
+    if (topic == null) return;
+    await _verifyTopic(chatId);
+    final message = await _request({
+      '@type': 'getMessage',
+      'chat_id': chatId,
+      'message_id': messageId,
+    });
+    if (decodeMessage(message)?.id != messageId) {
+      throw StateError('The message is outside the active topic.');
+    }
+  }
+
   Future<void> mediaOpened(int chatId, int messageId) async {
+    await _verifyTopicMessage(chatId, messageId);
     await _request({
       '@type': 'openMessageContent',
       'chat_id': chatId,
@@ -467,6 +643,7 @@ final class TdlibTextChats {
   }
 
   Future<void> markRead(int chatId, int messageId) async {
+    await _verifyTopicMessage(chatId, messageId);
     await _request({
       '@type': 'viewMessages',
       'chat_id': chatId,
@@ -477,10 +654,12 @@ final class TdlibTextChats {
   }
 
   Future<void> typing(int chatId, bool active) async {
+    await _verifyTopic(chatId, requireWrite: active);
     await _request({
       '@type': 'sendChatAction',
       'chat_id': chatId,
       'business_connection_id': '',
+      if (_messageTopic case final topic?) 'topic_id': topic,
       'action': active ? {'@type': 'chatActionTyping'} : null,
     });
   }
@@ -497,7 +676,7 @@ final class TdlibTextChats {
     String permission, {
     bool ownText = false,
   }) async {
-    if (messageId <= 0 || await _supportedChat(chatId) == null) {
+    if (messageId <= 0 || await _conversationChat(chatId) == null) {
       throw StateError('The message is outside the supported chat scope.');
     }
     final message = await _request({
@@ -505,7 +684,7 @@ final class TdlibTextChats {
       'chat_id': chatId,
       'message_id': messageId,
     });
-    final parsed = readMessage(message);
+    final parsed = decodeMessage(message);
     if (message['chat_id'] != chatId ||
         parsed?.id != messageId ||
         message['sending_state'] != null ||
@@ -527,12 +706,14 @@ final class TdlibTextChats {
   }
 
   Future<void> send(int chatId, String text, {int? replyTo}) async {
+    await _verifyTopic(chatId, requireWrite: true);
     if (replyTo != null) {
       await _verifyMessageAction(chatId, replyTo, 'can_be_replied');
     }
     await _request({
       '@type': 'sendMessage',
       'chat_id': chatId,
+      if (_messageTopic case final topic?) 'topic_id': topic,
       if (replyTo != null)
         'reply_to': {
           '@type': 'inputMessageReplyToMessage',
@@ -559,7 +740,7 @@ final class TdlibTextChats {
       'message_id': messageId,
       'input_message_content': _inputText(text),
     });
-    final parsed = readMessage(changed);
+    final parsed = decodeMessage(changed);
     if (parsed == null ||
         parsed.id != messageId ||
         changed['chat_id'] != chatId) {

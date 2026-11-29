@@ -203,9 +203,23 @@ Biometrie allein bedeutet bei dieser Regel keinen Widerruf.
 
 ## Telegram in privaten Installationen
 
-Der Masterplan verlangt eine dokumentierte Freigabe vor Live-Betrieb.
-Standard-Builds aktivieren diesen Betrieb nicht. Bei einer freigegebenen
-privaten Installation wird die eigene Telegram-API-Konfiguration erst
-auf dem Gerät unter **Settings → Telegram-Verbindung** eingegeben.
-API-Hash, Anmeldecodes, Passwort und Sitzungsdaten gehören weder in
-Buildargumente noch in Buildartefakte. [Telegram Client API Terms](https://core.telegram.org/api/terms)
+Die öffentlichen SideStore-Builds deaktivieren den Telegram-Livezugriff
+solange der Client den Grundumfang aus Abschnitt 1.3 noch nicht abdeckt.
+Die veröffentlichten Bedingungen sehen keine pauschale schriftliche
+Vorabfreigabe vor. Für einen zulässigen privaten Gerätetest die eigene
+App-API-ID und den API-Hash erst auf dem Gerät unter
+**Einstellungen → Telegram-Verbindung** eingeben. Zugangsdaten und
+Sitzungsdateien gehören weder in Buildargumente noch in Artefakte.
+[Telegram-Client-Bedingungen](https://core.telegram.org/api/terms)
+
+Den Livepfad auf dem iPhone mit einem kontrollierten Konto prüfen
+
+1. Anmelden, App vollständig beenden, neu öffnen und die bestehende
+   Sitzung ohne erneute Codeeingabe bestätigen.
+2. Die eigene private Testgruppe auswählen und zwei Themen in **Dateien**
+   öffnen. Eine Testdatei in Thema A importieren und den bestätigten Upload
+   in **Transfers** prüfen. In Thema B darf die Datei nicht erscheinen.
+3. In Thema A die Datei herunterladen und nach **Dateien** exportieren.
+   Größe und SHA-256 mit dem Original vergleichen. Anschließend abmelden
+   und prüfen, dass keine kontogebundenen Telegram-Ansichten vorausgefüllt
+   bleiben.

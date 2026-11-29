@@ -76,6 +76,12 @@ final class TelegramWorkspace {
     return TdlibTextChats(
       client,
       mediaCache: Directory(files),
+      mayUseForum: (chatId) async {
+        final group = await readGroup();
+        return identical(auth.readyAuthorization, authorization) &&
+            auth.state.onlineReady &&
+            group?.chatId != chatId;
+      },
       isReady: () =>
           identical(client, _client) &&
           identical(auth.readyAuthorization, authorization) &&

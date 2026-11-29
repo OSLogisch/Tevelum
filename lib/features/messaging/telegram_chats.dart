@@ -94,7 +94,11 @@ class _ChatListState extends State<_ChatList> {
                   ),
                   for (final chat in chats)
                     ListTile(
-                      leading: const Icon(CupertinoIcons.chat_bubble),
+                      leading: Icon(
+                        chat.forum
+                            ? CupertinoIcons.chat_bubble_2
+                            : CupertinoIcons.chat_bubble,
+                      ),
                       title: Text(chat.title),
                       subtitle: chat.unread > 0
                           ? Text('${chat.unread} ungelesen')
@@ -103,12 +107,19 @@ class _ChatListState extends State<_ChatList> {
                       onTap: () async {
                         await Navigator.of(context).push<void>(
                           CupertinoPageRoute<void>(
-                            builder: (context) => _Conversation(
-                              widget.workspace,
-                              widget.service,
-                              widget.authorization,
-                              chat,
-                            ),
+                            builder: (context) => chat.forum
+                                ? _ForumTopics(
+                                    widget.workspace,
+                                    widget.service,
+                                    widget.authorization,
+                                    chat,
+                                  )
+                                : _Conversation(
+                                    widget.workspace,
+                                    widget.service,
+                                    widget.authorization,
+                                    chat,
+                                  ),
                           ),
                         );
                         if (mounted) await _refresh();
@@ -124,8 +135,8 @@ class _ChatListState extends State<_ChatList> {
   );
 }
 
-class _Conversation extends StatefulWidget {
-  const _Conversation(
+class _ForumTopics extends StatefulWidget {
+  const _ForumTopics(
     this.workspace,
     this.service,
     this.authorization,
@@ -136,6 +147,103 @@ class _Conversation extends StatefulWidget {
   final TdlibTextChats service;
   final Object? authorization;
   final TelegramTextChat chat;
+
+  @override
+  State<_ForumTopics> createState() => _ForumTopicsState();
+}
+
+class _ForumTopicsState extends State<_ForumTopics> {
+  late Future<List<TelegramChatTopic>> _topics = _load();
+
+  Future<List<TelegramChatTopic>> _load() =>
+      widget.service.forumTopics(widget.chat.id);
+
+  void _refresh() => setState(() => _topics = _load());
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(widget.chat.title)),
+    body: StreamBuilder<TelegramAuthState>(
+      stream: widget.workspace.auth.states,
+      builder: (context, _) {
+        if (!identical(
+          widget.workspace.auth.readyAuthorization,
+          widget.authorization,
+        )) {
+          return const Center(
+            child: Text('Deine Telegram-Sitzung ist beendet.'),
+          );
+        }
+        return FutureBuilder<List<TelegramChatTopic>>(
+          future: _topics,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const Center(child: CupertinoActivityIndicator());
+            }
+            if (snapshot.hasError) {
+              return Center(
+                child: OutlinedButton(
+                  onPressed: _refresh,
+                  child: const Text('Themen erneut laden'),
+                ),
+              );
+            }
+            final topics = snapshot.data ?? [];
+            if (topics.isEmpty) {
+              return const Center(child: Text('Keine Themen verfügbar.'));
+            }
+            return ListView(
+              children: [
+                for (final topic in topics)
+                  ListTile(
+                    leading: Icon(
+                      topic.closed
+                          ? CupertinoIcons.lock
+                          : CupertinoIcons.number,
+                    ),
+                    title: Text(topic.title),
+                    subtitle: topic.unread == 0
+                        ? null
+                        : Text('${topic.unread} ungelesen'),
+                    trailing: const Icon(CupertinoIcons.chevron_forward),
+                    onTap: () async {
+                      await Navigator.of(context).push<void>(
+                        CupertinoPageRoute<void>(
+                          builder: (context) => _Conversation(
+                            widget.workspace,
+                            widget.service.forTopic(topic),
+                            widget.authorization,
+                            widget.chat,
+                            topic: topic,
+                          ),
+                        ),
+                      );
+                      if (mounted) _refresh();
+                    },
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    ),
+  );
+}
+
+class _Conversation extends StatefulWidget {
+  const _Conversation(
+    this.workspace,
+    this.service,
+    this.authorization,
+    this.chat, {
+    this.topic,
+  });
+
+  final TelegramWorkspace workspace;
+  final TdlibTextChats service;
+  final Object? authorization;
+  final TelegramTextChat chat;
+  final TelegramChatTopic? topic;
 
   @override
   State<_Conversation> createState() => _ConversationState();
@@ -166,6 +274,7 @@ class _ConversationState extends State<_Conversation> {
   String? _error;
 
   int get _chatId => widget.chat.id;
+  bool get _readOnly => widget.topic?.closed == true;
 
   @override
   void initState() {
@@ -259,7 +368,7 @@ class _ConversationState extends State<_Conversation> {
     switch (update['@type']) {
       case 'updateNewMessage':
       case 'updateMessageSendSucceeded':
-        final message = TdlibTextChats.readMessage(rawMessage);
+        final message = widget.service.decodeMessage(rawMessage);
         if (message == null) return;
         setState(() {
           _messageList.removeWhere(
@@ -288,10 +397,15 @@ class _ConversationState extends State<_Conversation> {
         );
         if (index < 0) return;
         final previous = _messageList[index];
-        final edited = TdlibTextChats.readMessage({
+        final edited = widget.service.decodeMessage({
           'id': previous.id,
           'is_outgoing': previous.outgoing,
           'chat_id': _chatId,
+          if (widget.topic case final topic?)
+            'topic_id': {
+              '@type': 'messageTopicForum',
+              'forum_topic_id': topic.id,
+            },
           if (previous.replyTo case final reply?)
             'reply_to': {
               '@type': 'messageReplyToMessage',
@@ -657,7 +771,7 @@ class _ConversationState extends State<_Conversation> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(widget.chat.title)),
+    appBar: AppBar(title: Text(widget.topic?.title ?? widget.chat.title)),
     body: StreamBuilder<TelegramAuthState>(
       stream: widget.workspace.auth.states,
       builder: (context, _) {
@@ -769,10 +883,11 @@ class _ConversationState extends State<_Conversation> {
                                 onSelected: (action) =>
                                     _messageAction(action, message),
                                 itemBuilder: (context) => [
-                                  const PopupMenuItem(
-                                    value: _MessageAction.reply,
-                                    child: Text('Antworten'),
-                                  ),
+                                  if (!_readOnly)
+                                    const PopupMenuItem(
+                                      value: _MessageAction.reply,
+                                      child: Text('Antworten'),
+                                    ),
                                   if (!message.outgoing)
                                     const PopupMenuItem(
                                       value: _MessageAction.markRead,
@@ -808,6 +923,11 @@ class _ConversationState extends State<_Conversation> {
                 ),
               if (_error case final error?)
                 Semantics(liveRegion: true, child: Text(error)),
+              if (_readOnly)
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('Das Thema ist geschlossen.'),
+                ),
               if (_replyTo case final reply?)
                 ListTile(
                   dense: true,
@@ -825,7 +945,7 @@ class _ConversationState extends State<_Conversation> {
                     icon: const Icon(CupertinoIcons.xmark),
                   ),
                 ),
-              if (_opened)
+              if (_opened && !_readOnly)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
                   child: Row(

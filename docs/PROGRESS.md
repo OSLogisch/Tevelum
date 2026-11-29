@@ -75,11 +75,13 @@ offiziellen Werbenachrichten in Abschnitt 3.3. Abschnitt 2.1 verlangt eine
 eigene API-ID für die Anwendung.
 
 Die Bedingungen nennen keine generelle schriftliche Vorabfreigabe.
-Entscheidend ist der Funktionsumfang des Clients. Private Dateiablage und
-Textchats für Einzelgespräche und Gruppen ohne Forum decken den
-Grundumfang noch nicht ab. Gewöhnliche Fotos lassen sich auf Antippen
-öffnen. Unter anderem fehlen Medienversand, Dokumente in Unterhaltungen
-und Nachrichten in Forenthemen. Der öffentliche iOS-Build
+Entscheidend ist der Funktionsumfang des Clients. Tevelum kann
+Textnachrichten in Einzelchats, regulären Gruppen und gewöhnlichen
+Forenthemen lesen und senden. Antworten, Änderungen eigener Texte,
+Löschen für sich selbst, Fotovorschau und gezielter Dokumentexport sind
+vorhanden. Die für verschlüsselte Dateiablage konfigurierte Gruppe bleibt
+der Dateiübersicht vorbehalten. Unter anderem fehlen noch der gewöhnliche
+Medienversand und der Live-Gerätenachweis. Der öffentliche iOS-Build
 behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
 Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
 eigenem Testkonto vor einer öffentlichen Aktivierung.
