@@ -272,6 +272,9 @@ class _ConversationState extends State<_Conversation> {
   bool _viewing = false;
   bool _sending = false;
   bool _historyFailed = false;
+  bool _olderHistoryFailed = false;
+  bool _loadingOlder = false;
+  int? _olderCursor;
   String? _error;
   String? _attachmentStatus;
 
@@ -313,17 +316,22 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool older = false}) async {
+    if (older && (_loading || _olderCursor == null)) return;
+    final before = older ? _olderCursor : null;
     setState(() {
       _loading = true;
+      _loadingOlder = older;
       _historyFailed = false;
+      _olderHistoryFailed = false;
     });
     try {
-      final messages = await widget.service.history(_chatId);
+      final page = await widget.service.history(_chatId, before: before);
       if (mounted) {
         setState(() {
+          _olderCursor = page.next;
           final combined = {
-            for (final message in messages) message.id: message,
+            for (final message in page.messages) message.id: message,
             for (final message in _messageList) message.id: message,
           };
           _messageList
@@ -334,10 +342,18 @@ class _ConversationState extends State<_Conversation> {
         });
       }
     } on Object {
-      if (mounted) setState(() => _historyFailed = true);
+      if (mounted) {
+        setState(() {
+          _historyFailed = !older;
+          _olderHistoryFailed = older;
+        });
+      }
     } finally {
       if (mounted) {
-        setState(() => _loading = false);
+        setState(() {
+          _loading = false;
+          _loadingOlder = false;
+        });
         for (final update in _historyUpdates) {
           _update(update);
         }
@@ -897,7 +913,7 @@ class _ConversationState extends State<_Conversation> {
         return SafeArea(
           child: Column(
             children: [
-              if (_loading) const LinearProgressIndicator(),
+              if (_loading && !_loadingOlder) const LinearProgressIndicator(),
               if (_historyFailed)
                 OutlinedButton(
                   onPressed: _opened ? _load : _open,
@@ -907,10 +923,31 @@ class _ConversationState extends State<_Conversation> {
                 child: ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(16),
-                  itemCount: _messageList.length,
+                  itemCount:
+                      _messageList.length + (_olderCursor == null ? 0 : 1),
                   itemBuilder: (context, index) {
+                    if (index == _messageList.length) {
+                      return Center(
+                        child: _loadingOlder
+                            ? const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: CupertinoActivityIndicator(),
+                              )
+                            : TextButton(
+                                onPressed: _loading
+                                    ? null
+                                    : () => _load(older: true),
+                                child: Text(
+                                  _olderHistoryFailed
+                                      ? 'Ältere Nachrichten erneut laden'
+                                      : 'Ältere Nachrichten laden',
+                                ),
+                              ),
+                      );
+                    }
                     final message = _messageList[index];
                     return Align(
+                      key: ValueKey(message.id),
                       alignment: message.outgoing
                           ? Alignment.centerRight
                           : Alignment.centerLeft,

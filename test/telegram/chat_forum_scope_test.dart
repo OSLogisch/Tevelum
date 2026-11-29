@@ -62,26 +62,36 @@ final class _ForumClient extends TdlibClient {
       'getForumTopic' => _topicInfo(_topic, 'Austausch', closed: closed),
       'getForumTopicHistory' => {
         '@type': 'messages',
-        'messages': [
-          _message(90, _topic),
-          _message(91, 7),
-          _message(
-            92,
-            _topic,
-            content: {
-              '@type': 'messageDocument',
-              'caption': {'text': ''},
-              'document': {
-                'file_name': '06ef05a0c71a4f31ab2c3d48c9ff874e.tvlm',
+        'messages': switch (request['from_message_id']) {
+          90 => [
+            _message(90, _topic),
+            _message(79, 7),
+            {..._message(77, _topic), 'chat_id': -124},
+            _message(80, _topic, content: {'@type': 'messageVideo'}),
+          ],
+          80 => [_message(80, _topic), _message(70, _topic)],
+          70 => [_message(70, _topic)],
+          _ => [
+            _message(90, _topic),
+            _message(91, 7),
+            _message(
+              92,
+              _topic,
+              content: {
+                '@type': 'messageDocument',
+                'caption': {'text': ''},
                 'document': {
-                  'id': 222,
-                  'size': 100,
-                  'local': {'can_be_downloaded': true},
+                  'file_name': '06ef05a0c71a4f31ab2c3d48c9ff874e.tvlm',
+                  'document': {
+                    'id': 222,
+                    'size': 100,
+                    'local': {'can_be_downloaded': true},
+                  },
                 },
               },
-            },
-          ),
-        ],
+            ),
+          ],
+        },
       },
       'getMessage' => _message(90, messageTopic),
       'getMessageProperties' => {
@@ -133,12 +143,42 @@ void main() {
       final topics = await chats.forumTopics(_chat);
       expect(topics.single.title, 'Austausch');
       final messages = await chats.forTopic(topics.single).history(_chat);
-      expect(messages.single.id, 90);
+      expect(messages.messages.single.id, 90);
+      expect(messages.next, 90);
       expect(
         client.requests.singleWhere(
           (r) => r['@type'] == 'getForumTopicHistory',
         ),
         containsPair('forum_topic_id', _topic),
+      );
+    },
+  );
+
+  test(
+    'earlier history advances through hidden messages without duplicates',
+    () async {
+      final topic = chats.forTopic((await chats.forumTopics(_chat)).single);
+      final latest = await topic.history(_chat);
+      final hidden = await topic.history(_chat, before: latest.next);
+      expect(hidden.messages, isEmpty);
+      expect(hidden.next, 80);
+      final older = await topic.history(_chat, before: hidden.next);
+      expect(older.messages.map((message) => message.id), [70]);
+      final finished = await topic.history(_chat, before: older.next);
+      expect(finished.messages, isEmpty);
+      expect(finished.next, isNull);
+      expect(
+        client.requests
+            .where((r) => r['@type'] == 'getForumTopicHistory')
+            .map(
+              (r) => (topic: r['forum_topic_id'], before: r['from_message_id']),
+            ),
+        [
+          (topic: _topic, before: 0),
+          (topic: _topic, before: 90),
+          (topic: _topic, before: 80),
+          (topic: _topic, before: 70),
+        ],
       );
     },
   );
