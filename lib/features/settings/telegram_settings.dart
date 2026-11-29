@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../adapters/platform/device_secret_store.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../adapters/telegram/telegram_profile_store.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
@@ -68,9 +72,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     try {
       await task();
       await _refreshProfile();
-    } on Object {
-      if (mounted)
-        setState(() => _error = 'Die Telegram-Aktion ist fehlgeschlagen.');
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = _setupError(error));
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -377,23 +380,36 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               FilledButton(
                 onPressed: _working
                     ? null
-                    : () => _run(() {
-                        final apiId = int.tryParse(_apiId.text);
-                        final hash = _apiHash.text;
-                        _apiId.clear();
-                        _apiHash.clear();
-                        if (apiId == null) {
-                          throw const FormatException('Invalid API ID');
-                        }
-                        return workspace.configure(
-                          apiId: apiId,
-                          apiHash: hash,
+                    : () => _run(() async {
+                        await workspace.configure(
+                          apiId: int.tryParse(_apiId.text.trim()) ?? 0,
+                          apiHash: _apiHash.text,
                           autoOpen: _autoOpen,
                         );
+                        if (mounted) {
+                          _apiId.clear();
+                          _apiHash.clear();
+                        }
                       }),
                 child: const Text('Telegram verbinden'),
               ),
             ],
+            TextButton.icon(
+              icon: const Icon(Icons.copy_rounded),
+              label: const Text('Verbindungsdiagnose kopieren'),
+              onPressed: () async {
+                await Clipboard.setData(
+                  ClipboardData(text: workspace.connectionReport()),
+                );
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Verbindungsdiagnose kopiert.'),
+                    ),
+                  );
+                }
+              },
+            ),
             if (_configured) ...[
               const SizedBox(height: 12),
               if (isIOS) ...[
@@ -468,6 +484,36 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     },
   };
 
+  String _setupError(Object error) => switch (error) {
+    TelegramProfileException(code: TelegramProfileError.invalidConfiguration) =>
+      'Die API-ID muss eine positive Zahl sein. Der API-Hash muss aus 32 Hexadezimalzeichen bestehen.',
+    TelegramProfileException(
+      code: TelegramProfileError.configurationConflict,
+    ) =>
+      'Die API-Daten passen nicht zum gespeicherten Profil. Entferne die lokale Telegram-Konfiguration, bevor du andere Daten eingibst.',
+    TelegramProfileException(code: TelegramProfileError.sessionInUse) =>
+      'Die lokale Telegram-Sitzung wird bereits verwendet. Beende Tevelum und öffne die App erneut.',
+    TelegramProfileException() =>
+      'Das lokale Telegram-Profil konnte nicht geöffnet werden.',
+    DeviceSecretStoreException(
+      code: DeviceSecretStoreError.missingNativeBridge,
+    ) =>
+      'Die native iOS-Speicheranbindung ist in diesem Build nicht verfügbar. Kopiere die Verbindungsdiagnose.',
+    DeviceSecretStoreException(nativeStatus: -34018) =>
+      'iOS verweigert den Schlüsselbundzugriff für diese App-Signatur. Kopiere die Verbindungsdiagnose.',
+    DeviceSecretStoreException(
+      operation: DeviceSecretOperation.sessionAcquire ||
+          DeviceSecretOperation.sessionHasData ||
+          DeviceSecretOperation.sessionPrepare ||
+          DeviceSecretOperation.sessionRelease,
+    ) =>
+      'Der geschützte Telegram-Sitzungsordner ist nicht verfügbar. Kopiere die Verbindungsdiagnose.',
+    DeviceSecretStoreException() =>
+      'Der iOS-Schlüsselbund ist nicht verfügbar. Entsperre das Gerät und kopiere bei erneutem Fehler die Verbindungsdiagnose.',
+    _ =>
+      'Die Telegram-Aktion ist fehlgeschlagen. Kopiere die Verbindungsdiagnose für die Fehlersuche.',
+  };
+
   String? _problem(TelegramAuthProblem? problem) => switch (problem) {
     null => null,
     TelegramAuthProblem.invalidPhone => 'Die Telefonnummer ist ungültig.',
@@ -475,6 +521,16 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     TelegramAuthProblem.expiredCode => 'Der Bestätigungscode ist abgelaufen.',
     TelegramAuthProblem.invalidPassword =>
       'Das Telegram-2FA-Passwort ist falsch.',
+    TelegramAuthProblem.nativeTdlib =>
+      'Die native TDLib konnte nicht geladen oder initialisiert werden. Kopiere die Verbindungsdiagnose.',
+    TelegramAuthProblem.parametersRejected =>
+      'TDLib hat die Startparameter abgelehnt. Prüfe die API-Daten und kopiere die Verbindungsdiagnose.',
+    TelegramAuthProblem.secretStore =>
+      'Der geschützte Sitzungsschlüssel oder der Sitzungsordner ist nicht verfügbar. Kopiere die Verbindungsdiagnose.',
+    TelegramAuthProblem.profileInUse =>
+      'Die lokale Telegram-Sitzung ist geöffnet. Starte Tevelum neu.',
+    TelegramAuthProblem.profileUnavailable =>
+      'TDLib konnte die geschützte Telegram-Sitzung nicht öffnen. Kopiere die Verbindungsdiagnose.',
     TelegramAuthProblem.network => 'Telegram ist derzeit offline.',
     TelegramAuthProblem.missingDatabaseKey =>
       'Der lokale Sitzungsschlüssel fehlt.',

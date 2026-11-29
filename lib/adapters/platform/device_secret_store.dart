@@ -30,10 +30,35 @@ final class DeviceSecretId {
   int get hashCode => Object.hash(namespace, scope);
 }
 
-enum DeviceSecretStoreError { unlockCancelled, unavailable, accessDenied }
+enum DeviceSecretStoreError {
+  unlockCancelled,
+  unavailable,
+  accessDenied,
+  missingNativeBridge,
+}
+
+enum DeviceSecretOperation {
+  secretRead,
+  secretWrite,
+  secretDelete,
+  sessionAcquire,
+  sessionHasData,
+  sessionPrepare,
+  sessionRemove,
+  sessionRelease,
+  backupDirectory,
+  restoreScratchDirectory,
+}
 
 final class DeviceSecretStoreException implements Exception {
-  const DeviceSecretStoreException(this.code);
+  const DeviceSecretStoreException(
+    this.code, {
+    this.operation,
+    this.nativeStatus,
+  });
+
+  final DeviceSecretOperation? operation;
+  final int? nativeStatus;
 
   final DeviceSecretStoreError code;
 

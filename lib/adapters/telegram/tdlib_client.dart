@@ -144,8 +144,22 @@ enum TdlibAuthProblem {
   databaseUnavailable,
 }
 
+enum TdlibFfiStage {
+  unknown,
+  receiveLease,
+  sendSymbol,
+  receiverSpawn,
+  receiveSymbols,
+  logging,
+  revision,
+  clientId,
+  receiveLoop,
+}
+
 class TdlibUnavailable implements Exception {
-  const TdlibUnavailable();
+  const TdlibUnavailable([this.stage = TdlibFfiStage.unknown]);
+
+  final TdlibFfiStage stage;
 
   @override
   String toString() => 'TDLib client is unavailable';
@@ -205,9 +219,9 @@ class TdlibClient {
         throw const TdlibUnavailable();
       }
       _started = true;
-    } catch (_) {
+    } on Object {
       _finish(false);
-      throw const TdlibUnavailable();
+      rethrow;
     }
   }
 
@@ -352,11 +366,11 @@ class _NativeTdlibWire implements TdlibWire {
   // td_receive is global to the process, even if callers use several isolates.
   static const _leaseName = 'Tevelum.tdjson.receive';
   static const _closeMessage = 'tdlib.closed';
-  static const _failureMessage = 'tdlib.failed';
 
   final String? _libraryPath;
   final _messages = StreamController<TdlibJson>.broadcast(sync: true);
   final _ready = Completer<bool>();
+  var _failure = TdlibFfiStage.unknown;
   late final void Function(int, Pointer<Utf8>) _sendNative;
   int? _clientId;
   bool _createdClient = false;
@@ -370,15 +384,17 @@ class _NativeTdlibWire implements TdlibWire {
     final port = ReceivePort();
     if (!IsolateNameServer.registerPortWithName(port.sendPort, _leaseName)) {
       port.close();
-      throw const TdlibUnavailable();
+      throw const TdlibUnavailable(TdlibFfiStage.receiveLease);
     }
     port.listen((message) => _onWorkerMessage(port, message));
+    var stage = TdlibFfiStage.sendSymbol;
     try {
       _sendNative = _openLibrary(_libraryPath)
           .lookupFunction<
             Void Function(Int, Pointer<Utf8>),
             void Function(int, Pointer<Utf8>)
           >('td_send');
+      stage = TdlibFfiStage.receiverSpawn;
       await Isolate.spawn(
         _receive,
         (port.sendPort, _libraryPath),
@@ -388,9 +404,9 @@ class _NativeTdlibWire implements TdlibWire {
     } catch (_) {
       _release(port);
       unawaited(_messages.close());
-      throw const TdlibUnavailable();
+      throw TdlibUnavailable(stage);
     }
-    if (!await _ready.future) throw const TdlibUnavailable();
+    if (!await _ready.future) throw TdlibUnavailable(_failure);
   }
 
   void _onWorkerMessage(ReceivePort port, Object? message) {
@@ -402,6 +418,7 @@ class _NativeTdlibWire implements TdlibWire {
         send({'@type': 'getAuthorizationState'});
         _ready.complete(true);
       } catch (_) {
+        _failure = TdlibFfiStage.clientId;
         _ready.complete(false);
       }
     } else if (message is TdlibJson) {
@@ -421,9 +438,10 @@ class _NativeTdlibWire implements TdlibWire {
         _ready.complete(false);
       }
       unawaited(_messages.close());
-    } else if (message == _failureMessage || message is List) {
+    } else if (message is TdlibFfiStage || message is List) {
+      _failure = message is TdlibFfiStage ? message : TdlibFfiStage.receiveLoop;
       if (_ready.isCompleted) {
-        _messages.addError(const TdlibUnavailable());
+        _messages.addError(TdlibUnavailable(_failure));
       }
     }
   }
@@ -459,6 +477,7 @@ class _NativeTdlibWire implements TdlibWire {
 
   static void _receive((SendPort, String?) arguments) {
     final (port, path) = arguments;
+    var stage = TdlibFfiStage.receiveSymbols;
     try {
       final native = _openLibrary(path);
       final create = native.lookupFunction<Int Function(), int Function()>(
@@ -477,6 +496,7 @@ class _NativeTdlibWire implements TdlibWire {
 
       // Configure the process-wide log before creating a client. Abort if the
       // binary cannot disable the sink.
+      stage = TdlibFfiStage.logging;
       final options = const [
         {
           '@type': 'setLogStream',
@@ -489,6 +509,7 @@ class _NativeTdlibWire implements TdlibWire {
           throw const TdlibUnavailable();
         }
       }
+      stage = TdlibFfiStage.revision;
       final revision = _execute(execute, {
         '@type': 'getOption',
         'name': 'commit_hash',
@@ -497,9 +518,11 @@ class _NativeTdlibWire implements TdlibWire {
           revision['value'] != tdlibSourceRevision) {
         throw const TdlibUnavailable();
       }
+      stage = TdlibFfiStage.clientId;
       final clientId = create();
       if (clientId <= 0) throw const TdlibUnavailable();
       port.send(clientId);
+      stage = TdlibFfiStage.receiveLoop;
       while (true) {
         // Block here, never on the Flutter isolate. td_send wakes the native
         // consumer when commands complete; a long timeout avoids idle polling.
@@ -517,7 +540,7 @@ class _NativeTdlibWire implements TdlibWire {
         }
       }
     } catch (_) {
-      port.send(_failureMessage);
+      port.send(stage);
     }
   }
 
