@@ -56,7 +56,7 @@ final class NativeDeviceSecretStore implements DeviceSecretStore {
     try {
       return await _channel.invokeMethod<T>(method, arguments);
     } on MissingPluginException {
-      throw _nativeFailure(method, DeviceSecretStoreError.unavailable);
+      throw _nativeFailure(method, DeviceSecretStoreError.missingNativeBridge);
     } on PlatformException catch (error) {
       final code = switch (error.code) {
         'unlockCancelled' => DeviceSecretStoreError.unlockCancelled,
@@ -131,7 +131,7 @@ Future<T?> _invokeDirectory<T>(
   try {
     return await _channel.invokeMethod<T>(method, arguments);
   } on MissingPluginException {
-    throw _nativeFailure(method, DeviceSecretStoreError.unavailable);
+    throw _nativeFailure(method, DeviceSecretStoreError.missingNativeBridge);
   } on PlatformException catch (error) {
     if (error.code == 'sessionInUse') {
       throw const TelegramProfileException(TelegramProfileError.sessionInUse);

@@ -30,7 +30,12 @@ final class DeviceSecretId {
   int get hashCode => Object.hash(namespace, scope);
 }
 
-enum DeviceSecretStoreError { unlockCancelled, unavailable, accessDenied }
+enum DeviceSecretStoreError {
+  unlockCancelled,
+  unavailable,
+  accessDenied,
+  missingNativeBridge,
+}
 
 enum DeviceSecretOperation {
   secretRead,

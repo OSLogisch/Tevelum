@@ -495,6 +495,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       'Die lokale Telegram-Sitzung wird bereits verwendet. Beende Tevelum und öffne die App erneut.',
     TelegramProfileException() =>
       'Das lokale Telegram-Profil konnte nicht geöffnet werden.',
+    DeviceSecretStoreException(
+      code: DeviceSecretStoreError.missingNativeBridge,
+    ) =>
+      'Die native iOS-Speicheranbindung ist in diesem Build nicht verfügbar. Kopiere die Verbindungsdiagnose.',
     DeviceSecretStoreException(nativeStatus: -34018) =>
       'iOS verweigert den Schlüsselbundzugriff für diese App-Signatur. Kopiere die Verbindungsdiagnose.',
     DeviceSecretStoreException(
