@@ -64,15 +64,18 @@ final class TelegramWorkspace {
 
   TdlibTextChats? get textChats {
     final client = _client;
+    final files = auth.readyFilesDirectory;
     final authorization = auth.readyAuthorization;
     if (!liveApproved ||
         !auth.state.onlineReady ||
         client == null ||
+        files == null ||
         authorization == null) {
       return null;
     }
     return TdlibTextChats(
       client,
+      mediaCache: Directory(files),
       isReady: () =>
           identical(client, _client) &&
           identical(auth.readyAuthorization, authorization) &&

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -84,7 +85,7 @@ class _ChatListState extends State<_ChatList> {
                     child: Text(
                       chats.isEmpty
                           ? 'Keine unterstützten Chats verfügbar.'
-                          : 'Einzel- und Gruppenchats · Textnachrichten',
+                          : 'Einzel- und Gruppenchats',
                       style: Theme.of(context).textTheme.bodyMedium,
                     ),
                   ),
@@ -139,9 +140,14 @@ class _Conversation extends StatefulWidget {
 
 class _ConversationState extends State<_Conversation> {
   final _draft = TextEditingController();
-  final _messageList = <TelegramTextMessage>[];
+  final _messageList = <TelegramChatMessage>[];
   final _historyUpdates = <TdlibJson>[];
   late final StreamSubscription<TdlibJson> _updates;
+  late final StreamSubscription<TelegramAuthState> _sessionUpdates;
+  ui.Image? _photo;
+  int? _photoMessageId;
+  bool _photoLoading = false;
+  int _photoRequest = 0;
   Timer? _typingExpiry;
   DateTime? _lastTyping;
   bool _opened = false;
@@ -157,6 +163,15 @@ class _ConversationState extends State<_Conversation> {
   void initState() {
     super.initState();
     _updates = widget.service.updates.listen(_update);
+    _sessionUpdates = widget.workspace.auth.states.listen((_) {
+      if (mounted &&
+          !identical(
+            widget.workspace.auth.readyAuthorization,
+            widget.authorization,
+          )) {
+        setState(_clearPhoto);
+      }
+    });
     unawaited(_open());
   }
 
@@ -219,6 +234,16 @@ class _ConversationState extends State<_Conversation> {
         ? rawMessage['chat_id']
         : update['chat_id'];
     if (chatId != _chatId) return;
+    final ids = update['message_ids'];
+    if (_photoMessageId case final id?) {
+      switch (update['@type']) {
+        case 'updateDeleteMessages' when ids is List && ids.contains(id):
+        case 'updateMessageContent' when update['message_id'] == id:
+        case 'updateChatHasProtectedContent'
+            when update['has_protected_content'] == true:
+          setState(_clearPhoto);
+      }
+    }
     if (_loading && update['@type'] != 'updateChatAction') {
       _historyUpdates.add(update);
       return;
@@ -243,31 +268,27 @@ class _ConversationState extends State<_Conversation> {
           _error = 'Telegram konnte die Nachricht nicht zustellen.';
         });
       case 'updateDeleteMessages':
-        final ids = update['message_ids'];
         if (ids is List && update['from_cache'] != true) {
           setState(
             () => _messageList.removeWhere((item) => ids.contains(item.id)),
           );
         }
       case 'updateMessageContent':
-        final content = update['new_content'];
-        final text = content is TdlibJson && content['@type'] == 'messageText'
-            ? content['text']
-            : null;
         final index = _messageList.indexWhere(
           (item) => item.id == update['message_id'],
         );
         if (index < 0) return;
+        final previous = _messageList[index];
+        final edited = TdlibTextChats.readMessage({
+          'id': previous.id,
+          'is_outgoing': previous.outgoing,
+          'content': update['new_content'],
+        });
         setState(() {
-          if (text is TdlibJson && text['text'] is String) {
-            final message = _messageList[index];
-            _messageList[index] = (
-              id: message.id,
-              outgoing: message.outgoing,
-              text: text['text'] as String,
-            );
-          } else {
+          if (edited == null) {
             _messageList.removeAt(index);
+          } else {
+            _messageList[index] = edited;
           }
         });
       case 'updateChatAction':
@@ -329,7 +350,88 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  Future<void> _markRead(TelegramTextMessage message) async {
+  void _clearPhoto() {
+    if (_photoLoading) unawaited(widget.service.cancelPhotoPreview());
+    _photoRequest++;
+    _photo?.dispose();
+    _photo = null;
+    _photoLoading = false;
+    _photoMessageId = null;
+  }
+
+  Future<void> _showPhoto(int messageId) async {
+    if (_photoLoading) return;
+    setState(() {
+      _clearPhoto();
+      _photoLoading = true;
+      _photoMessageId = messageId;
+      _error = null;
+    });
+    final request = _photoRequest;
+    bool active() =>
+        mounted &&
+        _photoRequest == request &&
+        identical(
+          widget.workspace.auth.readyAuthorization,
+          widget.authorization,
+        );
+    try {
+      final bytes = await widget.service.previewPhoto(
+        _chatId,
+        messageId,
+        isViewing: active,
+      );
+      final ui.ImmutableBuffer buffer;
+      try {
+        if (!active()) return;
+        buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      } finally {
+        bytes.fillRange(0, bytes.length, 0);
+      }
+      try {
+        final descriptor = await ui.ImageDescriptor.encoded(buffer);
+        try {
+          if (descriptor.width > TdlibTextChats.maxPhotoSide ||
+              descriptor.height > TdlibTextChats.maxPhotoSide) {
+            throw StateError('Photo dimensions exceed the preview limit.');
+          }
+          final codec = await descriptor.instantiateCodec();
+          try {
+            if (codec.frameCount != 1) {
+              throw StateError('The preview requires a static photo.');
+            }
+            final frame = await codec.getNextFrame();
+            if (!active()) {
+              frame.image.dispose();
+              return;
+            }
+            setState(() {
+              _photo = frame.image;
+              _photoLoading = false;
+            });
+          } finally {
+            codec.dispose();
+          }
+        } finally {
+          descriptor.dispose();
+        }
+      } finally {
+        buffer.dispose();
+      }
+      if (active()) await widget.service.photoOpened(_chatId, messageId);
+    } on Object {
+      if (active()) {
+        setState(() {
+          if (_photo == null) {
+            _clearPhoto();
+            _error = 'Das Foto kann gerade nicht angezeigt werden.';
+          }
+        });
+      }
+    }
+  }
+
+  Future<void> _markRead(TelegramChatMessage message) async {
     try {
       await widget.service.markRead(_chatId, message.id);
     } on Object {
@@ -354,6 +456,8 @@ class _ConversationState extends State<_Conversation> {
   void dispose() {
     _draft.dispose();
     _typingExpiry?.cancel();
+    _clearPhoto();
+    unawaited(_sessionUpdates.cancel());
     unawaited(_updates.cancel());
     if (_opened) unawaited(_finish());
     super.dispose();
@@ -404,7 +508,44 @@ class _ConversationState extends State<_Conversation> {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Flexible(child: Text(message.text)),
+                              Flexible(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (message.hasPhoto &&
+                                        !widget.chat.protected)
+                                      if (_photoMessageId == message.id &&
+                                          _photo != null) ...[
+                                        RawImage(
+                                          image: _photo,
+                                          fit: BoxFit.contain,
+                                          height: 240,
+                                        ),
+                                        TextButton(
+                                          onPressed: () =>
+                                              setState(_clearPhoto),
+                                          child: const Text('Foto schließen'),
+                                        ),
+                                      ] else
+                                        TextButton.icon(
+                                          onPressed: _photoLoading
+                                              ? null
+                                              : () => _showPhoto(message.id),
+                                          icon:
+                                              _photoLoading &&
+                                                  _photoMessageId == message.id
+                                              ? const CupertinoActivityIndicator()
+                                              : const Icon(
+                                                  CupertinoIcons.photo,
+                                                ),
+                                          label: const Text('Foto anzeigen'),
+                                        ),
+                                    if (message.text.isNotEmpty)
+                                      Text(message.text),
+                                  ],
+                                ),
+                              ),
                               if (!message.outgoing)
                                 IconButton(
                                   tooltip: 'Bis hier als gelesen markieren',

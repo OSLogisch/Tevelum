@@ -77,8 +77,9 @@ eigene API-ID für die Anwendung.
 Die Bedingungen nennen keine generelle schriftliche Vorabfreigabe.
 Entscheidend ist der Funktionsumfang des Clients. Private Dateiablage und
 Textchats für Einzelgespräche und Gruppen ohne Forum decken den
-Grundumfang noch nicht ab. Unter anderem fehlen der normale Umgang mit
-Medien und Anhängen sowie Unterhaltungen in Forenthemen. Der öffentliche iOS-Build
+Grundumfang noch nicht ab. Gewöhnliche Fotos lassen sich auf Antippen
+öffnen. Unter anderem fehlen Medienversand, Dokumente in Unterhaltungen
+und Nachrichten in Forenthemen. Der öffentliche iOS-Build
 behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
 Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
 eigenem Testkonto vor einer öffentlichen Aktivierung.
