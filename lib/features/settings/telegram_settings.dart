@@ -152,6 +152,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         final state = snapshot.data ?? auth.state;
         final step = state.step;
         final problem = _problem(state.problem);
+        final registration = auth.testRegistrationTerms;
         void submitLogin() {
           if (_working) return;
           _run(() {
@@ -294,7 +295,44 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 onPressed: _working ? null : submitLogin,
                 child: const Text('Weiter'),
               ),
-            ] else if (step == TelegramAuthStep.extraVerification)
+            ] else if (registration != null)
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(() async {
+                        final accepted = await showDialog<bool>(
+                          context: context,
+                          builder: (context) => AlertDialog(
+                            title: const Text('Telegram-Testkonto erstellen'),
+                            scrollable: true,
+                            content: Text(
+                              [
+                                'Der Anzeigename lautet Tevelum Test.',
+                                if (registration.text.isNotEmpty)
+                                  registration.text,
+                                if (registration.minAge > 0)
+                                  'Ich bin mindestens ${registration.minAge} Jahre alt.',
+                              ].join('\n\n'),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(context, false),
+                                child: const Text('Abbrechen'),
+                              ),
+                              FilledButton(
+                                onPressed: () => Navigator.pop(context, true),
+                                child: const Text('Akzeptieren und erstellen'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (accepted == true && mounted) {
+                          await auth.registerTestAccount();
+                        }
+                      }),
+                child: const Text('Testkonto erstellen'),
+              )
+            else if (step == TelegramAuthStep.extraVerification)
               const Text(
                 'Telegram verlangt eine zusätzliche Prüfung. Du kannst lokal weiterarbeiten.',
               )

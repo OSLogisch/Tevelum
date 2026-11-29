@@ -104,6 +104,11 @@ final class TelegramAuthController {
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
 
+  ({String text, int minAge})? get testRegistrationTerms =>
+      useTestDc && state.verificationStatus == TdlibAuthStep.registration
+      ? _run?.registrationTerms
+      : null;
+
   /// Identity of the verified authorization, stable across connection loss.
   Object? get readyAuthorization =>
       _state.step == TelegramAuthStep.ready ? _run?.identification : null;
@@ -365,9 +370,11 @@ final class TelegramAuthController {
         _publish(TelegramAuthStep.closing);
       case TdlibAuthStep.closed:
         break;
+      case TdlibAuthStep.registration:
+        run.registrationTerms = value.registrationTerms;
+        _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
       case TdlibAuthStep.emailAddress:
       case TdlibAuthStep.emailCode:
-      case TdlibAuthStep.registration:
       case TdlibAuthStep.premiumPurchase:
       case TdlibAuthStep.otherDevice:
       case TdlibAuthStep.unsupported:
@@ -493,6 +500,18 @@ final class TelegramAuthController {
     {'@type': 'checkAuthenticationPassword', 'password': password},
   );
 
+  Future<void> registerTestAccount() {
+    if (testRegistrationTerms == null) {
+      throw StateError('Telegram is not waiting for a test registration');
+    }
+    return _submit(TelegramAuthStep.extraVerification, {
+      '@type': 'registerUser',
+      'first_name': 'Tevelum',
+      'last_name': 'Test',
+      'disable_notification': true,
+    });
+  }
+
   Future<void> resendCode() {
     final resendAt = state.code?.resendAt;
     if (resendAt == null || _now().isBefore(resendAt)) {
@@ -518,17 +537,28 @@ final class TelegramAuthController {
     }
     if (run.inputPending) throw StateError('Telegram input is already pending');
     final code = state.code;
+    final verification = state.verificationStatus;
     if (invalid != null) {
-      _publish(step, problem: invalid, code: code);
+      _publish(
+        step,
+        problem: invalid,
+        code: code,
+        verificationStatus: verification,
+      );
       return;
     }
     run.inputPending = true;
-    _publish(step, code: code);
+    _publish(step, code: code, verificationStatus: verification);
     try {
       await run.client!.request(request);
     } on Exception catch (error) {
       if (!run.stopping && state.step == step) {
-        _publish(step, problem: _failure(error), code: code);
+        _publish(
+          step,
+          problem: _failure(error),
+          code: code,
+          verificationStatus: verification,
+        );
       }
     } finally {
       run.inputPending = false;
@@ -763,6 +793,7 @@ final class _AuthRun {
   int onlineTransitions = 0;
   bool stopping = false;
   bool parametersSent = false;
+  ({String text, int minAge})? registrationTerms;
   bool inputPending = false;
   bool authorized = false;
   Object? identification;

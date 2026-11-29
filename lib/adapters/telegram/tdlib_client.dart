@@ -31,7 +31,10 @@ enum TdlibAuthStep {
 
 class TdlibAuthState {
   TdlibAuthState._(this.step, TdlibJson source)
-    : codeType = _getCodeType(source['code_info'], 'type'),
+    : registrationTerms = step == TdlibAuthStep.registration
+          ? _getRegistrationTerms(source['terms_of_service'])
+          : null,
+      codeType = _getCodeType(source['code_info'], 'type'),
       nextCodeType = _getCodeType(source['code_info'], 'next_type'),
       resendDelay = _getResendDelay(source['code_info']),
       qrLink = step == TdlibAuthStep.otherDevice && source['link'] is String
@@ -39,12 +42,22 @@ class TdlibAuthState {
           : null;
 
   final TdlibAuthStep step;
+  final ({String text, int minAge})? registrationTerms;
   final String? codeType;
   final String? nextCodeType;
   final Duration? resendDelay;
 
   /// Only for display as a local QR code during the active auth step.
   final String? qrLink;
+
+  static ({String text, int minAge})? _getRegistrationTerms(Object? value) {
+    if (value is! TdlibJson) return null;
+    final formatted = value['text'];
+    final age = value['min_user_age'];
+    if (formatted is! TdlibJson || age is! int || age < 0) return null;
+    final text = formatted['text'];
+    return text is String ? (text: text, minAge: age) : null;
+  }
 
   static Duration? _getResendDelay(Object? info) {
     final seconds = info is TdlibJson ? info['timeout'] : null;

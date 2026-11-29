@@ -230,6 +230,47 @@ void main() {
     },
   );
 
+  test(
+    'registration is explicitly submitted only for a test account',
+    () async {
+      const metadata = {
+        'terms_of_service': {
+          'text': {'text': 'Synthetic terms'},
+          'min_user_age': 16,
+        },
+      };
+      await auth.start(fixture.profileId);
+      fixture.wire.auth('WaitRegistration', metadata);
+      await fixture.until(TelegramAuthStep.extraVerification);
+      expect(auth.testRegistrationTerms, isNull);
+      expect(auth.registerTestAccount, throwsStateError);
+
+      final testFixture = _Fixture(useTestDc: true);
+      final controller = testFixture.controller;
+      addTearDown(controller.dispose);
+      await testFixture.configure();
+      await controller.start(testFixture.profileId);
+      final wire = testFixture.wire;
+      wire.auth('WaitRegistration', metadata);
+      await testFixture.until(TelegramAuthStep.extraVerification);
+      expect(controller.testRegistrationTerms, (
+        text: 'Synthetic terms',
+        minAge: 16,
+      ));
+      expect(
+        wire.requests.where((request) => request['@type'] == 'registerUser'),
+        isEmpty,
+      );
+      await controller.registerTestAccount();
+      expect(
+        wire.requests
+            .where((request) => request['@type'] == 'registerUser')
+            .single,
+        containsPair('disable_notification', true),
+      );
+    },
+  );
+
   List<bool> presence(_Wire wire) => [
     for (final request in wire.requests)
       if (request['@type'] == 'setOption' && request['name'] == 'online')
