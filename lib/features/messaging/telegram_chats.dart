@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
@@ -250,13 +251,21 @@ class _Conversation extends StatefulWidget {
   State<_Conversation> createState() => _ConversationState();
 }
 
-enum _MessageAction { reply, markRead, edit, delete }
+enum _MessageAction { reply, edit, delete }
 
-class _ConversationState extends State<_Conversation> {
+class _ConversationState extends State<_Conversation>
+    with WidgetsBindingObserver {
   final _draft = TextEditingController();
   final _composerFocus = FocusNode();
   int? _replyTo;
   final _messageList = <TelegramChatMessage>[];
+  final _historyViewport = GlobalKey();
+  final _readRows = <int, GlobalKey>{};
+  final _acknowledged = <int>{};
+  ModalRoute<dynamic>? _route;
+  bool _readScanScheduled = false;
+  bool _readInProgress = false;
+  bool _readScanPending = false;
   final _historyUpdates = <TdlibJson>[];
   late final StreamSubscription<TdlibJson> _updates;
   late final StreamSubscription<TelegramAuthState> _sessionUpdates;
@@ -284,6 +293,7 @@ class _ConversationState extends State<_Conversation> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _updates = widget.service.updates.listen(_update);
     _sessionUpdates = widget.workspace.auth.states.listen((_) {
       if (mounted &&
@@ -762,8 +772,6 @@ class _ConversationState extends State<_Conversation> {
       case _MessageAction.reply:
         setState(() => _replyTo = message.id);
         _composerFocus.requestFocus();
-      case _MessageAction.markRead:
-        unawaited(_markRead(message));
       case _MessageAction.edit:
         unawaited(_edit(message));
       case _MessageAction.delete:
@@ -862,16 +870,77 @@ class _ConversationState extends State<_Conversation> {
     }
   }
 
-  Future<void> _markRead(TelegramChatMessage message) async {
+  bool get _canAcknowledge =>
+      mounted &&
+      _opened &&
+      _route?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      !_sending &&
+      !_mediaLoading &&
+      identical(widget.workspace.auth.readyAuthorization, widget.authorization);
+
+  bool _isVisibleIncoming(int id) {
+    if (!_canAcknowledge || _acknowledged.contains(id)) return false;
+    final row = _readRows[id]?.currentContext?.findRenderObject();
+    final viewport = _historyViewport.currentContext?.findRenderObject();
+    if (row is! RenderBox ||
+        viewport is! RenderBox ||
+        !row.attached ||
+        !viewport.attached ||
+        !row.hasSize ||
+        !viewport.hasSize) {
+      return false;
+    }
+    final bounds = viewport.localToGlobal(Offset.zero) & viewport.size;
+    final message = row.localToGlobal(Offset.zero) & row.size;
+    final visible = bounds.intersect(message);
+    return visible.width > 0 &&
+        visible.height >=
+            math.min(row.size.height, viewport.size.height) * .6 &&
+        visible.height > 0;
+  }
+
+  void _scheduleVisibleReads() {
+    if (!_canAcknowledge || _readScanScheduled) return;
+    if (_readInProgress) {
+      _readScanPending = true;
+      return;
+    }
+    _readScanScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readScanScheduled = false;
+      if (_canAcknowledge) unawaited(_readVisibleMessages());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _readVisibleMessages() async {
+    _readRows.removeWhere((_, key) => key.currentContext == null);
+    final visible = _readRows.keys.where(_isVisibleIncoming).toList();
+    if (visible.isEmpty) return;
+    _readInProgress = true;
     try {
-      await widget.service.markRead(_chatId, message.id);
+      _acknowledged.addAll(
+        await widget.service.markVisibleIncoming(
+          _chatId,
+          visible,
+          isVisible: _isVisibleIncoming,
+        ),
+      );
     } on Object {
-      if (mounted) {
-        setState(
-          () => _error = 'Der Lesestatus konnte nicht aktualisiert werden.',
-        );
+      // Retry only after a later visibility or lifecycle change.
+    } finally {
+      _readInProgress = false;
+      if (_readScanPending) {
+        _readScanPending = false;
+        _scheduleVisibleReads();
       }
     }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleVisibleReads();
   }
 
   Future<void> _finish() async {
@@ -885,6 +954,7 @@ class _ConversationState extends State<_Conversation> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _draft.dispose();
     _composerFocus.dispose();
     _typingExpiry?.cancel();
@@ -896,246 +966,268 @@ class _ConversationState extends State<_Conversation> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(widget.topic?.title ?? widget.chat.title)),
-    body: StreamBuilder<TelegramAuthState>(
-      stream: widget.workspace.auth.states,
-      builder: (context, _) {
-        if (!identical(
-          widget.workspace.auth.readyAuthorization,
-          widget.authorization,
-        )) {
-          return const Center(
-            child: Text('Deine Telegram-Sitzung ist beendet.'),
-          );
-        }
-        final colors = Theme.of(context).colorScheme;
-        return SafeArea(
-          child: Column(
-            children: [
-              if (_loading && !_loadingOlder) const LinearProgressIndicator(),
-              if (_historyFailed)
-                OutlinedButton(
-                  onPressed: _opened ? _load : _open,
-                  child: const Text('Nachrichten erneut laden'),
-                ),
-              Expanded(
-                child: ListView.builder(
-                  reverse: true,
-                  padding: const EdgeInsets.all(16),
-                  itemCount:
-                      _messageList.length + (_olderCursor == null ? 0 : 1),
-                  itemBuilder: (context, index) {
-                    if (index == _messageList.length) {
-                      return Center(
-                        child: _loadingOlder
-                            ? const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: CupertinoActivityIndicator(),
-                              )
-                            : TextButton(
-                                onPressed: _loading
-                                    ? null
-                                    : () => _load(older: true),
-                                child: Text(
-                                  _olderHistoryFailed
-                                      ? 'Ältere Nachrichten erneut laden'
-                                      : 'Ältere Nachrichten laden',
+  Widget build(BuildContext context) {
+    _route = ModalRoute.of(context);
+    _scheduleVisibleReads();
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.topic?.title ?? widget.chat.title)),
+      body: StreamBuilder<TelegramAuthState>(
+        stream: widget.workspace.auth.states,
+        builder: (context, _) {
+          if (!identical(
+            widget.workspace.auth.readyAuthorization,
+            widget.authorization,
+          )) {
+            return const Center(
+              child: Text('Deine Telegram-Sitzung ist beendet.'),
+            );
+          }
+          final colors = Theme.of(context).colorScheme;
+          return SafeArea(
+            child: Column(
+              children: [
+                if (_loading && !_loadingOlder) const LinearProgressIndicator(),
+                if (_historyFailed)
+                  OutlinedButton(
+                    onPressed: _opened ? _load : _open,
+                    child: const Text('Nachrichten erneut laden'),
+                  ),
+                Expanded(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: (_) {
+                      _scheduleVisibleReads();
+                      return false;
+                    },
+                    child: ListView.builder(
+                      key: _historyViewport,
+                      reverse: true,
+                      padding: const EdgeInsets.all(16),
+                      itemCount:
+                          _messageList.length + (_olderCursor == null ? 0 : 1),
+                      itemBuilder: (context, index) {
+                        if (index == _messageList.length) {
+                          return Center(
+                            child: _loadingOlder
+                                ? const Padding(
+                                    padding: EdgeInsets.all(12),
+                                    child: CupertinoActivityIndicator(),
+                                  )
+                                : TextButton(
+                                    onPressed: _loading
+                                        ? null
+                                        : () => _load(older: true),
+                                    child: Text(
+                                      _olderHistoryFailed
+                                          ? 'Ältere Nachrichten erneut laden'
+                                          : 'Ältere Nachrichten laden',
+                                    ),
+                                  ),
+                          );
+                        }
+                        final message = _messageList[index];
+                        return Align(
+                          key: message.outgoing
+                              ? ValueKey(message.id)
+                              : _readRows.putIfAbsent(
+                                  message.id,
+                                  GlobalKey.new,
                                 ),
-                              ),
-                      );
-                    }
-                    final message = _messageList[index];
-                    return Align(
-                      key: ValueKey(message.id),
-                      alignment: message.outgoing
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Card(
-                        color: message.outgoing
-                            ? colors.primaryContainer
-                            : colors.surfaceContainerHighest,
-                        elevation: 0,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    if (message.replyTo case final reply?)
-                                      Text(
-                                        _replyLabel(reply),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: Theme.of(
-                                          context,
-                                        ).textTheme.labelSmall,
-                                      ),
-                                    if (message.hasPhoto &&
-                                        !widget.chat.protected)
-                                      if (_mediaMessageId == message.id &&
-                                          _photo != null) ...[
-                                        RawImage(
-                                          image: _photo,
-                                          fit: BoxFit.contain,
-                                          height: 240,
-                                        ),
-                                        TextButton(
-                                          onPressed: () =>
-                                              setState(_clearMedia),
-                                          child: const Text('Foto schließen'),
-                                        ),
-                                      ] else
-                                        TextButton.icon(
-                                          onPressed: _mediaLoading
-                                              ? null
-                                              : () => _showPhoto(message.id),
-                                          icon:
-                                              _mediaLoading &&
-                                                  _mediaMessageId == message.id
-                                              ? const CupertinoActivityIndicator()
-                                              : const Icon(
-                                                  CupertinoIcons.photo,
-                                                ),
-                                          label: const Text('Foto anzeigen'),
-                                        ),
-                                    if (message.documentName case final name?
-                                        when !widget.chat.protected)
-                                      TextButton.icon(
-                                        onPressed: _mediaLoading
-                                            ? null
-                                            : () => _exportDocument(message.id),
-                                        icon:
-                                            _mediaLoading &&
-                                                _mediaMessageId == message.id
-                                            ? const CupertinoActivityIndicator()
-                                            : const Icon(CupertinoIcons.doc),
-                                        label: Text(
-                                          'In Dateien sichern · $name',
-                                        ),
-                                      ),
-                                    if (message.text.isNotEmpty)
-                                      Text(message.text),
-                                  ],
-                                ),
-                              ),
-                              PopupMenuButton<_MessageAction>(
-                                tooltip: 'Nachrichtenaktionen',
-                                enabled: !_sending,
-                                icon: const Icon(CupertinoIcons.ellipsis),
-                                onSelected: (action) =>
-                                    _messageAction(action, message),
-                                itemBuilder: (context) => [
-                                  if (!_readOnly)
-                                    const PopupMenuItem(
-                                      value: _MessageAction.reply,
-                                      child: Text('Antworten'),
+                          alignment: message.outgoing
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Card(
+                            color: message.outgoing
+                                ? colors.primaryContainer
+                                : colors.surfaceContainerHighest,
+                            elevation: 0,
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        if (message.replyTo case final reply?)
+                                          Text(
+                                            _replyLabel(reply),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: Theme.of(
+                                              context,
+                                            ).textTheme.labelSmall,
+                                          ),
+                                        if (message.hasPhoto &&
+                                            !widget.chat.protected)
+                                          if (_mediaMessageId == message.id &&
+                                              _photo != null) ...[
+                                            RawImage(
+                                              image: _photo,
+                                              fit: BoxFit.contain,
+                                              height: 240,
+                                            ),
+                                            TextButton(
+                                              onPressed: () =>
+                                                  setState(_clearMedia),
+                                              child: const Text(
+                                                'Foto schließen',
+                                              ),
+                                            ),
+                                          ] else
+                                            TextButton.icon(
+                                              onPressed: _mediaLoading
+                                                  ? null
+                                                  : () =>
+                                                        _showPhoto(message.id),
+                                              icon:
+                                                  _mediaLoading &&
+                                                      _mediaMessageId ==
+                                                          message.id
+                                                  ? const CupertinoActivityIndicator()
+                                                  : const Icon(
+                                                      CupertinoIcons.photo,
+                                                    ),
+                                              label: const Text(
+                                                'Foto anzeigen',
+                                              ),
+                                            ),
+                                        if (message.documentName
+                                            case final name?
+                                            when !widget.chat.protected)
+                                          TextButton.icon(
+                                            onPressed: _mediaLoading
+                                                ? null
+                                                : () => _exportDocument(
+                                                    message.id,
+                                                  ),
+                                            icon:
+                                                _mediaLoading &&
+                                                    _mediaMessageId ==
+                                                        message.id
+                                                ? const CupertinoActivityIndicator()
+                                                : const Icon(
+                                                    CupertinoIcons.doc,
+                                                  ),
+                                            label: Text(
+                                              'In Dateien sichern · $name',
+                                            ),
+                                          ),
+                                        if (message.text.isNotEmpty)
+                                          Text(message.text),
+                                      ],
                                     ),
-                                  if (!message.outgoing)
-                                    const PopupMenuItem(
-                                      value: _MessageAction.markRead,
-                                      child: Text(
-                                        'Bis hier als gelesen markieren',
+                                  ),
+                                  PopupMenuButton<_MessageAction>(
+                                    tooltip: 'Nachrichtenaktionen',
+                                    enabled: !_sending,
+                                    icon: const Icon(CupertinoIcons.ellipsis),
+                                    onSelected: (action) =>
+                                        _messageAction(action, message),
+                                    itemBuilder: (context) => [
+                                      if (!_readOnly)
+                                        const PopupMenuItem(
+                                          value: _MessageAction.reply,
+                                          child: Text('Antworten'),
+                                        ),
+                                      if (message.outgoing &&
+                                          !message.hasPhoto &&
+                                          message.documentName == null)
+                                        const PopupMenuItem(
+                                          value: _MessageAction.edit,
+                                          child: Text('Bearbeiten'),
+                                        ),
+                                      const PopupMenuItem(
+                                        value: _MessageAction.delete,
+                                        child: Text('Für mich löschen'),
                                       ),
-                                    ),
-                                  if (message.outgoing &&
-                                      !message.hasPhoto &&
-                                      message.documentName == null)
-                                    const PopupMenuItem(
-                                      value: _MessageAction.edit,
-                                      child: Text('Bearbeiten'),
-                                    ),
-                                  const PopupMenuItem(
-                                    value: _MessageAction.delete,
-                                    child: Text('Für mich löschen'),
+                                    ],
                                   ),
                                 ],
                               ),
-                            ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                if (_viewing)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 16),
+                    child: Text('Schreibt …'),
+                  ),
+                if (_error case final error?)
+                  Semantics(liveRegion: true, child: Text(error)),
+                if (_attachmentStatus case final status?)
+                  Semantics(liveRegion: true, child: Text(status)),
+                if (_readOnly)
+                  const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('Das Thema ist geschlossen.'),
+                  ),
+                if (_replyTo case final reply?)
+                  ListTile(
+                    dense: true,
+                    title: const Text('Antwort auf'),
+                    subtitle: Text(
+                      _replyLabel(reply),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: IconButton(
+                      tooltip: 'Antwort verwerfen',
+                      onPressed: _sending
+                          ? null
+                          : () => setState(() => _replyTo = null),
+                      icon: const Icon(CupertinoIcons.xmark),
+                    ),
+                  ),
+                if (_opened && !_readOnly)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
+                    child: Row(
+                      children: [
+                        if (widget.service.canSendAttachments)
+                          IconButton(
+                            tooltip: 'Anhang auswählen',
+                            onPressed: _sending || _replyTo != null
+                                ? null
+                                : _pickAttachment,
+                            icon: const Icon(CupertinoIcons.paperclip),
+                          ),
+                        Expanded(
+                          child: TextField(
+                            controller: _draft,
+                            focusNode: _composerFocus,
+                            enabled: !_sending,
+                            minLines: 1,
+                            maxLines: 4,
+                            maxLength: 4096,
+                            decoration: const InputDecoration(
+                              labelText: 'Nachricht',
+                              counterText: '',
+                            ),
+                            onChanged: _changed,
                           ),
                         ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-              if (_viewing)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16),
-                  child: Text('Schreibt …'),
-                ),
-              if (_error case final error?)
-                Semantics(liveRegion: true, child: Text(error)),
-              if (_attachmentStatus case final status?)
-                Semantics(liveRegion: true, child: Text(status)),
-              if (_readOnly)
-                const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text('Das Thema ist geschlossen.'),
-                ),
-              if (_replyTo case final reply?)
-                ListTile(
-                  dense: true,
-                  title: const Text('Antwort auf'),
-                  subtitle: Text(
-                    _replyLabel(reply),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: IconButton(
-                    tooltip: 'Antwort verwerfen',
-                    onPressed: _sending
-                        ? null
-                        : () => setState(() => _replyTo = null),
-                    icon: const Icon(CupertinoIcons.xmark),
-                  ),
-                ),
-              if (_opened && !_readOnly)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
-                  child: Row(
-                    children: [
-                      if (widget.service.canSendAttachments)
                         IconButton(
-                          tooltip: 'Anhang auswählen',
-                          onPressed: _sending || _replyTo != null
+                          tooltip: 'Senden',
+                          icon: const Icon(CupertinoIcons.arrow_up_circle_fill),
+                          onPressed: _sending || _draft.text.trim().isEmpty
                               ? null
-                              : _pickAttachment,
-                          icon: const Icon(CupertinoIcons.paperclip),
+                              : _send,
                         ),
-                      Expanded(
-                        child: TextField(
-                          controller: _draft,
-                          focusNode: _composerFocus,
-                          enabled: !_sending,
-                          minLines: 1,
-                          maxLines: 4,
-                          maxLength: 4096,
-                          decoration: const InputDecoration(
-                            labelText: 'Nachricht',
-                            counterText: '',
-                          ),
-                          onChanged: _changed,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Senden',
-                        icon: const Icon(CupertinoIcons.arrow_up_circle_fill),
-                        onPressed: _sending || _draft.text.trim().isEmpty
-                            ? null
-                            : _send,
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-            ],
-          ),
-        );
-      },
-    ),
-  );
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
 }

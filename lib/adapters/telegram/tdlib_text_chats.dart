@@ -686,15 +686,47 @@ final class TdlibTextChats {
     });
   }
 
-  Future<void> markRead(int chatId, int messageId) async {
-    await _verifyTopicMessage(chatId, messageId);
-    await _request({
+  Future<Set<int>> markVisibleIncoming(
+    int chatId,
+    Iterable<int> messageIds, {
+    required bool Function(int id) isVisible,
+  }) async {
+    final candidates = messageIds
+        .where((id) => id > 0 && isVisible(id))
+        .toSet()
+        .take(32);
+    if (candidates.isEmpty) return const {};
+    await _verifyConversation(chatId);
+    final verified = await Future.wait(
+      candidates.where(isVisible).map((id) async {
+        try {
+          final message = await _request({
+            '@type': 'getMessage',
+            'chat_id': chatId,
+            'message_id': id,
+          });
+          return message['@type'] == 'message' &&
+                  message['chat_id'] == chatId &&
+                  message['is_outgoing'] == false &&
+                  decodeMessage(message)?.id == id
+              ? id
+              : null;
+        } on TdlibRequestError catch (error) {
+          if (error.code != 404) rethrow;
+          return null;
+        }
+      }),
+    );
+    final visible = verified.whereType<int>().where(isVisible).toList();
+    if (visible.isEmpty) return const {};
+    final response = await _request({
       '@type': 'viewMessages',
       'chat_id': chatId,
-      'message_ids': [messageId],
+      'message_ids': visible,
       'source': {'@type': 'messageSourceChatHistory'},
       'force_read': false,
     });
+    return response['@type'] == 'ok' ? visible.toSet() : const {};
   }
 
   Future<void> typing(int chatId, bool active) async {

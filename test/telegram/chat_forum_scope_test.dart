@@ -22,6 +22,7 @@ TdlibJson _message(int id, int topic, {TdlibJson? content}) => {
   '@type': 'message',
   'chat_id': _chat,
   'id': id,
+  'is_outgoing': false,
   'topic_id': {'@type': 'messageTopicForum', 'forum_topic_id': topic},
   'content':
       content ??
@@ -188,7 +189,10 @@ void main() {
     () async {
       final topic = chats.forTopic((await chats.forumTopics(_chat)).single);
       client.messageTopic = 7;
-      await expectLater(topic.markRead(_chat, 90), throwsStateError);
+      expect(
+        await topic.markVisibleIncoming(_chat, [90], isVisible: (_) => true),
+        isEmpty,
+      );
       await expectLater(
         topic.send(_chat, 'Antwort', replyTo: 90),
         throwsStateError,
