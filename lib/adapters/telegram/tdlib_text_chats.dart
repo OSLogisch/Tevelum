@@ -78,7 +78,7 @@ final class TdlibTextChats {
   final TelegramChatTopic? _topic;
   final TelegramDocumentOutbox? _documentOutbox;
 
-  bool get canSendDocuments => _documentOutbox != null;
+  bool get canSendAttachments => _documentOutbox != null;
   int? _pendingMediaFile;
 
   Stream<TdlibJson> get updates => _client.updates.where((update) {
@@ -738,15 +738,16 @@ final class TdlibTextChats {
     });
   }
 
-  Future<TelegramDocumentSendResult> sendDocument(
+  Future<TelegramDocumentSendResult> sendAttachment(
     int chatId,
     DocumentSource source, {
+    required TelegramAttachmentKind kind,
     required bool Function() isActive,
     required Future<int> Function() availableBytes,
   }) async {
     final outbox = _documentOutbox;
     if (outbox == null || !_isReady()) {
-      throw StateError('This session does not support document sending.');
+      throw StateError('This session does not support attachment sending.');
     }
     final name = source.name.toLowerCase();
     if (name.endsWith('.tvlf') ||
@@ -759,6 +760,7 @@ final class TdlibTextChats {
       chat: chatId,
       topic: _topic?.id,
       source: source,
+      attachmentKind: kind,
       active: () => _isReady() && isActive(),
       verifyTarget: () => _verifyConversation(chatId, requireWrite: true),
       availableBytes: availableBytes,

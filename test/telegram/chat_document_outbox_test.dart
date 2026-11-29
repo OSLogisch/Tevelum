@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -10,19 +11,26 @@ import 'package:tevelum/adapters/telegram/telegram_document_outbox.dart';
 const _payload = [4, 9, 1, 2];
 const _chat = -7;
 const _topic = 8;
+final _jpeg = base64Decode(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDACgcHiMeGSgjISMtKygwPGRBPDc3PHtYXUlkkYCZlo'
+  '+AjIqgtObDoKrarYqMyP/L2u71////m8H////6/+b9//j/wAALCAAIAAwBAREA/8QAFQABAQ'
+  'AAAAAAAAAAAAAAAAAAAAT/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AJR//9k=',
+);
 
 final class _Source implements DocumentSource {
+  _Source({this.name = 'Beleg.pdf', this.payload = _payload});
+
   int _offset = 0;
+  final List<int> payload;
+  @override
+  final String name;
 
   @override
-  String get name => 'Beleg.pdf';
-
-  @override
-  int get size => _payload.length;
+  int get size => payload.length;
 
   @override
   Future<Uint8List> read(int maxBytes) async {
-    final bytes = _payload.skip(_offset).take(maxBytes).toList();
+    final bytes = payload.skip(_offset).take(maxBytes).toList();
     _offset += bytes.length;
     return Uint8List.fromList(bytes);
   }
@@ -64,6 +72,36 @@ final class _Client extends TdlibClient {
     },
   };
 
+  TdlibJson photo(File path, int id, {bool pending = true}) => {
+    '@type': 'message',
+    'chat_id': _chat,
+    'id': id,
+    'topic_id': {'@type': 'messageTopicForum', 'forum_topic_id': _topic},
+    'is_outgoing': true,
+    if (pending) 'sending_state': {'@type': 'messageSendingStatePending'},
+    'content': {
+      '@type': 'messagePhoto',
+      'is_secret': false,
+      'has_spoiler': false,
+      'photo': {
+        'sizes': [
+          {
+            'photo': {
+              'size': 25,
+              'local': {'path': '/different/thumbnail'},
+            },
+          },
+          {
+            'photo': {
+              'size': pending ? _jpeg.length : _jpeg.length + 40,
+              'local': {'path': path.path},
+            },
+          },
+        ],
+      },
+    },
+  };
+
   @override
   Future<TdlibJson> request(
     TdlibJson request, {
@@ -71,12 +109,14 @@ final class _Client extends TdlibClient {
   }) async {
     calls.add(request);
     final content = request['input_message_content'] as TdlibJson;
-    final document = content['document'] as TdlibJson;
-    final input = document['document'] as TdlibJson;
+    final isPhoto = content['@type'] == 'inputMessagePhoto';
+    final key = isPhoto ? 'photo' : 'document';
+    final attachment = content[key] as TdlibJson;
+    final input = attachment[key] as TdlibJson;
     final file = source = File(input['path'] as String);
-    expect(await file.readAsBytes(), _payload);
+    expect(await file.readAsBytes(), isPhoto ? _jpeg : _payload);
     if (ambiguous) throw TimeoutException('Simulated uncertain response');
-    return message(file, 73);
+    return isPhoto ? photo(file, 75) : message(file, 73);
   }
 }
 
@@ -84,13 +124,16 @@ Future<TelegramDocumentSendResult> _send(
   TelegramDocumentOutbox outbox, {
   bool Function()? active,
   Future<void> Function()? verify,
+  DocumentSource? source,
+  TelegramAttachmentKind kind = TelegramAttachmentKind.document,
 }) => outbox.send(
   chat: _chat,
   topic: _topic,
-  source: _Source(),
+  source: source ?? _Source(),
+  attachmentKind: kind,
   active: active ?? () => true,
   verifyTarget: verify ?? () async {},
-  availableBytes: () async => 16,
+  availableBytes: () async => 4096,
 );
 
 Future<void> _expectRemoved(File file) async {
@@ -102,6 +145,8 @@ Future<void> _expectRemoved(File file) async {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   late Directory profile;
   late _Client client;
   late TelegramDocumentOutbox outbox;
@@ -179,4 +224,57 @@ void main() {
     expect(client.calls, isEmpty);
     expect(await profile.list().toList(), isEmpty);
   });
+
+  test('invalid JPEG bytes never dispatch a photo message', () async {
+    await expectLater(
+      _send(
+        outbox,
+        kind: TelegramAttachmentKind.photo,
+        source: _Source(name: 'photo.jpg'),
+      ),
+      throwsFormatException,
+    );
+    expect(client.calls, isEmpty);
+    expect(await profile.list().toList(), isEmpty);
+  });
+
+  test(
+    'photo replay rebinds by variant path, then accepts resized success',
+    () async {
+      client.ambiguous = true;
+      expect(
+        await _send(
+          outbox,
+          kind: TelegramAttachmentKind.photo,
+          source: _Source(name: 'photo.jpg', payload: _jpeg),
+        ),
+        TelegramDocumentSendResult.uncertain,
+      );
+      final input = client.calls.single['input_message_content'] as TdlibJson;
+      expect(input['@type'], 'inputMessagePhoto');
+      expect(
+        input['photo'],
+        allOf(containsPair('width', 12), containsPair('height', 8)),
+      );
+      final source = client.source!;
+      final restored = _Client();
+      addTearDown(restored.events.close);
+      final restarted = TelegramDocumentOutbox(restored, profile);
+      await expectLater(
+        _send(restarted),
+        throwsA(isA<TelegramDocumentSendPending>()),
+      );
+      restored.events.add({
+        '@type': 'updateNewMessage',
+        'message': restored.photo(source, 120),
+      });
+      restored.events.add({
+        '@type': 'updateMessageSendSucceeded',
+        'old_message_id': 120,
+        'message': restored.photo(File('/resized'), 190, pending: false),
+      });
+      await _expectRemoved(source);
+      expect(restored.calls, isEmpty);
+    },
+  );
 }
