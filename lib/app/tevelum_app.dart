@@ -151,15 +151,66 @@ class _Workspace extends StatefulWidget {
   State<_Workspace> createState() => _WorkspaceState();
 }
 
-class _WorkspaceState extends State<_Workspace> {
+class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   var _section = _Section.files;
   var _hasVault = false;
+  var _observingPresence = false;
 
   @override
   void initState() {
     super.initState();
+    _observeIosPresence();
     unawaited(_refreshVault());
     unawaited(_startTelegram());
+  }
+
+  void _observeIosPresence() {
+    if (defaultTargetPlatform != TargetPlatform.iOS ||
+        widget.telegram?.liveApproved != true) {
+      return;
+    }
+    _observingPresence = true;
+    final binding = WidgetsBinding.instance;
+    binding.addObserver(this);
+    if (binding.lifecycleState case final state?) {
+      didChangeAppLifecycleState(state);
+    }
+  }
+
+  void _stopObservingPresence(TelegramWorkspace? workspace) {
+    if (!_observingPresence) return;
+    WidgetsBinding.instance.removeObserver(this);
+    _observingPresence = false;
+    workspace?.auth.setAppForeground(false);
+  }
+
+  @override
+  void didUpdateWidget(_Workspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.telegram, widget.telegram)) {
+      _stopObservingPresence(oldWidget.telegram);
+      _observeIosPresence();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = switch (state) {
+      AppLifecycleState.resumed => true,
+      AppLifecycleState.inactive => null,
+      AppLifecycleState.hidden ||
+      AppLifecycleState.paused ||
+      AppLifecycleState.detached => false,
+    };
+    if (_observingPresence && foreground != null) {
+      widget.telegram?.auth.setAppForeground(foreground);
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopObservingPresence(widget.telegram);
+    super.dispose();
   }
 
   Future<void> _startTelegram() async {
