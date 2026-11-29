@@ -223,3 +223,21 @@ Den Livepfad auf dem iPhone mit einem kontrollierten Konto prüfen
    Größe und SHA-256 mit dem Original vergleichen. Anschließend abmelden
    und prüfen, dass keine kontogebundenen Telegram-Ansichten vorausgefüllt
    bleiben.
+
+
+### Autorisierung mit offiziellen Test-DCs prüfen
+
+Der getrennte iOS-Testmodus nutzt die Telegram-Testserver. Er verwendet
+eigene lokale Telegram-Einstellungen und einen getrennten Tresor.
+Mit der nativen iOS-Toolchain aus diesem Dokument den Gerätebuild erstellen
+
+```sh
+flutter build ios --release --no-codesign --dart-define=TEVELUM_TELEGRAM_TEST_DC=true
+```
+
+Den Gerätebuild privat signieren und installieren. Die eigene App-API-ID
+und den API-Hash auf dem Gerät eingeben. Telegram veröffentlicht reservierte
+Testnummern und die dazugehörigen Codes für die Testserver. Nur synthetische
+Dateien verwenden. Die öffentlichen SideStore-Artefakte werden ohne diese
+Buildoption erstellt.
+[Telegram-Testautorisierung](https://core.telegram.org/api/auth#test-accounts)

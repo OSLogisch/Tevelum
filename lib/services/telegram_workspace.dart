@@ -16,6 +16,7 @@ import 'storage_transport.dart';
 final class TelegramWorkspace {
   TelegramWorkspace({
     required this.liveApproved,
+    this.useTestDc = false,
     DeviceSecretStore secrets = const NativeDeviceSecretStore(),
     TelegramSessionDirectories directories =
         const NativeTelegramSessionDirectories(),
@@ -27,6 +28,7 @@ final class TelegramWorkspace {
     );
     auth = TelegramAuthController(
       profiles: _profiles,
+      useTestDc: useTestDc,
       createClient: () {
         final client = (createClient ?? TdlibClient.native)();
         _client = client;
@@ -46,26 +48,35 @@ final class TelegramWorkspace {
     );
   }
 
-  static const _pointer = DeviceSecretId(
+  DeviceSecretId get _pointer => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
-    '00000000000000000000000000000000',
+    useTestDc
+        ? '11111111111111111111111111111111'
+        : '00000000000000000000000000000000',
   );
-  static const _groupPointer = DeviceSecretId(
+  DeviceSecretId get _groupPointer => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
-    'ffffffffffffffffffffffffffffffff',
+    useTestDc
+        ? '22222222222222222222222222222222'
+        : 'ffffffffffffffffffffffffffffffff',
   );
-  static const _backupPointer = DeviceSecretId(
+  DeviceSecretId get _backupPointer => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
-    'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    useTestDc
+        ? '33333333333333333333333333333333'
+        : 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
   );
-  static const _startupPreference = DeviceSecretId(
+  DeviceSecretId get _startupPreference => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
-    'dddddddddddddddddddddddddddddddd',
+    useTestDc
+        ? '44444444444444444444444444444444'
+        : 'dddddddddddddddddddddddddddddddd',
   );
   static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
 
   final DeviceSecretStore _secrets;
   final bool liveApproved;
+  final bool useTestDc;
   late final TelegramProfileStore _profiles;
   late final TelegramAuthController auth;
 
