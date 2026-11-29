@@ -288,23 +288,52 @@ final class TdlibTextChats {
     return readMessage(value, forumTopicId: topic?.id);
   }
 
-  Future<List<TelegramChatMessage>> history(int chatId) async {
+  Future<({List<TelegramChatMessage> messages, int? next})> history(
+    int chatId, {
+    int? before,
+  }) async {
+    if (before != null && (before <= 0 || before > 0x1fffffffffffff)) {
+      throw ArgumentError.value(before, 'before');
+    }
     await _verifyConversation(chatId);
     final topic = _topic;
     final response = await _request({
       '@type': topic == null ? 'getChatHistory' : 'getForumTopicHistory',
       'chat_id': chatId,
       if (topic != null) 'forum_topic_id': topic.id,
-      'from_message_id': 0,
+      'from_message_id': before ?? 0,
       'offset': 0,
       'limit': 40,
       if (topic == null) 'only_local': false,
     });
     if (topic != null) await _verifyConversation(chatId);
-    return (response['messages'] as List)
-        .map(decodeMessage)
-        .whereType<TelegramChatMessage>()
-        .toList();
+    final raw = response['messages'];
+    if (response['@type'] != 'messages' || raw is! List) {
+      throw StateError('Telegram did not return message history.');
+    }
+
+    final displayed = <int, TelegramChatMessage>{};
+    int? oldest;
+    for (final value in raw.whereType<TdlibJson>()) {
+      final id = value['id'];
+      final actualTopic = value['topic_id'];
+      if (value['chat_id'] != chatId ||
+          (topic == null
+              ? actualTopic != null
+              : !_matchesTopic(actualTopic, topic.id)) ||
+          id is! int ||
+          id <= 0 ||
+          id > 0x1fffffffffffff ||
+          (before != null && id >= before)) {
+        continue;
+      }
+
+      // Hidden or unsupported media also advances the native cursor. TDLib
+      // may return few results even when more messages remain.
+      if (oldest == null || id < oldest) oldest = id;
+      if (decodeMessage(value) case final message?) displayed[id] = message;
+    }
+    return (messages: displayed.values.toList(), next: oldest);
   }
 
   static TelegramChatMessage? readMessage(Object? value, {int? forumTopicId}) {
@@ -657,15 +686,47 @@ final class TdlibTextChats {
     });
   }
 
-  Future<void> markRead(int chatId, int messageId) async {
-    await _verifyTopicMessage(chatId, messageId);
-    await _request({
+  Future<Set<int>> markVisibleIncoming(
+    int chatId,
+    Iterable<int> messageIds, {
+    required bool Function(int id) isVisible,
+  }) async {
+    final candidates = messageIds
+        .where((id) => id > 0 && isVisible(id))
+        .toSet()
+        .take(32);
+    if (candidates.isEmpty) return const {};
+    await _verifyConversation(chatId);
+    final verified = await Future.wait(
+      candidates.where(isVisible).map((id) async {
+        try {
+          final message = await _request({
+            '@type': 'getMessage',
+            'chat_id': chatId,
+            'message_id': id,
+          });
+          return message['@type'] == 'message' &&
+                  message['chat_id'] == chatId &&
+                  message['is_outgoing'] == false &&
+                  decodeMessage(message)?.id == id
+              ? id
+              : null;
+        } on TdlibRequestError catch (error) {
+          if (error.code != 404) rethrow;
+          return null;
+        }
+      }),
+    );
+    final visible = verified.whereType<int>().where(isVisible).toList();
+    if (visible.isEmpty) return const {};
+    final response = await _request({
       '@type': 'viewMessages',
       'chat_id': chatId,
-      'message_ids': [messageId],
+      'message_ids': visible,
       'source': {'@type': 'messageSourceChatHistory'},
       'force_read': false,
     });
+    return response['@type'] == 'ok' ? visible.toSet() : const {};
   }
 
   Future<void> typing(int chatId, bool active) async {
