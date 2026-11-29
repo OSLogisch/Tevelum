@@ -400,6 +400,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ios = theme.platform == TargetPlatform.iOS;
     final catalog = _catalog;
     final parent = _parent;
     final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
@@ -438,9 +440,22 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           TextField(
             controller: _search,
             focusNode: _searchFocus,
-            decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search),
+            decoration: InputDecoration(
+              prefixIcon: const Icon(Icons.search),
               labelText: 'Dateien und Ordner suchen',
+              suffixIcon: ios && _search.text.isNotEmpty
+                  ? IconButton(
+                      tooltip: 'Suche leeren',
+                      icon: const Icon(Icons.cancel_rounded),
+                      onPressed: _busy
+                          ? null
+                          : () {
+                              _search.clear();
+                              _searchDebounce?.cancel();
+                              unawaited(_act(_load));
+                            },
+                    )
+                  : null,
             ),
             onChanged: (_) {
               _searchDebounce?.cancel();
@@ -470,6 +485,11 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                       ? 'Lokale Dateien'
                       : _folders.map((folder) => folder.name).join(' / '),
                   overflow: TextOverflow.ellipsis,
+                  style: ios
+                      ? theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        )
+                      : null,
                 ),
               ),
               PopupMenuButton<_CatalogSort>(
@@ -505,27 +525,65 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               ),
             ),
           if (_rows.isEmpty && !_busy)
-            const ListTile(title: Text('Keine Einträge')),
-          for (final item in sorted ? _rows.take(_visibleRows) : _rows)
-            if (item.kind == CatalogItemKind.folder)
-              _LocalFolderRow(
-                key: ValueKey((item.kind, item.id)),
-                name: item.name,
-                enabled: !_busy,
-                onOpen: () => _navigate(item),
-                onAction: (action) => _folderAction(item, action),
+            if (ios)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    children: [
+                      Icon(
+                        _search.text.trim().isEmpty
+                            ? Icons.folder_open_rounded
+                            : Icons.search_off_rounded,
+                        size: 32,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        _search.text.trim().isEmpty
+                            ? 'Keine Einträge'
+                            : 'Keine Suchergebnisse',
+                      ),
+                    ],
+                  ),
+                ),
               )
             else
-              ListTile(
-                key: ValueKey((item.kind, item.id)),
-                leading: const Icon(Icons.insert_drive_file_outlined),
-                title: Text(item.name),
-                trailing: IconButton(
-                  tooltip: 'Dateidetails',
-                  onPressed: _busy ? null : () => _showDetails(item),
-                  icon: const Icon(Icons.info_outline),
-                ),
+              const ListTile(title: Text('Keine Einträge')),
+          if (_rows.isNotEmpty)
+            Material(
+              color: ios ? theme.colorScheme.surface : Colors.transparent,
+              borderRadius: ios ? BorderRadius.circular(16) : null,
+              clipBehavior: ios ? Clip.antiAlias : Clip.none,
+              child: Column(
+                children: [
+                  for (final item in sorted ? _rows.take(_visibleRows) : _rows)
+                    if (item.kind == CatalogItemKind.folder)
+                      _LocalFolderRow(
+                        key: ValueKey((item.kind, item.id)),
+                        name: item.name,
+                        enabled: !_busy,
+                        onOpen: () => _navigate(item),
+                        onAction: (action) => _folderAction(item, action),
+                      )
+                    else
+                      ListTile(
+                        key: ValueKey((item.kind, item.id)),
+                        leading: Icon(
+                          Icons.description_outlined,
+                          color: ios ? theme.colorScheme.primary : null,
+                        ),
+                        title: Text(item.name),
+                        onTap: ios && !_busy ? () => _showDetails(item) : null,
+                        trailing: IconButton(
+                          tooltip: 'Dateidetails',
+                          onPressed: _busy ? null : () => _showDetails(item),
+                          icon: const Icon(Icons.info_outline),
+                        ),
+                      ),
+                ],
               ),
+            ),
           if (sorted ? _rows.length > _visibleRows : _hasMore)
             TextButton(
               onPressed: _busy || _loadedScope != _scope
@@ -634,7 +692,9 @@ class _LocalFolderRowState extends State<_LocalFolderRow> {
     child: GestureDetector(
       onSecondaryTapUp: widget.enabled ? _showContextMenu : null,
       child: ListTile(
-        leading: const Icon(Icons.folder_outlined),
+        leading: Theme.of(context).platform == TargetPlatform.iOS
+            ? Icon(Icons.folder_rounded, color: Theme.of(context).colorScheme.primary)
+            : const Icon(Icons.folder_outlined),
         title: Text(widget.name),
         focusNode: _rowFocus,
         onTap: widget.enabled ? widget.onOpen : null,

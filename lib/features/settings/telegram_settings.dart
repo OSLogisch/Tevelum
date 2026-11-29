@@ -123,6 +123,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
+    final isIOS = Theme.of(context).platform == TargetPlatform.iOS;
     if (workspace == null || !workspace.liveApproved) {
       return ListTile(
         leading: const Icon(Icons.link_off),
@@ -130,6 +131,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         subtitle: Text(
           workspace == null
               ? 'Kein Telegram-Profil eingerichtet'
+              : isIOS
+              ? 'Die Telegram-Anmeldung ist in dieser Version deaktiviert. '
+                    'Deinen Tresor kannst du offline verwenden.'
               : 'Telegram ist für diesen Build gesperrt.',
         ),
       );
@@ -142,6 +146,19 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         final state = snapshot.data ?? auth.state;
         final step = state.step;
         final problem = _problem(state.problem);
+        void submitLogin() {
+          if (_working) return;
+          _run(() {
+            final input = _input.text;
+            _input.clear();
+            return switch (step) {
+              TelegramAuthStep.phone => auth.submitPhone(input),
+              TelegramAuthStep.code => auth.submitCode(input),
+              _ => auth.submitPassword(input),
+            };
+          });
+        }
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -202,24 +219,29 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 obscureText: step != TelegramAuthStep.phone,
                 autocorrect: false,
                 enableSuggestions: false,
-                keyboardType: step == TelegramAuthStep.phone
-                    ? TextInputType.phone
-                    : TextInputType.text,
+                keyboardType: switch (step) {
+                  TelegramAuthStep.phone => TextInputType.phone,
+                  TelegramAuthStep.code when isIOS => TextInputType.number,
+                  _ => TextInputType.text,
+                },
+                autofillHints: isIOS
+                    ? switch (step) {
+                        TelegramAuthStep.phone => const [
+                          AutofillHints.telephoneNumber,
+                        ],
+                        TelegramAuthStep.code => const [
+                          AutofillHints.oneTimeCode,
+                        ],
+                        _ => null,
+                      }
+                    : null,
+                textInputAction: isIOS ? TextInputAction.go : null,
+                onSubmitted: isIOS ? (_) => submitLogin() : null,
                 decoration: InputDecoration(labelText: _label(state)),
               ),
               const SizedBox(height: 8),
               FilledButton(
-                onPressed: _working
-                    ? null
-                    : () => _run(() {
-                        final input = _input.text;
-                        _input.clear();
-                        return switch (step) {
-                          TelegramAuthStep.phone => auth.submitPhone(input),
-                          TelegramAuthStep.code => auth.submitCode(input),
-                          _ => auth.submitPassword(input),
-                        };
-                      }),
+                onPressed: _working ? null : submitLogin,
                 child: const Text('Weiter'),
               ),
             ] else if (step == TelegramAuthStep.extraVerification)
@@ -236,6 +258,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 ),
               )
             else ...[
+              if (isIOS) ...[
+                const Text(
+                  'Gib die API-ID und den API-Hash für Tevelum ein. '
+                  'Die Zugangsdaten werden auf diesem Gerät gespeichert.',
+                ),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 controller: _apiId,
                 keyboardType: TextInputType.number,
