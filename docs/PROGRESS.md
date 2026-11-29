@@ -64,14 +64,21 @@ Signierprobe mit Apple-Werkzeugen und der Start auf einem Gerät stehen aus.
 Für den aktuellen Entwicklungscommit `159542c` meldete die Abfrage der
 PR-Workflow-Läufe noch keinen Build.
 
+### Telegram-Livebetrieb
+
 Die [Telegram-Client-Bedingungen](https://core.telegram.org/api/terms)
-verlangen in Abschnitt 1.3 grundlegende Funktionen der Telegram-Apps auch
-im Drittanbieter-Client. Die vorgesehenen Tevelum-Abläufe beschränken sich
-auf die verschlüsselte Dateiablage in einer privaten Forengruppe. Die
-veröffentlichten Bedingungen geben dafür keine erkennbare Ausnahme. Die
-Live-Option bleibt für diesen Funktionsumfang deaktiviert, bis Telegram
-die Anwendbarkeit auf genau diesen Client schriftlich klärt oder eine
-qualifizierte Prüfung eine belastbare Entscheidung für den privaten
-Testbetrieb dokumentiert. Die Klärung muss insbesondere die fehlenden
-Messenger-Funktionen und nutzerbestätigte Dateitransfers im privaten Forum
-abdecken.
+verlangen in Abschnitt 1.3, dass grundlegende Telegram-Funktionen im
+Drittanbieter-Client funktionieren. Abschnitt 1.4 verlangt unter anderem
+die korrekte Behandlung von Lesestatus, Tippanzeige und selbstlöschenden
+Inhalten. Für Telegram-Kanäle gelten zusätzlich die Anforderungen zu
+offiziellen Werbenachrichten in Abschnitt 3.3. Abschnitt 2.1 verlangt eine
+eigene API-ID für die Anwendung.
+
+Die Bedingungen nennen keine generelle schriftliche Vorabfreigabe.
+Entscheidend ist der Funktionsumfang des Clients. Private Dateiablage und
+Textchats für Einzelgespräche und Gruppen ohne Forum decken den
+Grundumfang noch nicht ab. Unter anderem fehlen der normale Umgang mit
+Medien und Anhängen sowie Unterhaltungen in Forenthemen. Der öffentliche iOS-Build
+behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
+Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
+eigenem Testkonto vor einer öffentlichen Aktivierung.

@@ -405,6 +405,13 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final catalog = _catalog;
     final parent = _parent;
     final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
+    final folder = _folders.lastOrNull;
+    final breadcrumbs = [
+      'Lokale Dateien',
+      ..._folders
+          .take(_folders.isEmpty ? 0 : _folders.length - 1)
+          .map((folder) => folder.name),
+    ].join(' / ');
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -414,29 +421,16 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             child: Semantics(liveRegion: true, child: Text(problem)),
           ),
         if (_busy) const LinearProgressIndicator(),
-        if (catalog == null) ...[
-          ListTile(
-            leading: const Icon(Icons.lock_outline),
-            title: const Text('Lokaler Tresor'),
-            subtitle: const Text('Gesperrt'),
-            onTap: _busy ? null : _unlock,
-            trailing: IconButton(
-              tooltip: 'Tresorpasswort ändern',
-              icon: const Icon(Icons.password),
-              onPressed: _busy ? null : _changePassword,
-            ),
-          ),
-          LocalFileActions(vault: widget.vault),
-        ] else ...[
+        if (catalog == null) _vaultLockTile(context, ios),
+        if (catalog != null && !ios)
           TextButton(
             onPressed: _busy ? null : _changePassword,
             child: const Text('Tresorpasswort ändern'),
           ),
-          LocalFileActions(
-            vault: widget.vault,
-            onEncrypted: (manifest) => _register(manifest, parent),
-          ),
-          const Divider(),
+        if (ios && catalog == null) const SizedBox(height: 16),
+        _fileActions(ios, parent),
+        if (catalog != null) ...[
+          if (ios) const SizedBox(height: 20) else const Divider(),
           TextField(
             controller: _search,
             focusNode: _searchFocus,
@@ -477,20 +471,36 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 IconButton(
                   tooltip: 'Eine Ebene nach oben',
                   onPressed: _busy ? null : () => _navigate(),
-                  icon: const Icon(Icons.arrow_upward),
+                  icon: Icon(ios ? Icons.chevron_left : Icons.arrow_upward),
                 ),
               Expanded(
-                child: Text(
-                  _folders.isEmpty
-                      ? 'Lokale Dateien'
-                      : _folders.map((folder) => folder.name).join(' / '),
-                  overflow: TextOverflow.ellipsis,
-                  style: ios
-                      ? theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        )
-                      : null,
-                ),
+                child: ios
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (folder != null)
+                            Text(
+                              breadcrumbs,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          Text(
+                            folder?.name ?? 'Lokale Dateien',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        _folders.isEmpty
+                            ? 'Lokale Dateien'
+                            : _folders.map((folder) => folder.name).join(' / '),
+                        overflow: TextOverflow.ellipsis,
+                      ),
               ),
               PopupMenuButton<_CatalogSort>(
                 tooltip: 'Sortieren: ${_sort.label}',
@@ -512,6 +522,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 onPressed: _busy ? null : () => _edit(),
                 icon: const Icon(Icons.create_new_folder_outlined),
               ),
+              if (ios) _vaultMenu(),
             ],
           ),
           if (_sortOverflow)
@@ -557,7 +568,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               clipBehavior: ios ? Clip.antiAlias : Clip.none,
               child: Column(
                 children: [
-                  for (final item in sorted ? _rows.take(_visibleRows) : _rows)
+                  for (final (index, item)
+                      in (sorted ? _rows.take(_visibleRows) : _rows)
+                          .indexed) ...[
+                    if (ios && index > 0) const Divider(height: 1, indent: 56),
                     if (item.kind == CatalogItemKind.folder)
                       _LocalFolderRow(
                         key: ValueKey((item.kind, item.id)),
@@ -570,17 +584,25 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                       ListTile(
                         key: ValueKey((item.kind, item.id)),
                         leading: Icon(
-                          Icons.description_outlined,
+                          ios
+                              ? Icons.description_outlined
+                              : Icons.insert_drive_file_outlined,
                           color: ios ? theme.colorScheme.primary : null,
                         ),
                         title: Text(item.name),
+                        subtitle: ios && item.size != null
+                            ? Text(_fileSize(context, item.size!))
+                            : null,
                         onTap: ios && !_busy ? () => _showDetails(item) : null,
                         trailing: IconButton(
                           tooltip: 'Dateidetails',
                           onPressed: _busy ? null : () => _showDetails(item),
-                          icon: const Icon(Icons.info_outline),
+                          icon: Icon(
+                            ios ? Icons.chevron_right : Icons.info_outline,
+                          ),
                         ),
                       ),
+                  ],
                 ],
               ),
             ),
@@ -611,6 +633,92 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       },
       child: Focus(autofocus: true, skipTraversal: true, child: content),
     );
+  }
+
+  Widget _vaultLockTile(BuildContext context, bool ios) {
+    if (!ios) {
+      return ListTile(
+        leading: const Icon(Icons.lock_outline),
+        title: const Text('Lokaler Tresor'),
+        subtitle: const Text('Gesperrt'),
+        onTap: _busy ? null : _unlock,
+        trailing: IconButton(
+          tooltip: 'Tresorpasswort ändern',
+          icon: const Icon(Icons.password),
+          onPressed: _busy ? null : _changePassword,
+        ),
+      );
+    }
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.lock_rounded, color: theme.colorScheme.primary),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Lokaler Tresor',
+                    style: theme.textTheme.titleMedium,
+                  ),
+                ),
+                _vaultMenu(),
+              ],
+            ),
+            const SizedBox(height: 8),
+            FilledButton(
+              onPressed: _busy ? null : _unlock,
+              child: const Text('Tresor entsperren'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  PopupMenuButton<String> _vaultMenu() => PopupMenuButton<String>(
+    tooltip: 'Tresoroptionen',
+    enabled: !_busy,
+    onSelected: (_) => _changePassword(),
+    itemBuilder: (_) => const [
+      PopupMenuItem(value: 'password', child: Text('Tresorpasswort ändern')),
+    ],
+  );
+
+  Widget _fileActions(bool ios, String? parent) {
+    final actions = LocalFileActions(
+      key: const ValueKey('local-archive-actions'),
+      vault: widget.vault,
+      onEncrypted: _catalog == null
+          ? null
+          : (manifest) => _register(manifest, parent),
+    );
+    return ios
+        ? Card(
+            key: actions.key,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: actions,
+            ),
+          )
+        : actions;
+  }
+
+  static String _fileSize(BuildContext context, int bytes) {
+    final format = MaterialLocalizations.of(context).formatDecimal;
+    const kib = 1024;
+    const mib = kib * 1024;
+    const gib = mib * 1024;
+    return switch (bytes) {
+      >= gib => '${format((bytes / gib).round())} GiB',
+      >= mib => '${format((bytes / mib).round())} MiB',
+      >= kib => '${format((bytes / kib).round())} KiB',
+      _ => '${format(bytes)} Bytes',
+    };
   }
 }
 

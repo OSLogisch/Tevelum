@@ -6,6 +6,7 @@ import '../adapters/platform/device_secret_store.dart';
 import '../adapters/platform/native_telegram_storage.dart';
 import '../adapters/telegram/tdlib_client.dart';
 import '../adapters/telegram/tdlib_storage_transport.dart';
+import '../adapters/telegram/tdlib_text_chats.dart';
 import '../adapters/telegram/telegram_auth_controller.dart';
 import '../adapters/telegram/telegram_profile_store.dart';
 import 'storage_transport.dart';
@@ -60,6 +61,24 @@ final class TelegramWorkspace {
   late final TelegramAuthController auth;
 
   TdlibClient? _client;
+
+  TdlibTextChats? get textChats {
+    final client = _client;
+    final authorization = auth.readyAuthorization;
+    if (!liveApproved ||
+        !auth.state.onlineReady ||
+        client == null ||
+        authorization == null) {
+      return null;
+    }
+    return TdlibTextChats(
+      client,
+      isReady: () =>
+          identical(client, _client) &&
+          identical(auth.readyAuthorization, authorization) &&
+          auth.state.onlineReady,
+    );
+  }
 
   StorageTransport? get storage {
     final client = _client;
