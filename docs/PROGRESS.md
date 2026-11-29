@@ -80,8 +80,11 @@ Textnachrichten in Einzelchats, regulären Gruppen und gewöhnlichen
 Forenthemen lesen und senden. Antworten, Änderungen eigener Texte,
 Löschen für sich selbst, Fotovorschau und gezielter Dokumentexport sind
 vorhanden. Die für verschlüsselte Dateiablage konfigurierte Gruppe bleibt
-der Dateiübersicht vorbehalten. Unter anderem fehlen noch der gewöhnliche
-Medienversand und der Live-Gerätenachweis. Der öffentliche iOS-Build
+der Dateiübersicht vorbehalten. Gewöhnliche Dokumente können nach
+Bestätigung aus der iOS-Dateiauswahl gesendet werden. Ein ausstehender
+Versand behält seine Quelldatei über einen Neustart und wird von Tevelum
+nicht erneut ausgelöst. Foto- und Video-Versand sowie der Live-Gerätenachweis
+stehen noch aus. Der öffentliche iOS-Build
 behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
 Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
 eigenem Testkonto vor einer öffentlichen Aktivierung.

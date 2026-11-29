@@ -9,6 +9,7 @@ import '../../adapters/platform/document_sources.dart';
 import '../../adapters/telegram/tdlib_client.dart';
 import '../../adapters/telegram/tdlib_text_chats.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
+import '../../adapters/telegram/telegram_document_outbox.dart';
 import '../../services/telegram_restore_export_stage.dart';
 import '../../services/telegram_workspace.dart';
 
@@ -272,6 +273,7 @@ class _ConversationState extends State<_Conversation> {
   bool _sending = false;
   bool _historyFailed = false;
   String? _error;
+  String? _documentStatus;
 
   int get _chatId => widget.chat.id;
   bool get _readOnly => widget.topic?.closed == true;
@@ -483,6 +485,80 @@ class _ConversationState extends State<_Conversation> {
     } finally {
       _lastTyping = null;
       unawaited(_signalTyping(false));
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _pickDocument() async {
+    if (_sending || _readOnly) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+      _documentStatus = null;
+    });
+    const picker = NativeDocumentSources();
+    List<DocumentSource> sources = const [];
+    try {
+      sources = await picker.pick(multiple: false);
+      if (!mounted || sources.length != 1) return;
+      final source = sources.single;
+      final confirm = await showCupertinoDialog<bool>(
+        context: context,
+        builder: (dialog) => CupertinoAlertDialog(
+          title: const Text('Datei an Telegram senden?'),
+          content: Text(
+            source.name,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('Abbrechen'),
+            ),
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Senden'),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true || !mounted) return;
+      final result = await widget.service.sendDocument(
+        _chatId,
+        source,
+        isActive: () => mounted,
+        availableBytes: picker.availableCacheBytes,
+      );
+      if (mounted) {
+        setState(() {
+          _documentStatus = switch (result) {
+            TelegramDocumentSendResult.pending =>
+              'Datei an Telegram übergeben.',
+            TelegramDocumentSendResult.delivered => 'Datei gesendet.',
+            TelegramDocumentSendResult.uncertain =>
+              'Telegram hat den Versand noch nicht bestätigt. Prüfe den Chat.',
+          };
+        });
+      }
+    } on TelegramDocumentSendPending {
+      if (mounted) {
+        setState(() {
+          _error = 'Der Status eines früheren Dateiversands ist noch offen.';
+        });
+      }
+    } on Object {
+      if (mounted) {
+        setState(() => _error = 'Die Datei konnte nicht gesendet werden.');
+      }
+    } finally {
+      for (final source in sources) {
+        try {
+          await source.close();
+        } on Object {
+          // The provider may already have invalidated its selection.
+        }
+      }
       if (mounted) setState(() => _sending = false);
     }
   }
@@ -923,6 +999,8 @@ class _ConversationState extends State<_Conversation> {
                 ),
               if (_error case final error?)
                 Semantics(liveRegion: true, child: Text(error)),
+              if (_documentStatus case final status?)
+                Semantics(liveRegion: true, child: Text(status)),
               if (_readOnly)
                 const Padding(
                   padding: EdgeInsets.all(16),
@@ -950,6 +1028,14 @@ class _ConversationState extends State<_Conversation> {
                   padding: const EdgeInsets.fromLTRB(16, 4, 12, 10),
                   child: Row(
                     children: [
+                      if (widget.service.canSendDocuments)
+                        IconButton(
+                          tooltip: 'Datei auswählen',
+                          onPressed: _sending || _replyTo != null
+                              ? null
+                              : _pickDocument,
+                          icon: const Icon(CupertinoIcons.paperclip),
+                        ),
                       Expanded(
                         child: TextField(
                           controller: _draft,

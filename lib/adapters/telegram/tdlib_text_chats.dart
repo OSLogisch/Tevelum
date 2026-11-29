@@ -3,7 +3,9 @@ import 'dart:typed_data';
 
 import 'package:tvl_core/tvl_core.dart';
 
+import '../platform/document_sources.dart';
 import 'tdlib_client.dart';
+import 'telegram_document_outbox.dart';
 
 typedef TelegramTextChat = ({
   int id,
@@ -45,11 +47,13 @@ final class TdlibTextChats {
     required bool Function() isReady,
     required Directory mediaCache,
     Future<bool> Function(int)? mayUseForum,
+    TelegramDocumentOutbox? documentOutbox,
   }) : this._(
          client,
          isReady: isReady,
          mediaCache: mediaCache,
          mayUseForum: mayUseForum,
+         documentOutbox: documentOutbox,
        );
 
   TdlibTextChats._(
@@ -57,10 +61,12 @@ final class TdlibTextChats {
     required bool Function() isReady,
     required Directory mediaCache,
     required Future<bool> Function(int)? mayUseForum,
+    required TelegramDocumentOutbox? documentOutbox,
     TelegramChatTopic? topic,
   }) : _isReady = isReady,
        _mediaCache = mediaCache,
        _mayUseForum = mayUseForum,
+       _documentOutbox = documentOutbox,
        _topic = topic;
 
   static const maxPhotoSide = 1600;
@@ -70,6 +76,9 @@ final class TdlibTextChats {
   final bool Function() _isReady;
   final Future<bool> Function(int)? _mayUseForum;
   final TelegramChatTopic? _topic;
+  final TelegramDocumentOutbox? _documentOutbox;
+
+  bool get canSendDocuments => _documentOutbox != null;
   int? _pendingMediaFile;
 
   Stream<TdlibJson> get updates => _client.updates.where((update) {
@@ -179,6 +188,9 @@ final class TdlibTextChats {
       '@type': 'getForumTopics',
       'chat_id': chatId,
       'query': '',
+      'icon_custom_emoji_id': '0',
+      'exclude_open': false,
+      'exclude_closed': false,
       'offset_date': 0,
       'offset_message_id': 0,
       'offset_forum_topic_id': 0,
@@ -199,6 +211,7 @@ final class TdlibTextChats {
     isReady: _isReady,
     mediaCache: _mediaCache,
     mayUseForum: _mayUseForum,
+    documentOutbox: _documentOutbox,
     topic: topic,
   );
 
@@ -245,10 +258,12 @@ final class TdlibTextChats {
         : null;
   }
 
-  Future<void> _verifyTopic(int chatId, {bool requireWrite = false}) async {
-    if (_topic != null &&
-        await _conversationChat(chatId, requireWrite: requireWrite) == null) {
-      throw StateError('The forum topic is not available for this action.');
+  Future<void> _verifyConversation(
+    int chatId, {
+    bool requireWrite = false,
+  }) async {
+    if (await _conversationChat(chatId, requireWrite: requireWrite) == null) {
+      throw StateError('The conversation is not available for this action.');
     }
   }
 
@@ -274,7 +289,7 @@ final class TdlibTextChats {
   }
 
   Future<List<TelegramChatMessage>> history(int chatId) async {
-    await _verifyTopic(chatId);
+    await _verifyConversation(chatId);
     final topic = _topic;
     final response = await _request({
       '@type': topic == null ? 'getChatHistory' : 'getForumTopicHistory',
@@ -285,7 +300,7 @@ final class TdlibTextChats {
       'limit': 40,
       if (topic == null) 'only_local': false,
     });
-    await _verifyTopic(chatId);
+    if (topic != null) await _verifyConversation(chatId);
     return (response['messages'] as List)
         .map(decodeMessage)
         .whereType<TelegramChatMessage>()
@@ -622,7 +637,7 @@ final class TdlibTextChats {
   Future<void> _verifyTopicMessage(int chatId, int messageId) async {
     final topic = _topic;
     if (topic == null) return;
-    await _verifyTopic(chatId);
+    await _verifyConversation(chatId);
     final message = await _request({
       '@type': 'getMessage',
       'chat_id': chatId,
@@ -654,7 +669,7 @@ final class TdlibTextChats {
   }
 
   Future<void> typing(int chatId, bool active) async {
-    await _verifyTopic(chatId, requireWrite: active);
+    if (_topic != null) await _verifyConversation(chatId, requireWrite: active);
     await _request({
       '@type': 'sendChatAction',
       'chat_id': chatId,
@@ -706,7 +721,7 @@ final class TdlibTextChats {
   }
 
   Future<void> send(int chatId, String text, {int? replyTo}) async {
-    await _verifyTopic(chatId, requireWrite: true);
+    await _verifyConversation(chatId, requireWrite: true);
     if (replyTo != null) {
       await _verifyMessageAction(chatId, replyTo, 'can_be_replied');
     }
@@ -721,6 +736,33 @@ final class TdlibTextChats {
         },
       'input_message_content': _inputText(text),
     });
+  }
+
+  Future<TelegramDocumentSendResult> sendDocument(
+    int chatId,
+    DocumentSource source, {
+    required bool Function() isActive,
+    required Future<int> Function() availableBytes,
+  }) async {
+    final outbox = _documentOutbox;
+    if (outbox == null || !_isReady()) {
+      throw StateError('This session does not support document sending.');
+    }
+    final name = source.name.toLowerCase();
+    if (name.endsWith('.tvlf') ||
+        name.endsWith('.tvlm') ||
+        name.endsWith('.tvlb')) {
+      throw StateError('Use the encrypted storage workspace for TVL files.');
+    }
+    await _verifyConversation(chatId, requireWrite: true);
+    return outbox.send(
+      chat: chatId,
+      topic: _topic?.id,
+      source: source,
+      active: () => _isReady() && isActive(),
+      verifyTarget: () => _verifyConversation(chatId, requireWrite: true),
+      availableBytes: availableBytes,
+    );
   }
 
   Future<TelegramChatMessage> editText(

@@ -79,6 +79,7 @@ final class TelegramAuthController {
     required this.systemLanguageCode,
     required this.deviceModel,
     required this.appVersion,
+    this.onSessionClient,
     DateTime Function()? now,
   }) : _profiles = profiles,
        _createClient = createClient,
@@ -90,6 +91,8 @@ final class TelegramAuthController {
   final String systemLanguageCode;
   final String deviceModel;
   final String appVersion;
+  final void Function(TdlibClient client, String filesDirectory)?
+  onSessionClient;
   final _states = StreamController<TelegramAuthState>.broadcast();
   var _state = const TelegramAuthState(TelegramAuthStep.offline);
   _AuthRun? _run;
@@ -148,6 +151,7 @@ final class TelegramAuthController {
       if (run.stopping) return;
       final client = _createClient();
       run.client = client;
+      onSessionClient?.call(client, session.filesDirectory);
       run.updates = client.updates.listen((event) => _update(run, event));
       run.authorization = client.authorizationStates.listen(
         (event) => _authorization(run, event),

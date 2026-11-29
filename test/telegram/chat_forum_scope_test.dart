@@ -113,7 +113,18 @@ void main() {
   test('the selected storage forum never lists messaging topics', () async {
     allowForum = false;
     await expectLater(chats.forumTopics(_chat), throwsStateError);
-    expect(client.requests.any((r) => r['@type'] == 'getForumTopics'), isFalse);
+    await expectLater(chats.history(_chat), throwsStateError);
+    await expectLater(chats.send(_chat, 'Hallo'), throwsStateError);
+    expect(
+      client.requests.any(
+        (r) => [
+          'getForumTopics',
+          'getChatHistory',
+          'sendMessage',
+        ].contains(r['@type']),
+      ),
+      isFalse,
+    );
   });
 
   test(

@@ -8,6 +8,7 @@ import '../adapters/telegram/tdlib_client.dart';
 import '../adapters/telegram/tdlib_storage_transport.dart';
 import '../adapters/telegram/tdlib_text_chats.dart';
 import '../adapters/telegram/telegram_auth_controller.dart';
+import '../adapters/telegram/telegram_document_outbox.dart';
 import '../adapters/telegram/telegram_profile_store.dart';
 import 'storage_transport.dart';
 
@@ -31,6 +32,14 @@ final class TelegramWorkspace {
         _client = client;
         return client;
       },
+      onSessionClient: Platform.isIOS
+          ? (client, files) {
+              _documentOutbox = TelegramDocumentOutbox(
+                client,
+                Directory(files),
+              );
+            }
+          : null,
       systemLanguageCode: 'de',
       deviceModel: 'Tevelum',
       appVersion: '0.1.0',
@@ -61,6 +70,7 @@ final class TelegramWorkspace {
   late final TelegramAuthController auth;
 
   TdlibClient? _client;
+  TelegramDocumentOutbox? _documentOutbox;
 
   TdlibTextChats? get textChats {
     final client = _client;
@@ -76,6 +86,7 @@ final class TelegramWorkspace {
     return TdlibTextChats(
       client,
       mediaCache: Directory(files),
+      documentOutbox: _documentOutbox,
       mayUseForum: (chatId) async {
         final group = await readGroup();
         return identical(auth.readyAuthorization, authorization) &&
