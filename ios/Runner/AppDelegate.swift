@@ -34,6 +34,11 @@ private enum StorageFailure: String, Error {
   case accessDenied, unavailable, unlockCancelled, sessionInUse
 }
 
+private struct KeychainFailure: Error {
+  let kind: StorageFailure
+  let status: OSStatus
+}
+
 private final class PrivateStorage {
   private let queue = DispatchQueue(label: "app.tevelum.private-storage")
   private let manager = FileManager.default
@@ -44,6 +49,8 @@ private final class PrivateStorage {
       let response: Any?
       do {
         response = try self.perform(call)
+      } catch let failure as KeychainFailure {
+        response = FlutterError(code: failure.kind.rawValue, message: nil, details: Int(failure.status))
       } catch let failure as StorageFailure {
         response = FlutterError(code: failure.rawValue, message: nil, details: nil)
       } catch {
@@ -246,11 +253,11 @@ private final class PrivateStorage {
     case errSecSuccess:
       return
     case errSecUserCanceled:
-      throw StorageFailure.unlockCancelled
+      throw KeychainFailure(kind: .unlockCancelled, status: status)
     case errSecInteractionNotAllowed, errSecAuthFailed, errSecDecode:
-      throw StorageFailure.accessDenied
+      throw KeychainFailure(kind: .accessDenied, status: status)
     default:
-      throw StorageFailure.unavailable
+      throw KeychainFailure(kind: .unavailable, status: status)
     }
   }
 

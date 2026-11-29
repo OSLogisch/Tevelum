@@ -4,6 +4,7 @@ import 'dart:convert';
 import '../platform/device_secret_store.dart';
 import 'tdlib_client.dart';
 import 'telegram_profile_store.dart';
+import 'telegram_connection_diagnostics.dart';
 
 enum TelegramAuthStep {
   offline,
@@ -36,6 +37,8 @@ enum TelegramAuthProblem {
   timeout,
   logoutPending,
   requestFailed,
+  nativeTdlib,
+  parametersRejected,
 }
 
 enum TelegramCodeDelivery { telegram, sms, call, fragment, firebase, other }
@@ -80,6 +83,7 @@ final class TelegramAuthController {
     required this.deviceModel,
     required this.appVersion,
     this.useTestDc = false,
+    this.diagnostics,
     this.onSessionClient,
     DateTime Function()? now,
   }) : _profiles = profiles,
@@ -93,6 +97,7 @@ final class TelegramAuthController {
   final String deviceModel;
   final String appVersion;
   final bool useTestDc;
+  final TelegramConnectionDiagnostics? diagnostics;
   final void Function(TdlibClient client, String filesDirectory)?
   onSessionClient;
   final _states = StreamController<TelegramAuthState>.broadcast();
@@ -195,10 +200,14 @@ final class TelegramAuthController {
           return;
         }
       }
-      final session = await _profiles.openSession(run.profileId);
+      final session = await _profiles.openSession(
+        run.profileId,
+        onStage: diagnostics?.step,
+      );
       run.session = session;
       run.pendingLogout = session.pendingLogout;
       if (run.stopping) return;
+      diagnostics?.step(TelegramSetupStage.openFfi);
       final client = _createClient();
       run.client = client;
       onSessionClient?.call(client, session.filesDirectory);
@@ -219,6 +228,7 @@ final class TelegramAuthController {
       );
       await client.start();
     } on TelegramProfileException catch (error) {
+      diagnostics?.fail(error);
       _publish(
         TelegramAuthStep.failed,
         problem: switch (error.code) {
@@ -229,16 +239,20 @@ final class TelegramAuthController {
         },
       );
     } on DeviceSecretStoreException catch (error) {
+      diagnostics?.fail(error);
       _publish(
         TelegramAuthStep.failed,
         problem: error.code == DeviceSecretStoreError.unlockCancelled
             ? TelegramAuthProblem.unlockCancelled
             : TelegramAuthProblem.secretStore,
       );
-    } on Exception {
+    } on Object catch (error) {
+      diagnostics?.fail(error);
       _publish(
         TelegramAuthStep.failed,
-        problem: TelegramAuthProblem.requestFailed,
+        problem: error is TdlibUnavailable
+            ? TelegramAuthProblem.nativeTdlib
+            : TelegramAuthProblem.requestFailed,
       );
     } finally {
       if (state.step == TelegramAuthStep.failed ||
@@ -331,6 +345,7 @@ final class TelegramAuthController {
           unawaited(_setParameters(run));
         }
       case TdlibAuthStep.phoneNumber:
+        diagnostics?.step(TelegramSetupStage.waitForPhone);
         if (run.pendingLogout) {
           _publish(
             TelegramAuthStep.failed,
@@ -386,6 +401,7 @@ final class TelegramAuthController {
     await run.opened.future;
     if (run.stopping) return;
     final session = run.session!;
+    diagnostics?.step(TelegramSetupStage.setTdlibParameters);
     try {
       await run.client!.request({
         '@type': 'setTdlibParameters',
@@ -404,12 +420,20 @@ final class TelegramAuthController {
         'application_version': appVersion,
       });
     } on TdlibRequestError catch (error) {
+      diagnostics?.fail(error);
       if (!run.stopping) {
         unawaited(
-          _shutdown(run, TelegramAuthStep.failed, problem: _failure(error)),
+          _shutdown(
+            run,
+            TelegramAuthStep.failed,
+            problem: error.authProblem == null
+                ? TelegramAuthProblem.parametersRejected
+                : _failure(error),
+          ),
         );
       }
-    } on Exception catch (error) {
+    } on Object catch (error) {
+      diagnostics?.fail(error);
       if (!run.stopping) {
         unawaited(
           _shutdown(run, TelegramAuthStep.failed, problem: _failure(error)),

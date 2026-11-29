@@ -10,6 +10,7 @@ import '../adapters/telegram/tdlib_text_chats.dart';
 import '../adapters/telegram/telegram_auth_controller.dart';
 import '../adapters/telegram/telegram_document_outbox.dart';
 import '../adapters/telegram/telegram_profile_store.dart';
+import '../adapters/telegram/telegram_connection_diagnostics.dart';
 import 'storage_transport.dart';
 
 /// Connects the account settings to one local Telegram profile.
@@ -29,6 +30,7 @@ final class TelegramWorkspace {
     auth = TelegramAuthController(
       profiles: _profiles,
       useTestDc: useTestDc,
+      diagnostics: diagnostics,
       createClient: () {
         final client = (createClient ?? TdlibClient.native)();
         _client = client;
@@ -75,6 +77,12 @@ final class TelegramWorkspace {
   static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
 
   final DeviceSecretStore _secrets;
+  final diagnostics = TelegramConnectionDiagnostics();
+  String connectionReport() => diagnostics.report(
+    testDc: useTestDc,
+    authorization: auth.state.step.name,
+  );
+
   final bool liveApproved;
   final bool useTestDc;
   late final TelegramProfileStore _profiles;
@@ -361,13 +369,21 @@ final class TelegramWorkspace {
 
   Future<void> start({bool offline = false, bool onlyAutoOpen = false}) async {
     if (!liveApproved || offline) return;
-    final id = await _selected();
-    if (id == null) return;
-    final profile = await _profiles.getProfile(id);
-    if (profile == null) return;
-    if (onlyAutoOpen && !(await _autoOpenOverride(id) ?? profile.autoOpen))
-      return;
-    await auth.start(id);
+    diagnostics.begin();
+    try {
+      diagnostics.step(TelegramSetupStage.readProfilePointer);
+      final id = await _selected();
+      if (id == null) return;
+      diagnostics.step(TelegramSetupStage.readProfile);
+      final profile = await _profiles.getProfile(id);
+      if (profile == null) return;
+      if (onlyAutoOpen && !(await _autoOpenOverride(id) ?? profile.autoOpen))
+        return;
+      await auth.start(id);
+    } on Object catch (error) {
+      diagnostics.fail(error);
+      rethrow;
+    }
   }
 
   Future<void> configure({
@@ -376,32 +392,48 @@ final class TelegramWorkspace {
     required bool autoOpen,
   }) async {
     if (!liveApproved) return;
-    var id = await _selected();
-    if (id == null) {
-      do {
-        id = _profiles.newProfileId();
-      } while (id == _pointer.scope ||
-          id == _groupPointer.scope ||
-          id == _backupPointer.scope ||
-          id == _startupPreference.scope);
-      final raw = Uint8List.fromList(ascii.encode(id));
-      try {
-        await _secrets.write(
-          _pointer,
-          raw,
-          access: DeviceSecretAccess.deviceBound,
+    diagnostics.begin();
+    diagnostics.step(TelegramSetupStage.validateCredentials);
+    final hash = apiHash.trim();
+    try {
+      if (!TelegramProfileStore.validConfiguration(apiId, hash)) {
+        throw const TelegramProfileException(
+          TelegramProfileError.invalidConfiguration,
         );
-      } finally {
-        raw.fillRange(0, raw.length, 0);
       }
+      diagnostics.step(TelegramSetupStage.readProfilePointer);
+      var id = await _selected();
+      if (id == null) {
+        do {
+          id = _profiles.newProfileId();
+        } while (id == _pointer.scope ||
+            id == _groupPointer.scope ||
+            id == _backupPointer.scope ||
+            id == _startupPreference.scope);
+        final raw = Uint8List.fromList(ascii.encode(id));
+        try {
+          diagnostics.step(TelegramSetupStage.saveProfilePointer);
+          await _secrets.write(
+            _pointer,
+            raw,
+            access: DeviceSecretAccess.deviceBound,
+          );
+        } finally {
+          raw.fillRange(0, raw.length, 0);
+        }
+      }
+      await _profiles.configure(
+        id,
+        apiId: apiId,
+        apiHash: hash,
+        onStage: diagnostics.step,
+        autoOpen: autoOpen,
+      );
+      await auth.start(id);
+    } on Object catch (error) {
+      diagnostics.fail(error);
+      rethrow;
     }
-    await _profiles.configure(
-      id,
-      apiId: apiId,
-      apiHash: apiHash,
-      autoOpen: autoOpen,
-    );
-    await auth.start(id);
   }
 
   Future<void> removeLocalSession({bool forgetConfiguration = false}) async {

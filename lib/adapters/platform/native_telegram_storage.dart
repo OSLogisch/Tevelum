@@ -56,16 +56,14 @@ final class NativeDeviceSecretStore implements DeviceSecretStore {
     try {
       return await _channel.invokeMethod<T>(method, arguments);
     } on MissingPluginException {
-      throw const DeviceSecretStoreException(
-        DeviceSecretStoreError.unavailable,
-      );
+      throw _nativeFailure(method, DeviceSecretStoreError.unavailable);
     } on PlatformException catch (error) {
       final code = switch (error.code) {
         'unlockCancelled' => DeviceSecretStoreError.unlockCancelled,
         'accessDenied' => DeviceSecretStoreError.accessDenied,
         _ => DeviceSecretStoreError.unavailable,
       };
-      throw DeviceSecretStoreException(code);
+      throw _nativeFailure(method, code, error.details);
     }
   }
 }
@@ -133,7 +131,7 @@ Future<T?> _invokeDirectory<T>(
   try {
     return await _channel.invokeMethod<T>(method, arguments);
   } on MissingPluginException {
-    throw const DeviceSecretStoreException(DeviceSecretStoreError.unavailable);
+    throw _nativeFailure(method, DeviceSecretStoreError.unavailable);
   } on PlatformException catch (error) {
     if (error.code == 'sessionInUse') {
       throw const TelegramProfileException(TelegramProfileError.sessionInUse);
@@ -141,6 +139,19 @@ Future<T?> _invokeDirectory<T>(
     final code = error.code == 'accessDenied'
         ? DeviceSecretStoreError.accessDenied
         : DeviceSecretStoreError.unavailable;
-    throw DeviceSecretStoreException(code);
+    throw _nativeFailure(method, code, error.details);
   }
 }
+
+DeviceSecretStoreException _nativeFailure(
+  String method,
+  DeviceSecretStoreError code, [
+  Object? details,
+]) => DeviceSecretStoreException(
+  code,
+  operation: DeviceSecretOperation.values.byName(method),
+  nativeStatus:
+      details is int && details >= -2147483648 && details <= 2147483647
+      ? details
+      : null,
+);

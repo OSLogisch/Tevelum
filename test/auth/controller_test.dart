@@ -271,6 +271,49 @@ void main() {
     },
   );
 
+  test(
+    'credential validation precedes Keychain and trims pasted API hashes',
+    () async {
+      final secrets = _Secrets();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        useTestDc: true,
+        secrets: secrets,
+        directories: _Directories(),
+        createClient: () => TdlibClient(() => _Wire()),
+      );
+      addTearDown(workspace.auth.dispose);
+      await expectLater(
+        workspace.configure(
+          apiId: 3,
+          apiHash: 'malformed-sensitive-input',
+          autoOpen: false,
+        ),
+        throwsA(isA<TelegramProfileException>()),
+      );
+      expect(secrets.records, isEmpty);
+      expect(
+        workspace.connectionReport(),
+        contains('validateCredentials failed: invalidConfiguration'),
+      );
+      expect(
+        workspace.connectionReport(),
+        isNot(contains('malformed-sensitive-input')),
+      );
+      const hash = '1234567890abcdef1234567890abcdef';
+      await workspace.configure(
+        apiId: 1234567,
+        apiHash: ' $hash\n',
+        autoOpen: false,
+      );
+      expect(await workspace.hasProfile(), isTrue);
+      expect(workspace.connectionReport(), contains('openFfi'));
+      expect(workspace.connectionReport(), isNot(contains(hash)));
+      expect(workspace.connectionReport(), isNot(contains('1234567')));
+      expect(workspace.connectionReport(), isNot(contains('/sandbox')));
+    },
+  );
+
   List<bool> presence(_Wire wire) => [
     for (final request in wire.requests)
       if (request['@type'] == 'setOption' && request['name'] == 'online')

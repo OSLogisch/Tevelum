@@ -32,8 +32,28 @@ final class DeviceSecretId {
 
 enum DeviceSecretStoreError { unlockCancelled, unavailable, accessDenied }
 
+enum DeviceSecretOperation {
+  secretRead,
+  secretWrite,
+  secretDelete,
+  sessionAcquire,
+  sessionHasData,
+  sessionPrepare,
+  sessionRemove,
+  sessionRelease,
+  backupDirectory,
+  restoreScratchDirectory,
+}
+
 final class DeviceSecretStoreException implements Exception {
-  const DeviceSecretStoreException(this.code);
+  const DeviceSecretStoreException(
+    this.code, {
+    this.operation,
+    this.nativeStatus,
+  });
+
+  final DeviceSecretOperation? operation;
+  final int? nativeStatus;
 
   final DeviceSecretStoreError code;
 

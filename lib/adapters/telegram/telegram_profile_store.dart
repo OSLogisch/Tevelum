@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import '../platform/device_secret_store.dart';
+import 'telegram_connection_diagnostics.dart';
 
 enum TelegramProfileError {
   invalidProfileId,
@@ -123,16 +124,19 @@ final class TelegramProfileStore {
     required int apiId,
     required String apiHash,
     bool autoOpen = false,
+    void Function(TelegramSetupStage)? onStage,
   }) async {
     _validateId(profileId);
-    if (!_validConfiguration(apiId, apiHash)) {
+    if (!validConfiguration(apiId, apiHash)) {
       throw const TelegramProfileException(
         TelegramProfileError.invalidConfiguration,
       );
     }
     final config = TelegramApiConfiguration._(apiId, apiHash.toLowerCase());
+    onStage?.call(TelegramSetupStage.acquireSession);
     final lease = await _directories.acquire(profileId);
     try {
+      onStage?.call(TelegramSetupStage.readProfile);
       final current = await _readRecord(profileId);
       if (current?.cleanupPending ?? false) {
         throw const TelegramProfileException(
@@ -160,6 +164,7 @@ final class TelegramProfileStore {
         autoOpen,
         current?.state ?? _SessionState.unprovisioned,
       );
+      onStage?.call(TelegramSetupStage.saveProfile);
       await _writeRecord(profileId, record);
       return record.profile(profileId);
     } finally {
@@ -174,11 +179,16 @@ final class TelegramProfileStore {
 
   /// Borrows the prepared TDLib parameters until [TelegramSession.close].
   /// The caller holds the lease throughout TDLib's lifetime, including close.
-  Future<TelegramSession> openSession(String profileId) async {
+  Future<TelegramSession> openSession(
+    String profileId, {
+    void Function(TelegramSetupStage)? onStage,
+  }) async {
     _validateId(profileId);
+    onStage?.call(TelegramSetupStage.acquireSession);
     final lease = await _directories.acquire(profileId);
     Uint8List? key;
     try {
+      onStage?.call(TelegramSetupStage.readProfile);
       var record = await _readRecord(profileId);
       if (record == null) {
         throw const TelegramProfileException(
@@ -191,6 +201,7 @@ final class TelegramProfileStore {
         );
       }
       final keyId = _databaseKeyId(profileId);
+      onStage?.call(TelegramSetupStage.readDatabaseKey);
       key = await _secrets.read(keyId);
       if (key == null) {
         if (record.state != _SessionState.unprovisioned ||
@@ -201,6 +212,7 @@ final class TelegramProfileStore {
         }
         final generated = _randomBytes(32);
         try {
+          onStage?.call(TelegramSetupStage.saveDatabaseKey);
           await _secrets.write(keyId, generated, access: _access);
           key = await _secrets.read(keyId);
           if (key == null) {
@@ -228,8 +240,10 @@ final class TelegramProfileStore {
           record.autoOpen,
           _SessionState.provisioned,
         );
+        onStage?.call(TelegramSetupStage.saveProfile);
         await _writeRecord(profileId, record);
       }
+      onStage?.call(TelegramSetupStage.prepareSessionDirectories);
       await lease.prepare();
       return TelegramSession._(this, profileId, lease, record, key);
     } catch (_) {
@@ -300,7 +314,7 @@ final class TelegramProfileStore {
         'apiHash': final String apiHash,
         'autoOpen': final bool autoOpen,
         'session': final String session,
-      } when _validConfiguration(apiId, apiHash)) {
+      } when validConfiguration(apiId, apiHash)) {
         return _ProfileRecord(
           TelegramApiConfiguration._(apiId, apiHash),
           autoOpen,
@@ -334,7 +348,7 @@ final class TelegramProfileStore {
     }
   }
 
-  static bool _validConfiguration(int apiId, String apiHash) =>
+  static bool validConfiguration(int apiId, String apiHash) =>
       apiId > 0 &&
       apiId <= 0x7fffffff &&
       apiHash.length == 32 &&
