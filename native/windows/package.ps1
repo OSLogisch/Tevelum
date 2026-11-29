@@ -6,6 +6,41 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Assert-X64Pe([string] $Path) {
+    $reader = [System.IO.BinaryReader]::new(
+        [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
+    )
+    try {
+        $stream = $reader.BaseStream
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) {
+            throw "Expected an x64 PE image: $Path"
+        }
+        $stream.Position = 0x3c
+        $offset = [long]($reader.ReadUInt32())
+        if ($offset -lt 64 -or $offset -gt $stream.Length - 26) {
+            throw "Expected an x64 PE image: $Path"
+        }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "Expected an x64 PE image: $Path"
+        }
+        $stream.Position = $offset + 24
+        if ($reader.ReadUInt16() -ne 0x20b) {
+            throw "Expected an x64 PE image: $Path"
+        }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Assert-NonEmptyFile([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or
+        (Get-Item -LiteralPath $Path).Length -lt 1) {
+        throw "Missing or empty release file: $Path"
+    }
+}
+
 $flutterRevision = 'db50e20168db8fee486b9abf32fc912de3bc5b6a'
 $sdk = (Resolve-Path -LiteralPath $FlutterSdk).Path
 $revision = git -C $sdk rev-parse HEAD
@@ -16,10 +51,14 @@ $flutter = Join-Path $sdk 'bin/flutter.bat'
 
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
-    $native = 'build/native/windows-x64/bin'
+    $native = 'build/native/windows-x64'
+    $licenses = 'tdlib.txt', 'libsodium.txt', 'zstd.txt', 'sqlite3.txt', 'openssl.txt', 'zlib.txt'
+    foreach ($file in $licenses) {
+        Assert-NonEmptyFile "$native/licenses/$file"
+    }
     $nativeHashes = @{}
     foreach ($file in 'tdjson.dll', 'libsodium.dll', 'zstd.dll', 'sqlite3.dll') {
-        $nativeHashes[$file] = (Get-FileHash -LiteralPath "$native/$file" -Algorithm SHA256).Hash
+        $nativeHashes[$file] = (Get-FileHash -LiteralPath "$native/bin/$file" -Algorithm SHA256).Hash
     }
 
     $lockfile = (Get-FileHash -LiteralPath pubspec.lock -Algorithm SHA256).Hash
@@ -33,23 +72,32 @@ try {
     }
 
     $bundle = 'build/windows/x64/runner/Release'
+    foreach ($file in 'tevelum.exe', 'flutter_windows.dll', 'file_selector_windows_plugin.dll',
+        'data/app.so', 'data/icudtl.dat', 'data/flutter_assets/AssetManifest.bin',
+        'data/flutter_assets/NOTICES.Z') {
+        Assert-NonEmptyFile "$bundle/$file"
+    }
+    Assert-X64Pe "$bundle/tevelum.exe"
+    Get-ChildItem -LiteralPath $bundle -Filter '*.dll' -File -Recurse | ForEach-Object {
+        Assert-X64Pe $_.FullName
+    }
     foreach ($file in $nativeHashes.Keys) {
         if ((Get-FileHash -LiteralPath "$bundle/$file" -Algorithm SHA256).Hash -ne $nativeHashes[$file]) {
             throw "Native bundle hash mismatch: $file"
         }
     }
-    if (-not (Test-Path -LiteralPath "$bundle/tevelum.exe" -PathType Leaf)) {
-        throw 'Tevelum executable missing'
-    }
-
     $buildDir = (Resolve-Path -LiteralPath build).Path
     $package = 'tevelum-windows-x64.zip'
     $tempDir = New-Item -ItemType Directory -Path (Join-Path $buildDir ([guid]::NewGuid().ToString()))
     try {
         $tempZip = Join-Path $tempDir.FullName $package
-        [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            (Resolve-Path -LiteralPath $bundle).Path, $tempZip
-        )
+        $contents = Join-Path $tempDir.FullName 'contents'
+        Copy-Item -LiteralPath $bundle -Destination $contents -Recurse
+        $licenseDestination = New-Item -ItemType Directory -Path (Join-Path $contents 'licenses/native') -Force
+        foreach ($file in $licenses) {
+            Copy-Item -LiteralPath "$native/licenses/$file" -Destination $licenseDestination.FullName
+        }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($contents, $tempZip)
         $hash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
         Set-Content -LiteralPath "$tempZip.sha256" -Value "$hash  $package" -Encoding ascii
         Move-Item -LiteralPath $tempZip -Destination (Join-Path $buildDir $package) -Force

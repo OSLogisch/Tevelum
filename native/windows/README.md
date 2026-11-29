@@ -66,7 +66,17 @@ Das Paketrezept verwendet Flutter 3.41.6 am oben geprüften Commit. Es erzwingt
 zuerst `pubspec.lock`, erzeugt beim normalen Release-Build die Plugin-Registrierung
 für den Release-Modus und prüft anschließend den Hash der Lockdatei. Vor dem
 Packen vergleicht es die SHA-256-Werte der vier DLLs im Release-Ordner mit denen
-unter `build/native/windows-x64/bin`.
+unter `build/native/windows-x64/bin`. Es prüft Flutter-Engine, Datei-Picker,
+AOT-Daten und die erforderlichen Flutter-Assets auf Vollständigkeit. EXE und
+DLLs müssen x64-PE-Dateien sein. Die sechs nativen Lizenztexte kommen in den
+ZIP-Ordner `licenses/native`.
+
+Mit PowerShell 7 lässt sich die Paketprüfung auch unter Linux anhand
+synthetischer Buildausgaben ausführen.
+
+```bash
+python3 -m unittest discover -s native/windows -p test_package.py -v
+```
 
 Das Ergebnis liegt unter `build/tevelum-windows-x64.zip` mit der SHA-256-Datei
 `build/tevelum-windows-x64.zip.sha256`. Für die Geräteabnahme das ZIP vollständig
