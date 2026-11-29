@@ -123,7 +123,13 @@ jobs:
           package=build/tevelum-ios-arm64-unsigned
           native=build/native/ios-arm64
           mkdir -p "$package"
-          python3 native/ios/build.py --package-unsigned-ipa build/ios/iphoneos/Runner.app \
+          staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
+          trap 'rm -rf "$staging"' EXIT
+          ditto build/ios/iphoneos/Runner.app "$staging/Runner.app"
+          # Flutter and plugins may ship signed frameworks in a no-codesign app.
+          # SideStore will sign the bundle and all embedded frameworks together.
+          find "$staging/Runner.app" -type d -name _CodeSignature -prune -exec rm -r {} +
+          python3 native/ios/build.py --package-unsigned-ipa "$staging/Runner.app" \
             --ipa-output "$package/Tevelum.ipa"
           python3 native/ios/build.py --verify-unsigned-ipa "$package/Tevelum.ipa"
           cp "$native/toolchain.json" "$package/"
