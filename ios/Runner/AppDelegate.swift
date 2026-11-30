@@ -65,7 +65,8 @@ private final class PrivateStorage {
     switch call.method {
     case "secretRead":
       let id = try recordID(arguments)
-      return try readSecret(id).map { FlutterStandardTypedData(bytes: $0) }
+      guard let data = try readSecret(id) else { return nil }
+      return FlutterStandardTypedData(bytes: data)
     case "secretWrite":
       let id = try recordID(arguments)
       let presence = requiresUserPresence(id)
