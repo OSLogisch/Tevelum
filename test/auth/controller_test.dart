@@ -746,26 +746,23 @@ void main() {
         isEmpty,
       );
 
-      wire.auth('WaitPhoneNumber');
-      await Future<void>.delayed(Duration.zero);
-      expect(workspace.auth.state.problem, TelegramAuthProblem.sessionRevoked);
-      await identify();
-      final before = wire.requests.length;
-      await expectLater(first.listGroups(), unavailable);
-      expect(wire.requests, hasLength(before));
-      expect(connectivity, [true, false, true, false]);
-
-      final current = workspace.storage!;
-      allowList();
-      await current.listGroups();
+      wire.replies['getChats'] = {
+        '@type': 'error',
+        'code': 401,
+        'message': 'AUTH_KEY_DUPLICATED',
+      };
       final failed = workspace.auth.states.firstWhere(
         (state) => state.step == TelegramAuthStep.failed,
       );
-      await wire.finish();
+      await expectLater(first.listGroups(), throwsException);
       expect(
         (await failed.timeout(const Duration(seconds: 2))).problem,
         TelegramAuthProblem.sessionRevoked,
       );
+      final before = wire.requests.length;
+      await expectLater(first.listGroups(), unavailable);
+      expect(wire.requests, hasLength(before));
+      expect(connectivity, [true, false, true, false]);
       expect(workspace.storage, isNull);
       expect(
         fixture.secrets.records.keys.any(
@@ -968,11 +965,40 @@ void main() {
       expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
       expect(wire.requests.last['@type'], 'close');
       await auth.start(fixture.profileId);
-      expect(fixture.wires, hasLength(2));
+      await fixture.until(TelegramAuthStep.failed);
+      expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
+      expect(fixture.wires, hasLength(1));
     },
   );
 
-  test('ignores account evidence from a superseded authorization', () async {
+  test('a restarted controller cannot reopen a revoked profile', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+    wire.auth('Ready');
+    await fixture.until(TelegramAuthStep.ready);
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.failed);
+
+    var starts = 0;
+    final restarted = TelegramAuthController(
+      profiles: fixture.profiles,
+      createClient: () {
+        starts++;
+        return TdlibClient(() => _Wire());
+      },
+      systemLanguageCode: 'de',
+      deviceModel: 'Synthetic fixture',
+      appVersion: '0.0.0',
+    );
+    addTearDown(restarted.dispose);
+    await restarted.start(fixture.profileId, onlyAutoOpen: true);
+    expect(restarted.state.problem, TelegramAuthProblem.sessionRevoked);
+    expect(starts, 0);
+    expect(wire.requests.map((r) => r['@type']), isNot(contains('logOut')));
+  });
+
+  test('a late account reply cannot restore a revoked session', () async {
     await auth.start(fixture.profileId);
     final wire = fixture.wire..deferred.add('getMe');
     wire.connection('Ready');
@@ -981,23 +1007,11 @@ void main() {
     final previous = wire.requests.singleWhere((r) => r['@type'] == 'getMe');
 
     wire.auth('WaitPhoneNumber');
-    await fixture.until(TelegramAuthStep.phone);
-    expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
-    expect(auth.state.onlineReady, isFalse);
-    wire.auth('Ready');
-    await Future<void>.delayed(Duration.zero);
-    final current = wire.requests.last;
-    expect(current['@type'], 'getMe');
-    expect(current['@extra'], isNot(previous['@extra']));
-
     wire.respond(previous, {'@type': 'user', 'id': 42});
-    await Future<void>.delayed(Duration.zero);
-    expect(auth.state.onlineReady, isFalse);
+    await fixture.until(TelegramAuthStep.failed);
+    expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
     expect(auth.state.accountId, isNull);
-    wire.respond(current, {'@type': 'user', 'id': 43});
-    await fixture.until(TelegramAuthStep.ready);
-    expect(auth.state.accountId, 43);
-    expect(auth.state.onlineReady, isTrue);
+    expect(wire.requests.where((r) => r['@type'] == 'getMe'), hasLength(1));
   });
 
   test(

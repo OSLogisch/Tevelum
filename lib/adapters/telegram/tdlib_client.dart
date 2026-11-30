@@ -116,7 +116,8 @@ class TdlibRequestError implements Exception {
       (_, _, 'PHONE_CODE_INVALID') => TdlibAuthProblem.invalidCode,
       (_, _, 'PHONE_CODE_EXPIRED') => TdlibAuthProblem.expiredCode,
       (_, _, 'PASSWORD_HASH_INVALID') => TdlibAuthProblem.invalidPassword,
-      (_, _, 'SESSION_REVOKED' || 'AUTH_KEY_UNREGISTERED') =>
+      (_, 401 | 406, 'SESSION_REVOKED' || 'AUTH_KEY_UNREGISTERED' ||
+          'AUTH_KEY_DUPLICATED' || 'AUTH_KEY_INVALID' || 'SESSION_EXPIRED') =>
         TdlibAuthProblem.sessionRevoked,
       _ => null,
     };
@@ -180,6 +181,10 @@ class TdlibClient {
 
   final TdlibWire Function() _openWire;
   final _updates = StreamController<TdlibJson>.broadcast();
+  final _revocations = StreamController<void>.broadcast();
+  bool _revoked = false;
+  Stream<void> get sessionRevocations => _revocations.stream;
+
   final _auth = StreamController<TdlibAuthState>.broadcast();
   final _closed = Completer<bool>();
   final _pending =
@@ -229,7 +234,8 @@ class TdlibClient {
     TdlibJson request, {
     Duration timeout = const Duration(seconds: 30),
   }) {
-    if (!_started ||
+    if (_revoked ||
+        !_started ||
         _closing ||
         _closed.isCompleted ||
         _isEnding(_authStep) ||
@@ -315,15 +321,21 @@ class TdlibClient {
     if (message.containsKey('@extra')) {
       final id = message['@extra'];
       final pending = id is int ? _pending.remove(id) : null;
-      if (pending != null) {
-        pending.timeout.cancel();
-        if (type == 'error') {
-          pending.reply.completeError(
-            TdlibRequestError._fromJson(message, pending.requestType),
-          );
-        } else {
-          pending.reply.complete(Map<String, Object?>.unmodifiable(message));
+      pending?.timeout.cancel();
+      if (type == 'error' && id is int && id > 0 && id <= _requestId) {
+        // A server revocation still matters after the local request timed out.
+        final error = TdlibRequestError._fromJson(
+          message,
+          pending?.requestType ?? '',
+        );
+        if (!_revoked && error.authProblem == TdlibAuthProblem.sessionRevoked) {
+          _revoked = true;
+          _revocations.add(null);
+          _rejectPending();
         }
+        pending?.reply.completeError(error);
+      } else if (pending != null) {
+        pending.reply.complete(Map<String, Object?>.unmodifiable(message));
       }
       return;
     }
@@ -356,6 +368,7 @@ class TdlibClient {
     _rejectPending();
     unawaited(_updates.close());
     unawaited(_auth.close());
+    unawaited(_revocations.close());
     _closed.complete(graceful);
   }
 }

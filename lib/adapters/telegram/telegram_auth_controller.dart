@@ -105,6 +105,7 @@ final class TelegramAuthController {
   _AuthRun? _run;
   bool _disposed = false;
   bool? _appForeground;
+  final _revokedProfiles = <String>{};
 
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
@@ -184,6 +185,10 @@ final class TelegramAuthController {
       }
       return current.opened.future;
     }
+    if (_revokedProfiles.contains(profileId)) {
+      _publish(TelegramAuthStep.failed, problem: TelegramAuthProblem.sessionRevoked);
+      return Future<void>.value();
+    }
     final run = _AuthRun(profileId);
     _run = run;
     _publish(TelegramAuthStep.opening);
@@ -211,6 +216,7 @@ final class TelegramAuthController {
       final client = _createClient();
       run.client = client;
       onSessionClient?.call(client, session.filesDirectory);
+      run.revocations = client.sessionRevocations.listen((_) => _revoke(run));
       run.updates = client.updates.listen((event) => _update(run, event));
       run.authorization = client.authorizationStates.listen(
         (event) => _authorization(run, event),
@@ -235,6 +241,7 @@ final class TelegramAuthController {
           TelegramProfileError.missingDatabaseKey =>
             TelegramAuthProblem.missingDatabaseKey,
           TelegramProfileError.sessionInUse => TelegramAuthProblem.profileInUse,
+          TelegramProfileError.sessionRevoked => TelegramAuthProblem.sessionRevoked,
           _ => TelegramAuthProblem.profileUnavailable,
         },
       );
@@ -302,16 +309,39 @@ final class TelegramAuthController {
     }
   }
 
+  void _revoke(_AuthRun run) {
+    if (_run != run || run.logoutConfirmed || run.revocation != null) return;
+    _revokedProfiles.add(run.profileId);
+    run.identification = null;
+    run.revocation = _persistRevocation(run);
+    unawaited(_shutdown(run, TelegramAuthStep.failed,
+      problem: TelegramAuthProblem.sessionRevoked));
+  }
+
+  Future<void> _persistRevocation(_AuthRun run) async {
+    try {
+      await run.session!.markRevoked();
+    } on Exception catch (error) {
+      diagnostics?.fail(error);
+      run.revocationPersistenceFailed = true;
+    }
+  }
+
   void _authorization(_AuthRun run, TdlibAuthState value) {
     if (_run != run) return;
     final step = value.step;
+    final previousStep = run.tdlibStep;
+    run.tdlibStep = step;
+    if (step != previousStep) run.authGeneration++;
     if (step == TdlibAuthStep.closed) {
       final remove = run.sawLoggingOut && run.logoutSent;
       if (remove) run.logoutConfirmed = true;
+      if (!remove && !run.stopping && (run.authorized || run.sawLoggingOut)) {
+        _revoke(run);
+        return;
+      }
       final problem = run.pendingLogout && !remove
           ? TelegramAuthProblem.logoutPending
-          : (run.authorized || run.sawLoggingOut) && !run.stopping && !remove
-          ? TelegramAuthProblem.sessionRevoked
           : null;
       if (!run.stopping) {
         unawaited(
@@ -330,7 +360,15 @@ final class TelegramAuthController {
       run.sawLoggingOut = true;
     }
     if (run.stopping) return;
-    final previouslyAuthorized = run.authorized;
+    if ((step == TdlibAuthStep.loggingOut && !run.logoutSent) ||
+        (step != TdlibAuthStep.ready &&
+         step != TdlibAuthStep.parameters &&
+         step != TdlibAuthStep.closing &&
+         step != TdlibAuthStep.loggingOut &&
+         (run.authorized || run.session!.wasAuthorized))) {
+      _revoke(run);
+      return;
+    }
     if (step != TdlibAuthStep.ready &&
         step != TdlibAuthStep.loggingOut &&
         step != TdlibAuthStep.closing) {
@@ -350,11 +388,6 @@ final class TelegramAuthController {
           _publish(
             TelegramAuthStep.failed,
             problem: TelegramAuthProblem.logoutPending,
-          );
-        } else if (previouslyAuthorized) {
-          _publish(
-            TelegramAuthStep.phone,
-            problem: TelegramAuthProblem.sessionRevoked,
           );
         } else {
           _publish(TelegramAuthStep.phone);
@@ -447,6 +480,8 @@ final class TelegramAuthController {
     if (!_canIdentify(run, identification)) return;
     final onlineTransitions = run.onlineTransitions;
     try {
+      await run.session!.markAuthorized();
+      if (!_canIdentify(run, identification)) return;
       final me = await run.client!.request({'@type': 'getMe'});
       if (!_canIdentify(run, identification)) return;
       final id = me['id'];
@@ -462,7 +497,7 @@ final class TelegramAuthController {
       if (!_canIdentify(run, identification)) return;
       final problem = _failure(error);
       if (problem == TelegramAuthProblem.sessionRevoked) {
-        unawaited(_shutdown(run, TelegramAuthStep.failed, problem: problem));
+        _revoke(run);
         return;
       }
       run.identificationRetryPending =
@@ -560,6 +595,7 @@ final class TelegramAuthController {
       throw StateError('Telegram is not waiting for this input');
     }
     if (run.inputPending) throw StateError('Telegram input is already pending');
+    final generation = run.authGeneration;
     final code = state.code;
     final verification = state.verificationStatus;
     if (invalid != null) {
@@ -576,7 +612,9 @@ final class TelegramAuthController {
     try {
       await run.client!.request(request);
     } on Exception catch (error) {
-      if (!run.stopping && state.step == step) {
+      if (!run.stopping &&
+          state.step == step &&
+          run.authGeneration == generation) {
         _publish(
           step,
           problem: _failure(error),
@@ -672,6 +710,7 @@ final class TelegramAuthController {
       profileId,
       forgetConfiguration: forgetConfiguration,
     );
+    _revokedProfiles.remove(profileId);
   }
 
   Future<void> dispose() async {
@@ -687,7 +726,7 @@ final class TelegramAuthController {
   }) {
     final closing = run.closing;
     if (closing != null) return closing;
-    final presence = run.presenceMayBeOnline
+    final presence = run.presenceMayBeOnline && run.revocation == null
         ? _reportPresence(run, false)
         : null;
     run.stopping = true;
@@ -712,6 +751,14 @@ final class TelegramAuthController {
       return;
     }
     try {
+      await run.revocations?.cancel();
+      await run.revocation;
+      if (run.revocation != null) {
+        lastStep = TelegramAuthStep.failed;
+        problem = run.revocationPersistenceFailed
+            ? TelegramAuthProblem.secretStore
+            : TelegramAuthProblem.sessionRevoked;
+      }
       await run.updates?.cancel();
       await run.authorization?.cancel();
       if (run.logoutConfirmed) await run.session?.removeLocalSession();
@@ -733,9 +780,15 @@ final class TelegramAuthController {
     int? accountId,
     TdlibAuthStep? verificationStatus,
   }) {
+    final connection = _run?.connection ?? TelegramConnection.unknown;
+    if (step != _state.step ||
+        connection != _state.connection ||
+        problem != _state.problem) {
+      diagnostics?.authTransition(step.name, connection.name, problem?.name);
+    }
     _state = TelegramAuthState(
       step,
-      connection: _run?.connection ?? TelegramConnection.unknown,
+      connection: connection,
       problem: problem,
       code: code,
       accountId: accountId,
@@ -810,11 +863,16 @@ final class _AuthRun {
   TelegramSession? session;
   TdlibClient? client;
   StreamSubscription<TdlibJson>? updates;
+  StreamSubscription<void>? revocations;
+  Future<void>? revocation;
+  bool revocationPersistenceFailed = false;
   StreamSubscription<TdlibAuthState>? authorization;
   Future<void>? closing;
   Future<void>? persistingLogout;
   var connection = TelegramConnection.unknown;
   int onlineTransitions = 0;
+  TdlibAuthStep? tdlibStep;
+  int authGeneration = 0;
   bool stopping = false;
   bool parametersSent = false;
   ({String text, int minAge})? registrationTerms;
