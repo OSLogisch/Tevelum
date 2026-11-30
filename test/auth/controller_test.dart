@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
@@ -254,27 +255,26 @@ void main() {
     },
   );
 
-  testWidgets('a timed-out phone request blocks further auth input', (
-    tester,
-  ) async {
+  test('a timed-out phone request blocks further auth input', () async {
     await auth.start(fixture.profileId);
-    try {
-      final wire = fixture.wire;
-      wire.auth('WaitPhoneNumber');
-      await tester.pump();
-      wire.deferred.add('setAuthenticationPhoneNumber');
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    wire.deferred.add('setAuthenticationPhoneNumber');
+
+    final attempt = fakeAsync((clock) {
       final attempt = auth.submitPhone('+61400000000');
-      await tester.pump(const Duration(seconds: 31));
-      await attempt;
-      expect(auth.state.problem, TelegramAuthProblem.timeout);
-      await expectLater(auth.requestQrLogin(), throwsStateError);
-      expect(
-        wire.requests.map((r) => r['@type']),
-        unorderedEquals(['setTdlibParameters', 'setAuthenticationPhoneNumber']),
-      );
-    } finally {
-      await auth.close();
-    }
+      clock.elapse(const Duration(seconds: 31));
+      return attempt;
+    });
+    await attempt;
+
+    expect(auth.state.problem, TelegramAuthProblem.timeout);
+    await expectLater(auth.requestQrLogin(), throwsStateError);
+    expect(
+      wire.requests.map((r) => r['@type']),
+      unorderedEquals(['setTdlibParameters', 'setAuthenticationPhoneNumber']),
+    );
   });
 
   test('malformed QR updates cannot be displayed', () async {
