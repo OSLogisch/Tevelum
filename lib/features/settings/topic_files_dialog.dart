@@ -56,6 +56,8 @@ Future<void> showTopicFiles(
   ),
 );
 
+enum _RemoteFileAction { rename, copy, move, delete }
+
 class _TopicFilesDialog extends StatefulWidget {
   const _TopicFilesDialog({
     required this.storage,
@@ -777,6 +779,83 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     });
   }
 
+  Future<void> _transferToFolder(
+    RemoteManifestRevision revision, {
+    required bool move,
+  }) async {
+    final vault = widget.vault;
+    if (vault == null || !_canUpload || _busy) return;
+    final destination = await showDialog<StorageTopic>(
+      context: context,
+      builder: (_) => _CloudDestination(
+        storage: widget.storage,
+        source: widget.topic.ref,
+        move: move,
+      ),
+    );
+    if (!mounted || destination == null) return;
+    await _run(() async {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null) return;
+      final free = _mobile
+          ? await const NativeDocumentSources().availableCacheBytes()
+          : windowsAvailableBytes(await vault.directory());
+      if (!mounted) return;
+      final fragmentBytes = min(
+        TvlArchive.defaultFragmentBytes,
+        free - revision.manifest.size - _cacheReserve,
+      );
+      if (fragmentBytes < 1024) throw const ProviderSpaceException();
+      final jobs = _restoreWorker(vault);
+      final verified = await jobs.restore(
+        password: password,
+        manifestRef: revision.document.ref,
+        isCancelled: () => !mounted,
+      );
+      try {
+        if (!mounted) return;
+        final result = await TelegramUploadJobs(vault, widget.storage).start(
+          password: password,
+          source: verified.files.single.path,
+          topic: destination.ref,
+          effectiveFragmentBytes: fragmentBytes,
+        );
+        if (!mounted) return;
+        if (result.status != UploadResult.done) {
+          setState(
+            () => _status =
+                'Übertragung unterbrochen. Die Quelldatei bleibt erhalten.',
+          );
+          return;
+        }
+        if (move) {
+          try {
+            await jobs.deleteManifest(
+              password: password,
+              revision: revision,
+              confirmed: true,
+              isCancelled: () => !mounted,
+            );
+          } on StorageTransportException {
+            if (mounted) {
+              setState(
+                () => _status =
+                    'Kopie erstellt. Die Quelldatei konnte nicht entfernt werden.',
+              );
+            }
+            return;
+          }
+          if (!mounted) return;
+          setState(() => _recheckAll = true);
+          _scheduleRefresh();
+        }
+        setState(() => _status = move ? 'Datei verschoben.' : 'Datei kopiert.');
+      } finally {
+        await _discard(verified);
+      }
+    });
+  }
+
   Future<void> _export(VerifiedTelegramRestore verified) => _run(() async {
     _exporting = true;
     try {
@@ -874,15 +953,50 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 : '${revision.manifest.size} Bytes',
           ),
           onTap: _busy || !_online ? null : () => _restore(revision.document),
-          trailing: _canRestore
-              ? PopupMenuButton<bool>(
-                  enabled: !_busy && _online && !widget.topic.isClosed,
+          trailing: _canRestore && !widget.topic.isClosed
+              ? PopupMenuButton<_RemoteFileAction>(
+                  enabled: !_busy && _online,
                   tooltip: 'Dateiaktionen',
-                  onSelected: (remove) =>
-                      _changeManifest(revision, remove: remove),
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: false, child: Text('Umbenennen')),
-                    PopupMenuItem(value: true, child: Text('Löschen')),
+                  onSelected: (action) => switch (action) {
+                    _RemoteFileAction.rename => _changeManifest(
+                      revision,
+                      remove: false,
+                    ),
+                    _RemoteFileAction.delete => _changeManifest(
+                      revision,
+                      remove: true,
+                    ),
+                    _RemoteFileAction.copy => _transferToFolder(
+                      revision,
+                      move: false,
+                    ),
+                    _RemoteFileAction.move => _transferToFolder(
+                      revision,
+                      move: true,
+                    ),
+                  },
+                  itemBuilder: (_) => [
+                    if (!widget.topic.isClosed)
+                      const PopupMenuItem(
+                        value: _RemoteFileAction.rename,
+                        child: Text('Umbenennen'),
+                      ),
+                    if (_canUpload && widget.folderView) ...[
+                      const PopupMenuItem(
+                        value: _RemoteFileAction.copy,
+                        child: Text('Kopieren'),
+                      ),
+                      if (row.status != RemoteManifestStatus.conflict)
+                        const PopupMenuItem(
+                          value: _RemoteFileAction.move,
+                          child: Text('Verschieben'),
+                        ),
+                    ],
+                    if (!widget.topic.isClosed)
+                      const PopupMenuItem(
+                        value: _RemoteFileAction.delete,
+                        child: Text('Löschen'),
+                      ),
                   ],
                 )
               : null,
@@ -1180,4 +1294,110 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             ),
     );
   }
+}
+
+class _CloudDestination extends StatefulWidget {
+  const _CloudDestination({
+    required this.storage,
+    required this.source,
+    required this.move,
+  });
+
+  final StorageTransport storage;
+  final StorageTopicRef source;
+  final bool move;
+
+  @override
+  State<_CloudDestination> createState() => _CloudDestinationState();
+}
+
+class _CloudDestinationState extends State<_CloudDestination> {
+  final _topics = <StorageTopicRef, StorageTopic>{};
+  StorageTopicCursor? _cursor;
+  var _more = true;
+  var _busy = false;
+  var _failed = false;
+  StorageTopic? _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    try {
+      final page = await widget.storage.listTopics(
+        widget.source.scope,
+        cursor: _cursor,
+      );
+      if (!mounted) return;
+      setState(() {
+        for (final topic in page.items) {
+          if (topic.ref.scope == widget.source.scope &&
+              topic.ref != widget.source &&
+              !topic.isClosed &&
+              !topic.isHidden) {
+            _topics[topic.ref] = topic;
+          }
+        }
+        _more = page.next != null && page.next != _cursor;
+        _cursor = page.next;
+      });
+    } on StorageTransportException {
+      if (mounted) setState(() => _failed = true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: Text(widget.move ? 'Verschieben nach' : 'Kopieren nach'),
+    content: SizedBox(
+      width: 360,
+      child: Column(
+        children: [
+          if (_busy) const LinearProgressIndicator(),
+          if (_failed) const Text('Cloud-Ordner konnten nicht geladen werden.'),
+          if (!_busy && !_failed && !_more && _topics.isEmpty)
+            const Text('Keine weiteren Cloud-Ordner verfügbar.'),
+          for (final topic in _topics.values)
+            ListTile(
+              leading: const Icon(Icons.folder_outlined),
+              title: Text(topic.name),
+              trailing: _selected == topic
+                  ? const Icon(Icons.check_rounded)
+                  : null,
+              selected: _selected == topic,
+              onTap: () => setState(() => _selected = topic),
+            ),
+          if (_more || _failed)
+            TextButton(
+              onPressed: _busy ? null : _load,
+              child: Text(
+                _failed ? 'Erneut versuchen' : 'Weitere Ordner laden',
+              ),
+            ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: Navigator.of(context).pop,
+        child: const Text('Abbrechen'),
+      ),
+      FilledButton(
+        onPressed: _selected == null
+            ? null
+            : () => Navigator.pop(context, _selected),
+        child: Text(widget.move ? 'Verschieben' : 'Kopieren'),
+      ),
+    ],
+  );
 }
