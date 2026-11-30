@@ -90,3 +90,11 @@ noch aus. Der öffentliche iOS-Build
 behält den bestehenden Schutzschalter für Telegram-Livezugriff. Nach
 Umsetzung des Grundumfangs folgt die Prüfung auf einem iOS-Gerät mit
 eigenem Testkonto vor einer öffentlichen Aktivierung.
+
+### Tresorzugang
+
+Die entsperrte App-Sitzung verwendet den vorhandenen Tresorzugang für
+Dateioperationen. Gerätegebundene Schnellentsperrung mit App-PIN und
+Biometrie bleiben als separate Arbeit vorgemerkt. Für eine Freigabe sind
+ein nativer Nachweis des Zugriffsschutzes und Gerätetests für Sperre,
+Neustart und Wiederherstellung erforderlich.

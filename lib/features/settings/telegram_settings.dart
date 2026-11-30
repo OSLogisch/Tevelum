@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -30,6 +32,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   final _password = TextEditingController();
   String? _groupName;
   bool _showConfiguration = false;
+  StreamSubscription<(int?, bool)>? _connection;
   var _autoOpen = true;
   var _working = false;
   var _configured = false;
@@ -39,7 +42,25 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   @override
   void initState() {
     super.initState();
-    _refreshProfile();
+    _observeConnection();
+    unawaited(_refreshProfile());
+  }
+
+  @override
+  void didUpdateWidget(TelegramSettings oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.workspace, widget.workspace)) {
+      unawaited(_connection?.cancel());
+      _observeConnection();
+      unawaited(_refreshProfile());
+    }
+  }
+
+  void _observeConnection() {
+    _connection = widget.workspace?.auth.states
+        .map((state) => (state.accountId, state.onlineReady))
+        .distinct()
+        .listen((_) => unawaited(_refreshProfile()));
   }
 
   Future<void> _refreshProfile() async {
@@ -74,6 +95,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   @override
   void dispose() {
+    unawaited(_connection?.cancel());
     _apiId.dispose();
     _apiHash.dispose();
     _input.dispose();

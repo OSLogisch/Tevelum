@@ -399,7 +399,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _cursor = null;
         _finished = false;
       });
-      await _page();
+      if (widget.folderView) {
+        _scheduleRefresh();
+      } else {
+        await _page();
+      }
     }
     if (mounted)
       setState(
@@ -768,6 +772,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _finished = false;
           _status = status;
         });
+        _scheduleRefresh();
       }
     });
   }
@@ -819,11 +824,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   static bool _canPreview(VerifiedTelegramRestore result) =>
       result.files.length == 1 &&
       result.manifest.size <= 8 * 1024 * 1024 &&
-      const {
-        'image/png',
-        'image/jpeg',
-        'image/webp',
-      }.contains(result.manifest.mime);
+      (const {
+            'image/png',
+            'image/jpeg',
+            'image/webp',
+          }.contains(result.manifest.mime) ||
+          RegExp(
+            r'\.(png|jpe?g|webp)$',
+            caseSensitive: false,
+          ).hasMatch(result.manifest.name));
 
   static ImageProvider _previewImage(VerifiedTelegramRestore result) =>
       ResizeImage(FileImage(result.files.single), width: 900);
