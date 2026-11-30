@@ -258,19 +258,23 @@ void main() {
     tester,
   ) async {
     await auth.start(fixture.profileId);
-    final wire = fixture.wire;
-    wire.auth('WaitPhoneNumber');
-    await tester.pump();
-    wire.deferred.add('setAuthenticationPhoneNumber');
-    final attempt = auth.submitPhone('+61400000000');
-    await tester.pump(const Duration(seconds: 31));
-    await attempt;
-    expect(auth.state.problem, TelegramAuthProblem.timeout);
-    await expectLater(auth.requestQrLogin(), throwsStateError);
-    expect(
-      wire.requests.map((r) => r['@type']),
-      unorderedEquals(['setTdlibParameters', 'setAuthenticationPhoneNumber']),
-    );
+    try {
+      final wire = fixture.wire;
+      wire.auth('WaitPhoneNumber');
+      await tester.pump();
+      wire.deferred.add('setAuthenticationPhoneNumber');
+      final attempt = auth.submitPhone('+61400000000');
+      await tester.pump(const Duration(seconds: 31));
+      await attempt;
+      expect(auth.state.problem, TelegramAuthProblem.timeout);
+      await expectLater(auth.requestQrLogin(), throwsStateError);
+      expect(
+        wire.requests.map((r) => r['@type']),
+        unorderedEquals(['setTdlibParameters', 'setAuthenticationPhoneNumber']),
+      );
+    } finally {
+      await auth.close();
+    }
   });
 
   test('malformed QR updates cannot be displayed', () async {
