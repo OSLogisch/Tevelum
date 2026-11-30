@@ -770,7 +770,9 @@ final class TelegramAuthController {
       }
       await run.updates?.cancel();
       await run.authorization?.cancel();
-      if (run.logoutConfirmed) await run.session?.removeLocalSession();
+      if (run.logoutConfirmed && run.revocation == null) {
+        await run.session?.removeLocalSession();
+      }
     } on Exception {
       lastStep = TelegramAuthStep.failed;
       problem = TelegramAuthProblem.profileUnavailable;

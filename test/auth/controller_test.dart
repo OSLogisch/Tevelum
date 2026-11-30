@@ -1001,8 +1001,11 @@ void main() {
       appVersion: '0.0.0',
     );
     addTearDown(restarted.dispose);
+    final blocked = restarted.states.firstWhere(
+      (state) => state.problem == TelegramAuthProblem.sessionRevoked,
+    );
     await restarted.start(fixture.profileId, onlyAutoOpen: true);
-    expect(restarted.state.problem, TelegramAuthProblem.sessionRevoked);
+    await blocked.timeout(const Duration(seconds: 2));
     expect(starts, 0);
     expect(wire.requests.map((r) => r['@type']), isNot(contains('logOut')));
   });
