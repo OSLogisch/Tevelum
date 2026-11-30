@@ -328,7 +328,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                   child: CustomPaint(
                     size: const Size.square(240),
                     painter: _TelegramLoginQr(link),
-                    child: const SizedBox.square(
+                    child: SizedBox.square(
                       dimension: 240,
                       child: Semantics(label: 'Telegram-Anmeldecode'),
                     ),
