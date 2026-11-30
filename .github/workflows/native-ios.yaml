@@ -42,7 +42,7 @@ on:
         default: false
 
 concurrency:
-  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
+  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}-${{ (inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live')) && 'live' || 'standard' }}
   cancel-in-progress: true
 
 permissions:
@@ -50,12 +50,9 @@ permissions:
 
 jobs:
   native-ios:
-    needs: ios-storage-simulator
     if: >-
-      ${{ !cancelled() &&
-          (needs.ios-storage-simulator.result == 'success' || needs.ios-storage-simulator.result == 'skipped') &&
-          (github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc' ||
-           github.event.label.name == 'telegram-live') }}
+      ${{ github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc' ||
+          github.event.label.name == 'telegram-live' }}
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -229,4 +226,5 @@ jobs:
           xcrun simctl boot "$simulator"
           xcrun simctl bootstatus "$simulator" -b
           flutter pub get --enforce-lockfile
-          flutter test --no-pub integration_test/native_storage_test.dart -d "$simulator"
+          flutter test --verbose --reporter expanded --no-pub \
+            integration_test/native_storage_test.dart -d "$simulator"
