@@ -371,7 +371,7 @@ final class TelegramAuthController {
     if (run.stopping) return;
     if ((step == TdlibAuthStep.loggingOut && !run.logoutSent) ||
         (step != TdlibAuthStep.ready &&
-            step != TdlibAuthStep.parameters &&
+            (step != TdlibAuthStep.parameters || run.authorized) &&
             step != TdlibAuthStep.closing &&
             step != TdlibAuthStep.loggingOut &&
             (run.authorized || run.session!.wasAuthorized))) {
