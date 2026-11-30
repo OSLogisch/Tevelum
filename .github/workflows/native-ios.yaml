@@ -38,7 +38,7 @@ on:
         default: false
 
 concurrency:
-  group: native-ios-${{ github.ref }}
+  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
   cancel-in-progress: true
 
 permissions:
