@@ -203,27 +203,17 @@ Biometrie allein bedeutet bei dieser Regel keinen Widerruf.
 
 ## Telegram in privaten Installationen
 
-Die öffentlichen SideStore-Builds deaktivieren den Telegram-Livezugriff
-solange der Client den Grundumfang aus Abschnitt 1.3 noch nicht abdeckt.
-Die veröffentlichten Bedingungen sehen keine pauschale schriftliche
-Vorabfreigabe vor. Für einen zulässigen privaten Gerätetest die eigene
-App-API-ID und den API-Hash erst auf dem Gerät unter
-**Einstellungen → Telegram-Verbindung** eingeben. Zugangsdaten und
-Sitzungsdateien gehören weder in Buildargumente noch in Artefakte.
-[Telegram-Client-Bedingungen](https://core.telegram.org/api/terms)
+**Release-Blocker für den Telegram-Produktionsmodus.** Nach einer Anmeldung
+mit Build 11 wurden Tevelum und die offizielle Telegram-App abgemeldet.
+`Tevelum-Telegram-Live.ipa` aus Build 11 für keine weitere Anmeldung
+verwenden. Bereits installierte Kopien enthalten den damaligen
+Produktionsmodus. Der aktuelle Quellstand und der iOS-Paketworkflow
+deaktivieren ihn.
 
-Den Livepfad auf dem iPhone mit einem kontrollierten Konto prüfen
-
-1. Anmelden, App vollständig beenden, neu öffnen und die bestehende
-   Sitzung ohne erneute Codeeingabe bestätigen.
-2. Die eigene private Testgruppe auswählen und zwei Themen in **Dateien**
-   öffnen. Eine Testdatei in Thema A importieren und den bestätigten Upload
-   in **Transfers** prüfen. In Thema B darf die Datei nicht erscheinen.
-3. In Thema A die Datei herunterladen und nach **Dateien** exportieren.
-   Größe und SHA-256 mit dem Original vergleichen. Anschließend abmelden
-   und prüfen, dass keine kontogebundenen Telegram-Ansichten vorausgefüllt
-   bleiben.
-
+Kontofreie Prüfungen verwenden simulierte TDLib-Antworten. Für Netzwerkprüfungen
+ausschließlich ein separates Entwicklungskonto auf den offiziellen Telegram-
+Testservern verwenden. API-Zugangsdaten und Sitzungsdaten bleiben lokal.
+[Vorfall und Prüfbefunde](feasibility.md#telegram-sitzungswiderruf-in-build-11)
 
 ### Autorisierung mit offiziellen Test-DCs prüfen
 
