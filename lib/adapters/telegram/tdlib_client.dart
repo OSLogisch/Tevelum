@@ -116,8 +116,15 @@ class TdlibRequestError implements Exception {
       (_, _, 'PHONE_CODE_INVALID') => TdlibAuthProblem.invalidCode,
       (_, _, 'PHONE_CODE_EXPIRED') => TdlibAuthProblem.expiredCode,
       (_, _, 'PASSWORD_HASH_INVALID') => TdlibAuthProblem.invalidPassword,
-      (_, 401 | 406, 'SESSION_REVOKED' || 'AUTH_KEY_UNREGISTERED' ||
-          'AUTH_KEY_DUPLICATED' || 'AUTH_KEY_INVALID' || 'SESSION_EXPIRED') =>
+      (
+        _,
+        401 || 406,
+        'SESSION_REVOKED' ||
+            'AUTH_KEY_UNREGISTERED' ||
+            'AUTH_KEY_DUPLICATED' ||
+            'AUTH_KEY_INVALID' ||
+            'SESSION_EXPIRED',
+      ) =>
         TdlibAuthProblem.sessionRevoked,
       _ => null,
     };

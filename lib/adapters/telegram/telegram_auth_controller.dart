@@ -186,7 +186,10 @@ final class TelegramAuthController {
       return current.opened.future;
     }
     if (_revokedProfiles.contains(profileId)) {
-      _publish(TelegramAuthStep.failed, problem: TelegramAuthProblem.sessionRevoked);
+      _publish(
+        TelegramAuthStep.failed,
+        problem: TelegramAuthProblem.sessionRevoked,
+      );
       return Future<void>.value();
     }
     final run = _AuthRun(profileId);
@@ -241,7 +244,8 @@ final class TelegramAuthController {
           TelegramProfileError.missingDatabaseKey =>
             TelegramAuthProblem.missingDatabaseKey,
           TelegramProfileError.sessionInUse => TelegramAuthProblem.profileInUse,
-          TelegramProfileError.sessionRevoked => TelegramAuthProblem.sessionRevoked,
+          TelegramProfileError.sessionRevoked =>
+            TelegramAuthProblem.sessionRevoked,
           _ => TelegramAuthProblem.profileUnavailable,
         },
       );
@@ -314,8 +318,13 @@ final class TelegramAuthController {
     _revokedProfiles.add(run.profileId);
     run.identification = null;
     run.revocation = _persistRevocation(run);
-    unawaited(_shutdown(run, TelegramAuthStep.failed,
-      problem: TelegramAuthProblem.sessionRevoked));
+    unawaited(
+      _shutdown(
+        run,
+        TelegramAuthStep.failed,
+        problem: TelegramAuthProblem.sessionRevoked,
+      ),
+    );
   }
 
   Future<void> _persistRevocation(_AuthRun run) async {
@@ -362,10 +371,10 @@ final class TelegramAuthController {
     if (run.stopping) return;
     if ((step == TdlibAuthStep.loggingOut && !run.logoutSent) ||
         (step != TdlibAuthStep.ready &&
-         step != TdlibAuthStep.parameters &&
-         step != TdlibAuthStep.closing &&
-         step != TdlibAuthStep.loggingOut &&
-         (run.authorized || run.session!.wasAuthorized))) {
+            step != TdlibAuthStep.parameters &&
+            step != TdlibAuthStep.closing &&
+            step != TdlibAuthStep.loggingOut &&
+            (run.authorized || run.session!.wasAuthorized))) {
       _revoke(run);
       return;
     }

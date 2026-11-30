@@ -204,7 +204,9 @@ final class TelegramProfileStore {
         );
       }
       if (record.state == _SessionState.revoked) {
-        throw const TelegramProfileException(TelegramProfileError.sessionRevoked);
+        throw const TelegramProfileException(
+          TelegramProfileError.sessionRevoked,
+        );
       }
       final keyId = _databaseKeyId(profileId);
       onStage?.call(TelegramSetupStage.readDatabaseKey);
