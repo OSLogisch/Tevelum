@@ -8,6 +8,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
+import '../../app/tevelum_design.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/managed_local_files.dart';
@@ -973,7 +974,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
           if (!_grid && entries.isNotEmpty)
             Material(
-              color: ios ? theme.colorScheme.surface : Colors.transparent,
+              color: theme.colorScheme.surfaceContainer,
               borderRadius: ios ? BorderRadius.circular(16) : null,
               clipBehavior: ios ? Clip.antiAlias : Clip.none,
               child: Column(
@@ -998,11 +999,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                     else
                       ListTile(
                         key: ValueKey((item.kind, item.id)),
-                        leading: Icon(
-                          ios
-                              ? Icons.description_outlined
-                              : Icons.insert_drive_file_outlined,
-                          color: ios ? theme.colorScheme.primary : null,
+                        leading: const TevelumIconBadge(
+                          Icons.description_outlined,
                         ),
                         title: Text(item.name),
                         subtitle: ios && item.size != null
@@ -1075,7 +1073,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       );
     }
     final theme = Theme.of(context);
-    return Card(
+    return TevelumPanel(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1083,7 +1081,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           children: [
             Row(
               children: [
-                Icon(Icons.lock_rounded, color: theme.colorScheme.primary),
+                const TevelumIconBadge(Icons.lock_rounded),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
@@ -1095,6 +1093,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               ],
             ),
             const SizedBox(height: 8),
+            const VaultArtwork(height: 220),
+            const SizedBox(height: 14),
             FilledButton(
               onPressed: _busy ? null : _unlock,
               child: const Text('Tresor entsperren'),
@@ -1233,12 +1233,7 @@ class _LocalFolderRowState extends State<_LocalFolderRow> {
     child: GestureDetector(
       onSecondaryTapUp: widget.enabled ? _showContextMenu : null,
       child: ListTile(
-        leading: Theme.of(context).platform == TargetPlatform.iOS
-            ? Icon(
-                Icons.folder_rounded,
-                color: Theme.of(context).colorScheme.primary,
-              )
-            : const Icon(Icons.folder_outlined),
+        leading: const TevelumIconBadge(Icons.folder_rounded),
         title: Text(widget.name),
         focusNode: _rowFocus,
         onTap: widget.enabled ? widget.onOpen : null,

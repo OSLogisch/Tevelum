@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
+import '../../app/tevelum_design.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
@@ -337,7 +338,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
           )
         else
           ListTile(
-            leading: Icon(
+            leading: TevelumIconBadge(
               widget.embedded ? Icons.folder_rounded : Icons.forum_outlined,
             ),
             title: Text(

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../app/tevelum_design.dart';
 import '../../services/transfer_activity.dart';
 
 class TransferList extends StatelessWidget {
@@ -23,16 +24,15 @@ class TransferList extends StatelessWidget {
                 )
                 .take(1)
                 .toList();
-      if (kind == null && Theme.of(context).platform == TargetPlatform.iOS) {
-        return _iosActivity(context, entries);
+      if (kind == null) {
+        return _activity(context, entries);
       }
-      if (entries.isEmpty && kind != null) return const SizedBox.shrink();
-      if (entries.isEmpty) return const Text('Keine Übertragungen');
+      if (entries.isEmpty) return const SizedBox.shrink();
       return Column(
         children: [
           for (final entry in entries)
             ListTile(
-              leading: Icon(_icon(entry.phase)),
+              leading: TevelumIconBadge(_icon(entry.phase)),
               title: Text(_title(entry.kind)),
               subtitle: Text(_description(context, entry)),
               trailing: entry.phase.measuresProgress
@@ -52,26 +52,17 @@ class TransferList extends StatelessWidget {
     },
   );
 
-  Widget _iosActivity(BuildContext context, List<TransferEntry> entries) {
+  Widget _activity(BuildContext context, List<TransferEntry> entries) {
     final theme = Theme.of(context);
     if (entries.isEmpty) {
-      return Card(
+      return TevelumPanel(
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
             children: [
-              Icon(
-                Icons.swap_vert_rounded,
-                color: theme.colorScheme.primary,
-                size: 36,
-              ),
+              const TevelumIconBadge(Icons.swap_vert_rounded),
               const SizedBox(height: 12),
               Text('Keine Übertragungen', style: theme.textTheme.titleMedium),
-              const SizedBox(height: 4),
-              const Text(
-                'Dateiaktionen erscheinen hier, sobald du sie startest.',
-                textAlign: TextAlign.center,
-              ),
             ],
           ),
         ),
@@ -113,7 +104,7 @@ class TransferList extends StatelessWidget {
           padding: const EdgeInsets.only(left: 4, bottom: 8),
           child: Text(title, style: theme.textTheme.titleMedium),
         ),
-        Card(
+        TevelumPanel(
           child: Column(
             children: [
               for (final (index, entry) in entries.indexed) ...[
@@ -123,12 +114,9 @@ class TransferList extends StatelessWidget {
                     horizontal: 16,
                     vertical: 8,
                   ),
-                  leading: Icon(
-                    _icon(entry.phase),
-                    color: entry.phase == TransferPhase.failed
-                        ? colors.error
-                        : colors.primary,
-                  ),
+                  leading: entry.phase == TransferPhase.failed
+                      ? Icon(_icon(entry.phase), color: colors.error)
+                      : TevelumIconBadge(_icon(entry.phase)),
                   title: Text(_title(entry.kind)),
                   subtitle: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
