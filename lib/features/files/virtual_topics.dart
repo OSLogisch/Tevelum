@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
@@ -18,12 +20,18 @@ class VirtualTopics extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.parent,
+    this.embedded = false,
+    this.query = '',
+    this.grid = false,
   });
 
   final LocalCatalog catalog;
   final LocalVault vault;
   final TelegramWorkspace workspace;
   final String? parent;
+  final bool embedded;
+  final String query;
+  final bool grid;
 
   @override
   State<VirtualTopics> createState() => _VirtualTopicsState();
@@ -44,6 +52,28 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   var _busy = false;
   var _selecting = false;
   String? _message;
+  String? _groupName;
+  StreamSubscription<TelegramAuthState>? _authSubscription;
+  bool? _online;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.embedded) return;
+    _online = widget.workspace.auth.state.onlineReady;
+    _authSubscription = widget.workspace.auth.states.listen((state) {
+      if (_online == state.onlineReady) return;
+      _online = state.onlineReady;
+      if (mounted && !_busy) unawaited(_run(_reload));
+    });
+    unawaited(_run(_reload));
+  }
+
+  @override
+  void dispose() {
+    unawaited(_authSubscription?.cancel());
+    super.dispose();
+  }
 
   StorageTransport? _storage(StorageScope scope) =>
       widget.workspace.auth.state.accountId == scope.accountId
@@ -83,6 +113,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     final scope = await widget.workspace.readGroup();
     if (!mounted) return;
     setState(() {
+      if (_scope != scope) _groupName = null;
       _scope = scope;
       _loaded = true;
       _ids.clear();
@@ -97,8 +128,29 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     if (scope == null) return;
     await _loadLocal(scope);
     final storage = _storage(scope);
-    if (mounted && widget.parent == null && storage != null) {
-      await _loadOnline(scope, storage);
+    if (mounted && storage != null) {
+      if (widget.embedded) {
+        final group = await storage.inspectGroup(scope);
+        if (!mounted) return;
+        setState(() => _groupName = group.title);
+      }
+      if (widget.parent == null) await _loadOnline(scope, storage);
+      if (widget.embedded && storage is StorageTopicLookup) {
+        for (final id in _ids.where((id) => !_names.containsKey(id)).toList()) {
+          final topicId = int.tryParse(id);
+          if (topicId == null || topicId <= 0) continue;
+          try {
+            final ref = (scope: scope, topicId: topicId);
+            final topic = await (storage as StorageTopicLookup).inspectTopic(
+              ref,
+            );
+            if (!mounted) return;
+            if (topic.ref == ref) setState(() => _names[id] = topic);
+          } on StorageTransportException catch (error) {
+            if (error.problem != StorageTransportProblem.notFound) rethrow;
+          }
+        }
+      }
     }
   }
 
@@ -187,6 +239,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       widget.vault,
       workspace: widget.workspace,
       canSend: group.canSendDocuments,
+      folderView: widget.embedded,
       connectivity: widget.workspace.connectivityFor(storage),
       backupBound: backup == ref,
       canBindBackup: backup == null && topic.name == '_backend',
@@ -249,96 +302,157 @@ class _VirtualTopicsState extends State<VirtualTopics> {
         ],
       );
     }
+    final query = widget.query.toLowerCase();
+    final ids =
+        _ids
+            .where(
+              (id) =>
+                  query.isEmpty ||
+                  (_names[id]?.name ?? '').toLowerCase().contains(query),
+            )
+            .toList()
+          ..sort(
+            (a, b) => (_names[a]?.name ?? a).toLowerCase().compareTo(
+              (_names[b]?.name ?? b).toLowerCase(),
+            ),
+          );
+    final rows = [
+      for (final id in ids)
+        if (_selecting)
+          CheckboxListTile(
+            value: _selection.contains(id),
+            title: Text(_names[id]?.name ?? 'Thema #$id'),
+            onChanged:
+                _busy ||
+                    (_selection.length == _selectionLimit &&
+                        !_selection.contains(id))
+                ? null
+                : (value) => setState(() {
+                    if (value == true) {
+                      _selection.add(id);
+                    } else {
+                      _selection.remove(id);
+                    }
+                  }),
+          )
+        else
+          ListTile(
+            leading: Icon(
+              widget.embedded ? Icons.folder_rounded : Icons.forum_outlined,
+            ),
+            title: Text(
+              _names[id]?.name ?? 'Thema #$id',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: widget.embedded && !widget.grid
+                ? const Icon(Icons.chevron_right_rounded)
+                : null,
+            onTap: _busy || id == '0' ? null : () => _open(id),
+          ),
+    ];
+    final children = <Widget>[
+      if (widget.embedded)
+        ListTile(
+          leading: Icon(
+            _online == true
+                ? Icons.cloud_done_outlined
+                : Icons.cloud_off_outlined,
+          ),
+          title: Text(_groupName ?? 'Telegram-Speicher'),
+          subtitle: Text(_online == true ? 'Verbunden' : 'Offline'),
+        ),
+      if (_busy && !_selecting) const LinearProgressIndicator(),
+      if (_message case final message?)
+        Semantics(liveRegion: true, child: Text(message)),
+      if (!_busy && _message == null && _ids.isEmpty)
+        ListTile(
+          title: Text(
+            scope == null
+                ? 'Wähle in den Einstellungen eine Telegram-Speichergruppe.'
+                : widget.embedded
+                ? 'Keine Cloud-Ordner'
+                : 'Keine Themen in dieser Ansicht.',
+          ),
+        ),
+      if (widget.grid && !_selecting && rows.isNotEmpty)
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final width = (constraints.maxWidth - 8) / 2;
+            return Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final row in rows)
+                  SizedBox(
+                    width: width,
+                    child: Card(child: row),
+                  ),
+              ],
+            );
+          },
+        )
+      else
+        ...rows,
+      if (scope != null && _localMore)
+        TextButton(
+          onPressed: _busy ? null : () => _run(() => _loadLocal(scope)),
+          child: const Text('Weitere gespeicherte Verweise'),
+        ),
+      if (scope != null && _onlineMore)
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () => _run(() async {
+                  final storage = _storage(scope);
+                  if (storage == null) {
+                    setState(() => _message = 'Telegram ist offline.');
+                  } else {
+                    await _loadOnline(scope, storage);
+                  }
+                }),
+          child: const Text('Weitere Telegram-Themen'),
+        ),
+      if (_loaded)
+        TextButton(
+          onPressed: _busy || _selecting ? null : () => _run(_reload),
+          child: const Text('Themen aktualisieren'),
+        ),
+      if (_ids.isNotEmpty)
+        Wrap(
+          spacing: 8,
+          children: [
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _selecting = !_selecting;
+                      _selection.clear();
+                    }),
+              child: Text(_selecting ? 'Auswahl beenden' : 'Themen auswählen'),
+            ),
+            if (_selecting)
+              FilledButton.icon(
+                onPressed: _busy || _selection.isEmpty ? null : _move,
+                icon: const Icon(Icons.drive_file_move_outlined),
+                label: Text('Verschieben (${_selection.length})'),
+              ),
+          ],
+        ),
+    ];
+    if (widget.embedded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      );
+    }
     return ExpansionTile(
       leading: const Icon(Icons.forum_outlined),
       title: const Text('Telegram-Themen'),
       onExpansionChanged: (expanded) {
         if (expanded && !_loaded) _run(_reload);
       },
-      children: [
-        if (_busy && !_selecting) const LinearProgressIndicator(),
-        if (_message case final message?)
-          Semantics(liveRegion: true, child: Text(message)),
-        if (!_busy && _message == null && _ids.isEmpty)
-          ListTile(
-            title: Text(
-              scope == null
-                  ? 'Wähle in den Einstellungen eine Telegram-Speichergruppe.'
-                  : 'Keine Themen in dieser Ansicht.',
-            ),
-          ),
-        for (final id in _ids)
-          if (_selecting)
-            CheckboxListTile(
-              value: _selection.contains(id),
-              title: Text(_names[id]?.name ?? 'Thema #$id'),
-              onChanged:
-                  _busy ||
-                      (_selection.length == _selectionLimit &&
-                          !_selection.contains(id))
-                  ? null
-                  : (value) => setState(() {
-                      if (value == true) {
-                        _selection.add(id);
-                      } else {
-                        _selection.remove(id);
-                      }
-                    }),
-            )
-          else
-            ListTile(
-              leading: const Icon(Icons.forum_outlined),
-              title: Text(_names[id]?.name ?? 'Thema #$id'),
-              onTap: _busy || id == '0' ? null : () => _open(id),
-            ),
-        if (scope != null && _localMore)
-          TextButton(
-            onPressed: _busy ? null : () => _run(() => _loadLocal(scope)),
-            child: const Text('Weitere gespeicherte Verweise'),
-          ),
-        if (scope != null && _onlineMore)
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () => _run(() async {
-                    final storage = _storage(scope);
-                    if (storage == null) {
-                      setState(() => _message = 'Telegram ist offline.');
-                    } else {
-                      await _loadOnline(scope, storage);
-                    }
-                  }),
-            child: const Text('Weitere Telegram-Themen'),
-          ),
-        if (_loaded)
-          TextButton(
-            onPressed: _busy || _selecting ? null : () => _run(_reload),
-            child: const Text('Themen aktualisieren'),
-          ),
-        if (_ids.isNotEmpty)
-          Wrap(
-            spacing: 8,
-            children: [
-              TextButton(
-                onPressed: _busy
-                    ? null
-                    : () => setState(() {
-                        _selecting = !_selecting;
-                        _selection.clear();
-                      }),
-                child: Text(
-                  _selecting ? 'Auswahl beenden' : 'Themen auswählen',
-                ),
-              ),
-              if (_selecting)
-                FilledButton.icon(
-                  onPressed: _busy || _selection.isEmpty ? null : _move,
-                  icon: const Icon(Icons.drive_file_move_outlined),
-                  label: Text('Verschieben (${_selection.length})'),
-                ),
-            ],
-          ),
-      ],
+      children: children,
     );
   }
 }

@@ -33,6 +33,7 @@ Future<void> showTopicFiles(
   LocalVault? vault, {
   required TelegramWorkspace workspace,
   required bool canSend,
+  bool folderView = false,
   required Stream<bool> connectivity,
   required bool backupBound,
   required bool canBindBackup,
@@ -47,6 +48,7 @@ Future<void> showTopicFiles(
     vault: vault,
     workspace: workspace,
     canSend: canSend,
+    folderView: folderView,
     connectivity: connectivity,
     backupBound: backupBound,
     canBindBackup: canBindBackup,
@@ -61,6 +63,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.canSend,
+    required this.folderView,
     required this.connectivity,
     required this.backupBound,
     required this.canBindBackup,
@@ -72,6 +75,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final LocalVault? vault;
   final TelegramWorkspace workspace;
   final bool canSend;
+  final bool folderView;
   final Stream<bool> connectivity;
   final bool backupBound;
   final bool canBindBackup;
@@ -102,6 +106,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _changeSequence = 0;
   var _recheckAll = false;
   var _online = true;
+  var _grid = false;
+  var _newestFirst = false;
+  var _query = '';
+  Timer? _refreshTimer;
   VerifiedTelegramRestore? _verified;
   var _exporting = false;
   String? _job;
@@ -133,6 +141,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   @override
   void dispose() {
+    _refreshTimer?.cancel();
     unawaited(_updates.dispose());
     unawaited(_connection.cancel());
     final verified = _verified;
@@ -150,7 +159,25 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       onInvalidated: _receiveChanges,
     );
     _connection = widget.connectivity.listen(_setOnline);
-    _run(_page);
+    if (widget.folderView) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadFolder());
+      });
+    } else {
+      unawaited(_run(_page));
+    }
+  }
+
+  Future<void> _loadFolder() async {
+    if (VaultSessionScope.read(context)?.password == null || !_canRestore) {
+      return _run(_page);
+    }
+    if (!_online) {
+      if (!_showCache) await _readCache();
+      return;
+    }
+    final refresh = _recheckAll || _invalidated.isNotEmpty;
+    await _inspectPage(refresh: refresh);
   }
 
   bool _hasVisibleMessage(int id) =>
@@ -166,6 +193,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       _invalidated.clear();
       _rechecked.clear();
     });
+    _scheduleRefresh();
   }
 
   void _receiveChanges(RemoteManifestInvalidation update) {
@@ -181,6 +209,20 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         for (final id in update.messageIds) {
           _rechecked.remove((topic: widget.topic.ref, messageId: id));
         }
+      }
+    });
+    _scheduleRefresh();
+  }
+
+  void _scheduleRefresh() {
+    if (!widget.folderView) return;
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer(const Duration(milliseconds: 500), () {
+      if (!mounted) return;
+      if (_busy) {
+        _scheduleRefresh();
+      } else {
+        unawaited(_loadFolder());
       }
     });
   }
@@ -574,7 +616,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _manifestCursor = page.next;
         _manifestEnd = page.next == null;
         if (_logicalFiles.isEmpty && _manifestEnd) {
-          _status = 'Keine TVL-Manifeste gefunden.';
+          _status = 'Dieser Ordner ist leer.';
         }
       });
   });
@@ -680,7 +722,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 Navigator.pop(dialog, value);
               }
             },
-            child: Text(remove ? 'Manifest löschen' : 'Speichern'),
+            child: Text(remove ? 'Löschen' : 'Speichern'),
           ),
         ],
       ),
@@ -765,6 +807,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   });
 
   static Future<void> _discard(VerifiedTelegramRestore result) async {
+    if (_canPreview(result)) await _previewImage(result).evict();
     TransferActivity.instance.finishExport(result.directory, exported: false);
     try {
       await result.discard();
@@ -773,257 +816,359 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     }
   }
 
+  static bool _canPreview(VerifiedTelegramRestore result) =>
+      result.files.length == 1 &&
+      result.manifest.size <= 8 * 1024 * 1024 &&
+      const {
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+      }.contains(result.manifest.mime);
+
+  static ImageProvider _previewImage(VerifiedTelegramRestore result) =>
+      ResizeImage(FileImage(result.files.single), width: 900);
+
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
     const extraGiB =
         TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
-    return PopScope(
-      canPop: !_busy,
-      child: AlertDialog(
-        scrollable: true,
-        title: Text(widget.topic.name),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_busy) const LinearProgressIndicator(),
-              if (_verified case final verified?)
-                FilledButton.icon(
-                  onPressed: _busy ? null : () => _export(verified),
-                  icon: const Icon(Icons.download_outlined),
-                  label: const Text('Wiederhergestellte Datei exportieren'),
-                ),
-              if (_status case final status?)
-                Semantics(liveRegion: true, child: Text(status)),
-              if (!_online)
-                Semantics(
-                  liveRegion: true,
-                  child: const Text(
-                    'Telegram ist offline. Gespeicherte Namen sind verfügbar.',
+    final files =
+        _logicalFiles.values
+            .expand((row) => row.revisions.map((revision) => (row, revision)))
+            .where(
+              (entry) => entry.$2.manifest.name.toLowerCase().contains(_query),
+            )
+            .toList()
+          ..sort(
+            (a, b) => _newestFirst
+                ? b.$2.manifest.uploaded.compareTo(a.$2.manifest.uploaded)
+                : a.$2.manifest.name.toLowerCase().compareTo(
+                    b.$2.manifest.name.toLowerCase(),
                   ),
+          );
+    final fileRows = [
+      for (final (row, revision) in files)
+        ListTile(
+          leading: const Icon(Icons.insert_drive_file_outlined),
+          title: Text(
+            revision.manifest.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: Text(
+            _recheckAll ||
+                    _invalidated.contains(revision.document.ref.messageId)
+                ? 'Neuprüfung erforderlich'
+                : row.status == RemoteManifestStatus.conflict
+                ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
+                : '${revision.manifest.size} Bytes',
+          ),
+          onTap: _busy || !_online ? null : () => _restore(revision.document),
+          trailing: _canRestore
+              ? PopupMenuButton<bool>(
+                  enabled: !_busy && _online && !widget.topic.isClosed,
+                  tooltip: 'Dateiaktionen',
+                  onSelected: (remove) =>
+                      _changeManifest(revision, remove: remove),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: false, child: Text('Umbenennen')),
+                    PopupMenuItem(value: true, child: Text('Löschen')),
+                  ],
                 )
-              else if (_recheckAll || _invalidated.isNotEmpty)
-                Semantics(
-                  liveRegion: true,
-                  child: const Text('Telegram-Stand erneut prüfen.'),
+              : null,
+        ),
+    ];
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (widget.folderView) ...[
+          TextField(
+            decoration: const InputDecoration(
+              prefixIcon: Icon(Icons.search),
+              hintText: 'Dateien suchen',
+            ),
+            onChanged: (value) =>
+                setState(() => _query = value.trim().toLowerCase()),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              IconButton(
+                tooltip: _newestFirst
+                    ? 'Nach Namen sortieren'
+                    : 'Neueste zuerst',
+                icon: const Icon(Icons.sort),
+                onPressed: () => setState(() => _newestFirst = !_newestFirst),
+              ),
+              IconButton(
+                tooltip: _grid ? 'Listenansicht' : 'Rasteransicht',
+                icon: Icon(
+                  _grid ? Icons.view_list_outlined : Icons.grid_view_rounded,
                 ),
-              if (_restoreInProgress)
-                const TransferList(activeKind: TransferKind.telegramRestore),
-              if (_restoreInProgress)
-                TextButton.icon(
-                  onPressed: _restoreCancelled
-                      ? null
-                      : () => setState(() => _restoreCancelled = true),
-                  icon: const Icon(Icons.close),
-                  label: Text(
-                    _restoreCancelled
-                        ? 'Wiederherstellung wird beendet …'
-                        : 'Wiederherstellung abbrechen',
-                  ),
-                ),
-              if ((widget.canBindBackup || widget.backupBound) &&
-                  widget.vault != null)
-                OutlinedButton(
-                  onPressed: _busy || !_online
-                      ? null
-                      : () => showTopicBackups(
-                          context,
-                          widget.storage,
-                          widget.topic,
-                          widget.vault!,
-                          workspace: widget.workspace,
-                          alreadyBound: widget.backupBound,
-                          bind: () => widget.bindBackup(widget.topic.ref),
-                        ),
-                  child: const Text('Ordner-Backups öffnen'),
-                ),
-              if (_canUpload)
-                FilledButton.icon(
-                  onPressed: _busy ? null : () => _upload(resume: _job),
-                  icon: const Icon(Icons.upload_outlined),
-                  label: Text(
-                    _job == null
-                        ? 'Datei verschlüsselt hochladen'
-                        : 'Upload fortsetzen',
-                  ),
-                ),
-              if (_uploadInProgress)
-                const TransferList(activeKind: TransferKind.telegramUpload),
-              if (_uploadInProgress)
-                TextButton.icon(
-                  onPressed: _pauseRequested
-                      ? null
-                      : () {
-                          TelegramUploadJobs.requestPause();
-                          setState(() => _pauseRequested = true);
-                        },
-                  icon: const Icon(Icons.pause),
-                  label: Text(
-                    _pauseRequested
-                        ? 'Laufender Schritt wird abgeschlossen …'
-                        : 'Upload pausieren',
-                  ),
-                ),
-              if (_canUpload && _job == null)
-                TextButton(
-                  onPressed: _busy ? null : () => _upload(loadPending: true),
-                  child: Text(
-                    _mobile
-                        ? 'Quelldatei für gespeicherten Upload erneut wählen'
-                        : 'Gespeicherten Upload fortsetzen',
-                  ),
-                ),
-              if (_canRestore && !_cacheEnd)
-                TextButton(
-                  onPressed: _busy ? null : _readCache,
-                  child: Text(
-                    _showCache
-                        ? 'Weitere gespeicherte Namen laden'
-                        : 'Gespeicherte Namen öffnen',
-                  ),
-                ),
-              if (_canRestore && _online && !_rebuilding)
-                TextButton.icon(
-                  onPressed: _busy ? null : _rebuildCache,
-                  icon: const Icon(Icons.manage_search),
-                  label: Text(
-                    _rebuildStep?.completed == true
-                        ? 'Neuen Katalogscan starten'
-                        : _rebuildStarted
-                        ? 'Katalogscan fortsetzen'
-                        : 'Katalog aufbauen oder fortsetzen',
-                  ),
-                ),
-              if (_rebuilding)
-                TextButton.icon(
-                  onPressed: _pauseRebuild
-                      ? null
-                      : () => setState(() => _pauseRebuild = true),
-                  icon: const Icon(Icons.pause),
-                  label: Text(
-                    _pauseRebuild
-                        ? 'Katalogscan wird beendet …'
-                        : 'Katalogscan pausieren',
-                  ),
-                ),
-              if (_canRestore && _online)
-                CheckboxListTile(
-                  value: _deepScan,
-                  onChanged: _busy
-                      ? null
-                      : (value) => setState(() => _deepScan = value == true),
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Umbenannte Fragmente mitprüfen'),
-                  subtitle: const Text(
-                    'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
-                  ),
-                ),
-              if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
-                if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in _cached.values) _cachedEntry(row),
-              ],
-              if (_canRestore && _online && !_manifestEnd && !_recheckAll)
-                TextButton(
-                  onPressed: _busy ? null : _inspectPage,
-                  child: Text(
-                    _logicalFiles.isEmpty
-                        ? 'Originalnamen entschlüsseln'
-                        : 'Weitere Originalnamen entschlüsseln',
-                  ),
-                ),
-              if (_canRestore &&
-                  _online &&
-                  (_logicalFiles.isNotEmpty ||
-                      _manifestEnd ||
-                      _recheckAll ||
-                      _invalidated.isNotEmpty))
-                TextButton(
-                  onPressed: _busy ? null : () => _inspectPage(refresh: true),
-                  child: const Text('Manifeste neu laden'),
-                ),
-              if (_logicalFiles.isNotEmpty && (_online || !_showCache))
-                for (final row in _logicalFiles.values)
-                  if (row.revisions.isEmpty)
-                    ListTile(
-                      title: const Text('Verschlüsseltes Manifest'),
-                      subtitle: Text(
-                        row.status == RemoteManifestStatus.missing
-                            ? 'Nachricht fehlt'
-                            : 'Manifest nicht verifiziert',
-                      ),
-                    )
-                  else
-                    for (final revision in row.revisions)
-                      ListTile(
-                        leading: const Icon(Icons.insert_drive_file_outlined),
-                        title: Text(revision.manifest.name),
-                        subtitle: Text(
-                          _recheckAll ||
-                                  _invalidated.contains(
-                                    revision.document.ref.messageId,
-                                  )
-                              ? 'Neuprüfung erforderlich'
-                              : row.status == RemoteManifestStatus.conflict
-                              ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
-                              : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
-                        ),
-                        onTap: _busy || !_online
-                            ? null
-                            : () => _restore(revision.document),
-                        trailing: _canRestore
-                            ? PopupMenuButton<bool>(
-                                enabled:
-                                    !_busy && _online && !widget.topic.isClosed,
-                                tooltip: 'Dateiaktionen',
-                                onSelected: (remove) =>
-                                    _changeManifest(revision, remove: remove),
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(
-                                    value: false,
-                                    child: Text('Umbenennen'),
-                                  ),
-                                  PopupMenuItem(
-                                    value: true,
-                                    child: Text('Manifest löschen'),
-                                  ),
-                                ],
-                              )
-                            : null,
-                      ),
-              if (_logicalFiles.isEmpty &&
-                  _files.isEmpty &&
-                  _finished &&
-                  !_busy)
-                const Text('Keine TVL-Dateien gefunden.'),
-              if (_logicalFiles.isEmpty)
-                for (final document in _files.values)
-                  ListTile(
-                    leading: const Icon(Icons.insert_drive_file_outlined),
-                    title: const Text('Verschlüsselte Datei'),
-                    onTap: _busy || !_online || !_canRestore
-                        ? null
-                        : () => _restore(document),
-                    subtitle: Text(
-                      localizations.formatMediumDate(document.sentAt.toLocal()),
-                    ),
-                  ),
-              if (_online && !_finished && _logicalFiles.isEmpty)
-                TextButton(
-                  onPressed: _busy ? null : () => _run(_page),
-                  child: const Text('Weitere Dateien laden'),
-                ),
+                onPressed: () => setState(() => _grid = !_grid),
+              ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _busy ? null : () => Navigator.pop(context),
-            child: const Text('Schließen'),
+        ],
+        if (_busy) const LinearProgressIndicator(),
+        if (_verified case final verified?) ...[
+          if (widget.folderView && _canPreview(verified))
+            ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: Image(
+                image: _previewImage(verified),
+                height: 200,
+                fit: BoxFit.contain,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) =>
+                    const Text('Vorschau nicht verfügbar'),
+              ),
+            ),
+          FilledButton.icon(
+            onPressed: _busy ? null : () => _export(verified),
+            icon: const Icon(Icons.download_outlined),
+            label: const Text('In Dateien sichern'),
           ),
         ],
-      ),
+        if (_status case final status?)
+          Semantics(liveRegion: true, child: Text(status)),
+        if (!_online)
+          Semantics(
+            liveRegion: true,
+            child: const Text(
+              'Telegram ist offline. Gespeicherte Namen sind verfügbar.',
+            ),
+          )
+        else if (_recheckAll || _invalidated.isNotEmpty)
+          Semantics(
+            liveRegion: true,
+            child: const Text('Telegram-Stand erneut prüfen.'),
+          ),
+        if (_restoreInProgress)
+          const TransferList(activeKind: TransferKind.telegramRestore),
+        if (_restoreInProgress)
+          TextButton.icon(
+            onPressed: _restoreCancelled
+                ? null
+                : () => setState(() => _restoreCancelled = true),
+            icon: const Icon(Icons.close),
+            label: Text(
+              _restoreCancelled
+                  ? 'Wiederherstellung wird beendet …'
+                  : 'Wiederherstellung abbrechen',
+            ),
+          ),
+        if ((widget.canBindBackup || widget.backupBound) &&
+            widget.vault != null)
+          OutlinedButton(
+            onPressed: _busy || !_online
+                ? null
+                : () => showTopicBackups(
+                    context,
+                    widget.storage,
+                    widget.topic,
+                    widget.vault!,
+                    workspace: widget.workspace,
+                    alreadyBound: widget.backupBound,
+                    bind: () => widget.bindBackup(widget.topic.ref),
+                  ),
+            child: const Text('Ordner-Backups öffnen'),
+          ),
+        if (_canUpload)
+          FilledButton.icon(
+            onPressed: _busy ? null : () => _upload(resume: _job),
+            icon: const Icon(Icons.upload_outlined),
+            label: Text(_job == null ? 'Hochladen' : 'Upload fortsetzen'),
+          ),
+        if (_uploadInProgress)
+          const TransferList(activeKind: TransferKind.telegramUpload),
+        if (_uploadInProgress)
+          TextButton.icon(
+            onPressed: _pauseRequested
+                ? null
+                : () {
+                    TelegramUploadJobs.requestPause();
+                    setState(() => _pauseRequested = true);
+                  },
+            icon: const Icon(Icons.pause),
+            label: Text(
+              _pauseRequested
+                  ? 'Laufender Schritt wird abgeschlossen …'
+                  : 'Upload pausieren',
+            ),
+          ),
+        ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          title: const Text('Erweiterte Optionen'),
+          children: [
+            if (_canUpload && _job == null)
+              TextButton(
+                onPressed: _busy ? null : () => _upload(loadPending: true),
+                child: Text(
+                  _mobile
+                      ? 'Quelldatei für gespeicherten Upload erneut wählen'
+                      : 'Gespeicherten Upload fortsetzen',
+                ),
+              ),
+            if (_canRestore && !_cacheEnd)
+              TextButton(
+                onPressed: _busy ? null : _readCache,
+                child: Text(
+                  _showCache
+                      ? 'Weitere gespeicherte Namen laden'
+                      : 'Gespeicherte Namen öffnen',
+                ),
+              ),
+            if (_canRestore && _online && !_rebuilding)
+              TextButton.icon(
+                onPressed: _busy ? null : _rebuildCache,
+                icon: const Icon(Icons.manage_search),
+                label: Text(
+                  _rebuildStep?.completed == true
+                      ? 'Neuen Katalogscan starten'
+                      : _rebuildStarted
+                      ? 'Katalogscan fortsetzen'
+                      : 'Katalog aufbauen oder fortsetzen',
+                ),
+              ),
+            if (_rebuilding)
+              TextButton.icon(
+                onPressed: _pauseRebuild
+                    ? null
+                    : () => setState(() => _pauseRebuild = true),
+                icon: const Icon(Icons.pause),
+                label: Text(
+                  _pauseRebuild
+                      ? 'Katalogscan wird beendet …'
+                      : 'Katalogscan pausieren',
+                ),
+              ),
+            if (_canRestore && _online)
+              CheckboxListTile(
+                value: _deepScan,
+                onChanged: _busy
+                    ? null
+                    : (value) => setState(() => _deepScan = value == true),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Umbenannte Fragmente mitprüfen'),
+                subtitle: const Text(
+                  'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
+                ),
+              ),
+          ],
+        ),
+        if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
+          if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
+          for (final row in _cached.values)
+            if (row.metadata.name.toLowerCase().contains(_query))
+              _cachedEntry(row),
+        ],
+        if (_canRestore && _online && !_manifestEnd && !_recheckAll)
+          TextButton(
+            onPressed: _busy ? null : _inspectPage,
+            child: Text(
+              _logicalFiles.isEmpty ? 'Dateien laden' : 'Weitere Dateien laden',
+            ),
+          ),
+        if (_canRestore &&
+            _online &&
+            (_logicalFiles.isNotEmpty ||
+                _manifestEnd ||
+                _recheckAll ||
+                _invalidated.isNotEmpty))
+          TextButton(
+            onPressed: _busy ? null : () => _inspectPage(refresh: true),
+            child: const Text('Dateien aktualisieren'),
+          ),
+        if (_logicalFiles.isNotEmpty && (_online || !_showCache)) ...[
+          for (final row in _logicalFiles.values)
+            if (row.revisions.isEmpty && _query.isEmpty)
+              ListTile(
+                title: const Text('Verschlüsseltes Manifest'),
+                subtitle: Text(
+                  row.status == RemoteManifestStatus.missing
+                      ? 'Nachricht fehlt'
+                      : 'Manifest nicht verifiziert',
+                ),
+              ),
+          if (_grid)
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final width = (constraints.maxWidth - 8) / 2;
+                return Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final row in fileRows)
+                      SizedBox(
+                        width: width,
+                        child: Card(child: row),
+                      ),
+                  ],
+                );
+              },
+            )
+          else
+            ...fileRows,
+          if (files.isEmpty && _query.isNotEmpty)
+            const ListTile(title: Text('Keine Suchergebnisse')),
+        ],
+        if (_logicalFiles.isEmpty && _files.isEmpty && _finished && !_busy)
+          const Text('Keine TVL-Dateien gefunden.'),
+        if (_logicalFiles.isEmpty)
+          for (final document in _files.values)
+            ListTile(
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              title: const Text('Verschlüsselte Datei'),
+              onTap: _busy || !_online || !_canRestore
+                  ? null
+                  : () => _restore(document),
+              subtitle: Text(
+                localizations.formatMediumDate(document.sentAt.toLocal()),
+              ),
+            ),
+        if (_online && !_finished && _logicalFiles.isEmpty)
+          TextButton(
+            onPressed: _busy ? null : () => _run(_page),
+            child: const Text('Weitere Dateien laden'),
+          ),
+      ],
+    );
+    return PopScope(
+      canPop: !_busy,
+      child: widget.folderView
+          ? Dialog.fullscreen(
+              child: Scaffold(
+                appBar: AppBar(
+                  title: Text(widget.topic.name),
+                  leading: IconButton(
+                    tooltip: MaterialLocalizations.of(
+                      context,
+                    ).backButtonTooltip,
+                    icon: const BackButtonIcon(),
+                    onPressed: _busy ? null : () => Navigator.pop(context),
+                  ),
+                ),
+                body: SafeArea(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+                    child: content,
+                  ),
+                ),
+              ),
+            )
+          : AlertDialog(
+              scrollable: true,
+              title: Text(widget.topic.name),
+              content: SizedBox(width: 460, child: content),
+              actions: [
+                TextButton(
+                  onPressed: _busy ? null : () => Navigator.pop(context),
+                  child: const Text('Schließen'),
+                ),
+              ],
+            ),
     );
   }
 }

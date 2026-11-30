@@ -1,13 +1,18 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show HardwareKeyboard, KeyDownEvent, KeyEvent, LogicalKeyboardKey;
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../adapters/platform/document_sources.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
+import '../../services/managed_local_files.dart';
+import '../../services/provider_archive.dart';
+import '../../services/transfer_activity.dart';
 import '../../services/telegram_workspace.dart';
 import 'change_vault_password_dialog.dart';
 import 'folder_destination_dialog.dart';
@@ -16,6 +21,8 @@ import 'vault_password_dialog.dart';
 import 'virtual_topics.dart';
 
 enum _FolderAction { rename, move, delete }
+
+enum _FileAction { rename, move, copy, delete }
 
 enum _CatalogSort {
   catalog('Katalogreihenfolge'),
@@ -67,6 +74,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Timer? _searchDebounce;
   var _searchPending = false;
   var _busy = false;
+  var _cloud = false;
+  var _grid = false;
+  var _selecting = false;
+  final _selected = <String>{};
   var _pageVersion = 0;
   var _hasMore = false;
   var _sort = _CatalogSort.catalog;
@@ -106,6 +117,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
         await _closeCatalog(catalog);
         return;
       }
+      VaultSessionScope.read(context)?.password = password;
       setState(() => _catalog = catalog);
       await _load();
     });
@@ -258,6 +270,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     setState(() {
       if (child != null && _search.text.trim().isNotEmpty) _folders.clear();
       _search.clear();
+      _selecting = false;
+      _selected.clear();
       if (child != null) {
         if (!_folders.any((folder) => folder.id == child.id)) {
           _folders.add(child);
@@ -347,13 +361,266 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  Future<void> _lock() => _act(() async {
+    VaultSessionScope.read(context)?.lock();
+    final catalog = _catalog;
+    setState(() {
+      _catalog = null;
+      _selecting = false;
+      _selected.clear();
+      _rows.clear();
+      _folders.clear();
+      _search.clear();
+      _loadedScope = null;
+      _hasMore = false;
+    });
+    if (catalog != null) await _closeCatalog(catalog);
+  });
+
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
+      await _lock();
+      if (!mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Tresorpasswort geändert.')));
     }
   }
+
+  bool get _managed => Platform.isIOS || Platform.isAndroid;
+
+  Future<void> _import(
+    ProviderArchiveArtifacts artifacts,
+    String? parent,
+  ) async {
+    final catalog = _catalog;
+    if (catalog == null) throw StateError('Vault is locked');
+    final store = ManagedLocalFiles(widget.vault);
+    await store.store(artifacts);
+    try {
+      await catalog.putFile(artifacts.manifest, parent: parent);
+    } on Object {
+      await store.remove(artifacts.manifest.objectId);
+      rethrow;
+    }
+    if (mounted) await _load();
+  }
+
+  Future<void> _openFile(CatalogItem item) async {
+    if (_busy) return;
+    if (!_managed || !await ManagedLocalFiles(widget.vault).contains(item.id)) {
+      if (mounted) await _showDetails(item);
+      return;
+    }
+    if (!mounted) return;
+    await _act(() async {
+      final password = await showLocalVaultPassword(context);
+      if (password == null || !mounted) return;
+      final verified = await ManagedLocalFiles(
+        widget.vault,
+      ).open(item.id, password);
+      var exported = false;
+      final original = verified.files.single;
+      final image = ResizeImage(FileImage(original), width: 900);
+      try {
+        if (!mounted) return;
+        final export = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            scrollable: true,
+            title: Text(item.name),
+            content:
+                item.size != null &&
+                    item.size! <= 8 * 1024 * 1024 &&
+                    RegExp(
+                      r'\.(png|jpe?g|webp)$',
+                      caseSensitive: false,
+                    ).hasMatch(item.name)
+                ? Image(
+                    image: image,
+                    height: 220,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) =>
+                        const Text('Vorschau nicht verfügbar'),
+                  )
+                : Text(_fileSize(dialog, verified.manifest.size)),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('Schließen'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('In Dateien sichern'),
+              ),
+            ],
+          ),
+        );
+        if (export != true || !mounted) return;
+        TvlManifest.checkName(item.name);
+        final file = item.name == verified.manifest.name
+            ? original
+            : await original.rename('${verified.directory.path}/${item.name}');
+        exported = await const NativeDocumentSources().export([file.path]);
+      } finally {
+        await image.evict();
+        await _discardArchive(verified, exported: exported);
+      }
+    });
+  }
+
+  static Future<void> _discardArchive(
+    ProviderArchiveArtifacts artifacts, {
+    bool exported = false,
+  }) async {
+    TransferActivity.instance.finishExport(
+      artifacts.directory,
+      exported: exported,
+    );
+    try {
+      if (await artifacts.directory.exists()) {
+        await artifacts.directory.delete(recursive: true);
+      }
+    } on FileSystemException {
+      // Private cache remains eligible for OS cleanup.
+    }
+  }
+
+  Future<void> _fileAction(CatalogItem item, _FileAction action) async {
+    final catalog = _catalog;
+    if (catalog == null || _busy) return;
+    final store = ManagedLocalFiles(widget.vault);
+    switch (action) {
+      case _FileAction.rename:
+        final name = await showDialog<String>(
+          context: context,
+          builder: (_) => _FolderNameDialog(initial: item.name, file: true),
+        );
+        if (!mounted || name == null || name == item.name) return;
+        await _act(() async {
+          TvlManifest.checkName(name);
+          await catalog.updateFile(item, name: name, parent: item.parent);
+          await _load();
+        });
+      case _FileAction.move:
+      case _FileAction.copy:
+        final target = await showCatalogFolderDestination(context, catalog);
+        if (!mounted || target == null) return;
+        if (action == _FileAction.move) {
+          if (target.parent == item.parent) return;
+          await _act(() async {
+            await catalog.updateFile(
+              item,
+              name: item.name,
+              parent: target.parent,
+            );
+            await _load();
+          });
+          return;
+        }
+        await _act(() async {
+          final password = await showLocalVaultPassword(context);
+          if (password == null || !mounted) return;
+          final verified = await store.open(item.id, password);
+          try {
+            final copy = await store.copy(
+              verified,
+              name: item.name,
+              password: password,
+            );
+            try {
+              await _import(copy, target.parent);
+              TransferActivity.instance.finishExport(
+                copy.directory,
+                exported: true,
+              );
+            } on Object {
+              await _discardArchive(copy);
+              rethrow;
+            }
+          } finally {
+            await _discardArchive(verified);
+          }
+        });
+      case _FileAction.delete:
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('Datei löschen'),
+            content: Text('Soll „${item.name}“ gelöscht werden?'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('Abbrechen'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('Löschen'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true) return;
+        await _act(() async {
+          await catalog.deleteFile(item.id);
+          await store.remove(item.id);
+          await _load();
+        });
+    }
+  }
+
+  void _toggleFile(CatalogItem item) {
+    setState(() {
+      if (!_selected.remove(item.id)) _selected.add(item.id);
+    });
+  }
+
+  Future<void> _moveSelection() async {
+    final catalog = _catalog;
+    if (catalog == null || _busy) return;
+    final items = _rows
+        .where(
+          (item) =>
+              item.kind == CatalogItemKind.file && _selected.contains(item.id),
+        )
+        .toList();
+    if (items.isEmpty) return;
+    final target = await showCatalogFolderDestination(context, catalog);
+    if (!mounted || target == null) return;
+    await _act(() async {
+      try {
+        for (final item in items) {
+          if (item.parent != target.parent) {
+            await catalog.updateFile(
+              item,
+              name: item.name,
+              parent: target.parent,
+            );
+          }
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _selecting = false;
+            _selected.clear();
+          });
+          await _load();
+        }
+      }
+    });
+  }
+
+  Widget _fileMenu(CatalogItem item) => PopupMenuButton<_FileAction>(
+    tooltip: 'Dateiaktionen',
+    enabled: !_busy,
+    onSelected: (action) => _fileAction(item, action),
+    itemBuilder: (_) => const [
+      PopupMenuItem(value: _FileAction.rename, child: Text('Umbenennen')),
+      PopupMenuItem(value: _FileAction.move, child: Text('Verschieben')),
+      PopupMenuItem(value: _FileAction.copy, child: Text('Kopieren')),
+      PopupMenuItem(value: _FileAction.delete, child: Text('Löschen')),
+    ],
+  );
 
   Future<void> _showDetails(CatalogItem item) => showDialog<void>(
     context: context,
@@ -407,11 +674,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
     final folder = _folders.lastOrNull;
     final breadcrumbs = [
-      'Lokale Dateien',
+      _cloud ? 'Cloud' : 'Lokale Dateien',
       ..._folders
           .take(_folders.isEmpty ? 0 : _folders.length - 1)
           .map((folder) => folder.name),
     ].join(' / ');
+    final entries = (sorted ? _rows.take(_visibleRows) : _rows)
+        .where((item) => !_cloud || item.kind == CatalogItemKind.folder)
+        .toList();
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -422,13 +692,54 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           ),
         if (_busy) const LinearProgressIndicator(),
         if (catalog == null) _vaultLockTile(context, ios),
+        if (catalog != null && widget.telegram?.liveApproved == true) ...[
+          SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(
+                value: false,
+                icon: Icon(Icons.phone_iphone),
+                label: Text('Lokal'),
+              ),
+              ButtonSegment(
+                value: true,
+                icon: Icon(Icons.cloud_outlined),
+                label: Text('Cloud'),
+              ),
+            ],
+            selected: {_cloud},
+            onSelectionChanged: _busy
+                ? null
+                : (value) {
+                    _searchDebounce?.cancel();
+                    setState(() {
+                      _cloud = value.single;
+                      _selecting = false;
+                      _selected.clear();
+                      _search.clear();
+                      _folders.clear();
+                      _rows.clear();
+                      _hasMore = false;
+                    });
+                    unawaited(_act(_load));
+                  },
+          ),
+          const SizedBox(height: 12),
+        ],
         if (catalog != null && !ios)
           TextButton(
             onPressed: _busy ? null : _changePassword,
             child: const Text('Tresorpasswort ändern'),
           ),
         if (ios && catalog == null) const SizedBox(height: 16),
-        _fileActions(ios, parent),
+        if (catalog != null || !ios)
+          Offstage(
+            offstage: _cloud,
+            child: ExcludeFocus(
+              excluding: _cloud,
+              child: _fileActions(ios, parent),
+            ),
+          ),
         if (catalog != null) ...[
           if (ios) const SizedBox(height: 20) else const Divider(),
           TextField(
@@ -453,7 +764,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
             onChanged: (_) {
               _searchDebounce?.cancel();
-              setState(() => _searchPending = false);
+              setState(() {
+                _searchPending = false;
+                _selected.clear();
+              });
               _searchDebounce = Timer(const Duration(milliseconds: 180), () {
                 if (!mounted) return;
                 if (_busy) {
@@ -486,7 +800,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                               style: theme.textTheme.bodySmall,
                             ),
                           Text(
-                            folder?.name ?? 'Lokale Dateien',
+                            folder?.name ??
+                                (_cloud ? 'Cloud' : 'Lokale Dateien'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleMedium?.copyWith(
@@ -497,7 +812,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                       )
                     : Text(
                         _folders.isEmpty
-                            ? 'Lokale Dateien'
+                            ? (_cloud ? 'Cloud' : 'Lokale Dateien')
                             : _folders.map((folder) => folder.name).join(' / '),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -522,9 +837,41 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 onPressed: _busy ? null : () => _edit(),
                 icon: const Icon(Icons.create_new_folder_outlined),
               ),
+              IconButton(
+                tooltip: _grid ? 'Listenansicht' : 'Rasteransicht',
+                icon: Icon(
+                  _grid ? Icons.view_list_outlined : Icons.grid_view_rounded,
+                ),
+                onPressed: () => setState(() => _grid = !_grid),
+              ),
               if (ios) _vaultMenu(),
             ],
           ),
+          if (_managed &&
+              !_cloud &&
+              entries.any((item) => item.kind == CatalogItemKind.file))
+            Wrap(
+              alignment: WrapAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => setState(() {
+                          _selecting = !_selecting;
+                          _selected.clear();
+                        }),
+                  child: Text(_selecting ? 'Fertig' : 'Auswählen'),
+                ),
+                if (_selecting)
+                  TextButton.icon(
+                    onPressed: _busy || _selected.isEmpty
+                        ? null
+                        : _moveSelection,
+                    icon: const Icon(Icons.drive_file_move_outlined),
+                    label: Text('Verschieben (${_selected.length})'),
+                  ),
+              ],
+            ),
           if (_sortOverflow)
             ListTile(
               title: Semantics(
@@ -535,7 +882,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 ),
               ),
             ),
-          if (_rows.isEmpty && !_busy)
+          if (entries.isEmpty && !_busy && !_cloud)
             if (ios)
               Card(
                 child: Padding(
@@ -561,16 +908,77 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               )
             else
               const ListTile(title: Text('Keine Einträge')),
-          if (_rows.isNotEmpty)
+          if (_grid && entries.isNotEmpty)
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final columns = constraints.maxWidth >= 520 ? 3 : 2;
+                const gap = 8.0;
+                final width =
+                    (constraints.maxWidth - gap * (columns - 1)) / columns;
+                final colors = Theme.of(context).colorScheme;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final item in entries)
+                      SizedBox(
+                        width: width,
+                        child: Card(
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: _busy
+                                ? null
+                                : () {
+                                    if (item.kind == CatalogItemKind.folder) {
+                                      _navigate(item);
+                                    } else {
+                                      if (_selecting) {
+                                        _toggleFile(item);
+                                      } else {
+                                        _openFile(item);
+                                      }
+                                    }
+                                  },
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(
+                                    item.kind == CatalogItemKind.folder
+                                        ? Icons.folder_rounded
+                                        : _selecting
+                                        ? _selected.contains(item.id)
+                                              ? Icons.check_circle
+                                              : Icons.radio_button_unchecked
+                                        : Icons.description_outlined,
+                                    color: colors.primary,
+                                    size: 30,
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    item.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          if (!_grid && entries.isNotEmpty)
             Material(
               color: ios ? theme.colorScheme.surface : Colors.transparent,
               borderRadius: ios ? BorderRadius.circular(16) : null,
               clipBehavior: ios ? Clip.antiAlias : Clip.none,
               child: Column(
                 children: [
-                  for (final (index, item)
-                      in (sorted ? _rows.take(_visibleRows) : _rows)
-                          .indexed) ...[
+                  for (final (index, item) in entries.indexed) ...[
                     if (ios && index > 0) const Divider(height: 1, indent: 56),
                     if (item.kind == CatalogItemKind.folder)
                       _LocalFolderRow(
@@ -579,6 +987,13 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                         enabled: !_busy,
                         onOpen: () => _navigate(item),
                         onAction: (action) => _folderAction(item, action),
+                      )
+                    else if (_selecting)
+                      CheckboxListTile(
+                        key: ValueKey((item.kind, item.id)),
+                        value: _selected.contains(item.id),
+                        title: Text(item.name),
+                        onChanged: _busy ? null : (_) => _toggleFile(item),
                       )
                     else
                       ListTile(
@@ -593,14 +1008,22 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                         subtitle: ios && item.size != null
                             ? Text(_fileSize(context, item.size!))
                             : null,
-                        onTap: ios && !_busy ? () => _showDetails(item) : null,
-                        trailing: IconButton(
-                          tooltip: 'Dateidetails',
-                          onPressed: _busy ? null : () => _showDetails(item),
-                          icon: Icon(
-                            ios ? Icons.chevron_right : Icons.info_outline,
-                          ),
-                        ),
+                        onTap: (ios || _managed) && !_busy
+                            ? () => _openFile(item)
+                            : null,
+                        trailing: _managed
+                            ? _fileMenu(item)
+                            : IconButton(
+                                tooltip: 'Dateidetails',
+                                onPressed: _busy
+                                    ? null
+                                    : () => _showDetails(item),
+                                icon: Icon(
+                                  ios
+                                      ? Icons.chevron_right
+                                      : Icons.info_outline,
+                                ),
+                              ),
                       ),
                   ],
                 ],
@@ -613,14 +1036,16 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                   : () => _act(() => _load(next: true)),
               child: const Text('Weitere Einträge'),
             ),
-          if (_search.text.trim().isEmpty &&
-              widget.telegram?.liveApproved == true)
+          if (_cloud && widget.telegram?.liveApproved == true)
             VirtualTopics(
               key: ValueKey(parent),
               catalog: catalog,
               vault: widget.vault,
               workspace: widget.telegram!,
               parent: parent,
+              embedded: true,
+              query: _search.text.trim(),
+              grid: _grid,
             ),
         ],
       ],
@@ -683,9 +1108,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   PopupMenuButton<String> _vaultMenu() => PopupMenuButton<String>(
     tooltip: 'Tresoroptionen',
     enabled: !_busy,
-    onSelected: (_) => _changePassword(),
-    itemBuilder: (_) => const [
-      PopupMenuItem(value: 'password', child: Text('Tresorpasswort ändern')),
+    onSelected: (action) => action == 'lock' ? _lock() : _changePassword(),
+    itemBuilder: (_) => [
+      if (_catalog != null)
+        const PopupMenuItem(value: 'lock', child: Text('Tresor sperren')),
+      const PopupMenuItem(
+        value: 'password',
+        child: Text('Tresorpasswort ändern'),
+      ),
     ],
   );
 
@@ -693,6 +1123,9 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final actions = LocalFileActions(
       key: const ValueKey('local-archive-actions'),
       vault: widget.vault,
+      onImported: _catalog == null || !_managed
+          ? null
+          : (archive) => _import(archive, parent),
       onEncrypted: _catalog == null
           ? null
           : (manifest) => _register(manifest, parent),
@@ -821,7 +1254,9 @@ class _LocalFolderRowState extends State<_LocalFolderRow> {
 }
 
 class _FolderNameDialog extends StatefulWidget {
-  const _FolderNameDialog({this.initial});
+  const _FolderNameDialog({this.initial, this.file = false});
+
+  final bool file;
   final String? initial;
 
   @override
@@ -843,11 +1278,19 @@ class _FolderNameDialogState extends State<_FolderNameDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.initial == null ? 'Neuer Ordner' : 'Ordner umbenennen'),
+    title: Text(
+      widget.file
+          ? 'Datei umbenennen'
+          : widget.initial == null
+          ? 'Neuer Ordner'
+          : 'Ordner umbenennen',
+    ),
     content: TextField(
       autofocus: true,
       controller: _name,
-      decoration: const InputDecoration(labelText: 'Ordnername'),
+      decoration: InputDecoration(
+        labelText: widget.file ? 'Dateiname' : 'Ordnername',
+      ),
       onSubmitted: (_) => _submit(),
     ),
     actions: [

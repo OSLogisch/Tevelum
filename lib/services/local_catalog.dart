@@ -17,6 +17,7 @@ enum _Action {
   move,
   delete,
   putFile,
+  deleteFile,
   topicPlacements,
   topicsInFolder,
   moveTopics,
@@ -129,6 +130,24 @@ final class LocalCatalog {
         'modified': manifest.modified,
         'parent': parent,
       });
+
+  Future<void> updateFile(
+    CatalogItem item, {
+    required String name,
+    String? parent,
+  }) => _request(_Action.putFile, {
+    'id': item.id,
+    'name': name,
+    'mime': item.mime,
+    'size': item.size,
+    'uploaded': item.uploaded,
+    'modified': item.modified,
+    'parent': parent,
+    'order': item.order,
+  });
+
+  Future<void> deleteFile(String id) =>
+      _request(_Action.deleteFile, {'id': id});
 
   Future<void> close() async {
     if (_closed) return;
@@ -247,7 +266,11 @@ final class LocalCatalog {
                 uploaded: data['uploaded'] as DateTime?,
                 modified: data['modified'] as DateTime?,
                 parent: data['parent'] as String?,
+                order: data['order'] as int? ?? 0,
               );
+              result = null;
+            case _Action.deleteFile:
+              active.deleteFile(data['id']! as String);
               result = null;
             case _Action.topicPlacements:
               result = active.topicPlacements(

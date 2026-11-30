@@ -9,6 +9,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium_sumo.dart';
 import 'package:tevelum/adapters/platform/document_sources.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/managed_local_files.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tvl_core/tvl_core.dart';
 
@@ -58,6 +60,40 @@ void main() {
       expect(await root.list().length, 2);
     },
   );
+  test('retains encrypted imports beyond the staging lifetime', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'tevelum-managed-local-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final staging = await root.createTemp('staging-');
+    final library = DynamicLibrary.open('libsodium.so.23');
+    final sodium = await SodiumSumoInit.init(() => library);
+    final master = sodium.secureRandom(32);
+    addTearDown(master.dispose);
+    final archive = ProviderArchive(
+      TvlArchive(sodium, TvlCodec(sodium, library)),
+      sodium,
+      staging,
+    );
+    final encrypted = await archive.encrypt(
+      master,
+      _Source('fixture.bin', Uint8List.fromList([1, 2, 3])),
+      fragmentBytes: 140,
+    );
+    final id = encrypted.manifest.objectId;
+    final store = ManagedLocalFiles(LocalVault(directory: () async => root));
+    expect(await store.contains(id), isFalse);
+    await store.store(encrypted);
+    await staging.delete(recursive: true);
+    expect(await store.contains(id), isTrue);
+    expect(
+      await Directory('${root.path}/local-files/$id').list().length,
+      encrypted.files.length,
+    );
+    await store.remove(id);
+    expect(await store.contains(id), isFalse);
+  });
+
   test(
     'rejects insufficient cache before reading any document bytes',
     () async {

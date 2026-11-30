@@ -2,7 +2,7 @@ name: Native iOS and iPadOS unsigned package
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/tevelum-storage-ui]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:
@@ -32,13 +32,17 @@ on:
         description: Exact GNU gperf version
         required: true
         type: string
+      include_telegram_production_dc:
+        description: Build a separate private IPA with live Telegram production DCs enabled
+        type: boolean
+        default: false
       include_telegram_test_dc:
         description: Build a separate SideStore IPA for official Telegram test DCs
         type: boolean
         default: false
 
 concurrency:
-  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
+  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || (inputs.include_telegram_production_dc || github.ref == 'refs/heads/codex/tevelum-storage-ui') && 'production-dc' || 'public' }}
   cancel-in-progress: true
 
 permissions:
@@ -122,11 +126,15 @@ jobs:
           (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
       - name: Build and verify the unsigned device packages
         env:
+          BUILD_TELEGRAM_PRODUCTION_DC: ${{ (inputs.include_telegram_production_dc || github.ref == 'refs/heads/codex/tevelum-storage-ui') }}
           BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
         run: |
           variants=(public)
           if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
             variants+=(telegram-test)
+          fi
+          if [ "$BUILD_TELEGRAM_PRODUCTION_DC" = true ]; then
+            variants+=(telegram-production)
           fi
           native=build/native/ios-arm64
           staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
@@ -139,6 +147,10 @@ jobs:
               args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
               package=build/tevelum-ios-telegram-test-dc
               ipa=Tevelum-Telegram-Test.ipa
+            elif [ "$variant" = telegram-production ]; then
+              args+=(--dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
+              package=build/tevelum-ios-telegram-production
+              ipa=Tevelum-Telegram-Production.ipa
             fi
             flutter build ios "${args[@]}"
             git diff --exit-code -- pubspec.lock
@@ -175,6 +187,13 @@ jobs:
         with:
           name: tevelum-ios-telegram-test-dc
           path: build/tevelum-ios-telegram-test-dc/
+          if-no-files-found: error
+          compression-level: 6
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: (inputs.include_telegram_production_dc || github.ref == 'refs/heads/codex/tevelum-storage-ui')
+        with:
+          name: tevelum-ios-telegram-production
+          path: build/tevelum-ios-telegram-production/
           if-no-files-found: error
           compression-level: 6
   ios-storage-simulator:

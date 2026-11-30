@@ -10,13 +10,20 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/platform/windows_archive_files.dart';
 import '../../services/local_archive_jobs.dart';
 import '../../services/local_vault.dart';
+import '../../services/provider_archive.dart';
 import 'mobile_file_actions.dart';
 import 'vault_password_dialog.dart';
 
 class LocalFileActions extends StatefulWidget {
-  const LocalFileActions({super.key, required this.vault, this.onEncrypted});
+  const LocalFileActions({
+    super.key,
+    required this.vault,
+    this.onEncrypted,
+    this.onImported,
+  });
 
   final LocalVault vault;
+  final Future<void> Function(ProviderArchiveArtifacts)? onImported;
   final Future<void> Function(TvlManifest)? onEncrypted;
 
   @override
@@ -233,6 +240,7 @@ class _LocalFileActionsState extends State<LocalFileActions> {
       return MobileFileActions(
         vault: widget.vault,
         onEncrypted: widget.onEncrypted,
+        onImported: widget.onImported,
       );
     }
     if (!LocalArchiveJobs.supportsNativePaths) return const SizedBox.shrink();

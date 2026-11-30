@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_setup_dialog.dart';
+import '../features/files/vault_password_dialog.dart';
 import '../features/messaging/telegram_chats.dart';
 import '../features/settings/telegram_settings.dart';
 import '../features/transfers/transfer_list.dart';
@@ -46,7 +47,7 @@ enum _Section {
   };
 }
 
-class TevelumApp extends StatelessWidget {
+class TevelumApp extends StatefulWidget {
   const TevelumApp({
     super.key,
     this.vault,
@@ -59,11 +60,38 @@ class TevelumApp extends StatelessWidget {
   final bool offline;
 
   @override
+  State<TevelumApp> createState() => _TevelumAppState();
+}
+
+class _TevelumAppState extends State<TevelumApp> {
+  final _session = VaultSession();
+
+  @override
+  void didUpdateWidget(TevelumApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.vault, widget.vault)) _session.lock();
+  }
+
+  @override
+  void dispose() {
+    _session.lock();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => MaterialApp(
+    builder: (_, child) => VaultSessionScope(session: _session, child: child!),
     title: 'Tevelum',
     theme: _theme(Brightness.light),
     darkTheme: _theme(Brightness.dark),
-    home: _Workspace(vault: vault, telegram: telegram, offline: offline),
+    themeMode: defaultTargetPlatform == TargetPlatform.iOS
+        ? ThemeMode.dark
+        : ThemeMode.system,
+    home: _Workspace(
+      vault: widget.vault,
+      telegram: widget.telegram,
+      offline: widget.offline,
+    ),
   );
 
   static ThemeData _theme(Brightness brightness) {
@@ -83,11 +111,11 @@ class TevelumApp extends StatelessWidget {
             const Color(0xff6952a3),
           )
         : (
-            const Color(0xff101420),
-            const Color(0xff1a2131),
-            const Color(0xffeef1fa),
-            const Color(0xffa9b8ff),
-            const Color(0xffc5b0ff),
+            const Color(0xff15182e),
+            const Color(0xff232843),
+            const Color(0xfff1efff),
+            const Color(0xffa7c9ff),
+            const Color(0xffd1bafa),
           );
     final base = ThemeData(
       brightness: brightness,
@@ -398,32 +426,52 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
 
       final scaffold = Scaffold(
         appBar: ios ? null : AppBar(title: const Text('Tevelum')),
-        body: Row(
-          children: [
-            if (!compact)
-              SafeArea(
-                bottom: false,
-                child: NavigationRail(
-                  backgroundColor: ios ? colorScheme.surface : null,
-                  extended: constraints.maxWidth >= 1000,
-                  labelType: constraints.maxWidth >= 1000
-                      ? NavigationRailLabelType.none
-                      : NavigationRailLabelType.all,
-                  selectedIndex: _section.index,
-                  onDestinationSelected: _select,
-                  destinations: [
-                    for (final section in _Section.values)
-                      NavigationRailDestination(
-                        icon: Icon(ios ? section.iosIcon : section.icon),
-                        selectedIcon: ios ? Icon(section.iosActiveIcon) : null,
-                        label: Text(ios ? section.iosLabel : section.label),
-                      ),
-                  ],
+        body: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: ios
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color(0xff1a1c34),
+                      Color(0xff182947),
+                      Color(0xff29223e),
+                    ],
+                  )
+                : null,
+          ),
+          child: Row(
+            children: [
+              if (!compact)
+                SafeArea(
+                  bottom: false,
+                  child: NavigationRail(
+                    backgroundColor: ios ? colorScheme.surface : null,
+                    extended: constraints.maxWidth >= 1000,
+                    labelType: constraints.maxWidth >= 1000
+                        ? NavigationRailLabelType.none
+                        : NavigationRailLabelType.all,
+                    selectedIndex: _section.index,
+                    onDestinationSelected: _select,
+                    destinations: [
+                      for (final section in _Section.values)
+                        NavigationRailDestination(
+                          icon: Icon(ios ? section.iosIcon : section.icon),
+                          selectedIcon: ios
+                              ? Icon(section.iosActiveIcon)
+                              : null,
+                          label: Text(ios ? section.iosLabel : section.label),
+                        ),
+                    ],
+                  ),
                 ),
+              // Width changes in Split View should not dispose the open catalog.
+              Expanded(
+                key: const ValueKey('workspace-content'),
+                child: content,
               ),
-            // Width changes in Split View should not dispose the open catalog.
-            Expanded(key: const ValueKey('workspace-content'), child: content),
-          ],
+            ],
+          ),
         ),
         bottomNavigationBar: !compact
             ? null
@@ -523,10 +571,7 @@ class _VaultWelcome extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Verschlüssele Dateien mit deinem eigenen Schlüssel. '
-              'Dein Tresor funktioniert auch offline.',
-            ),
+            const Text('Dein verschlüsselter Speicher.'),
             const SizedBox(height: 24),
             FilledButton(
               onPressed: create,
@@ -536,8 +581,6 @@ class _VaultWelcome extends StatelessWidget {
               onPressed: recover,
               child: const Text('Tresor wiederherstellen'),
             ),
-            const SizedBox(height: 16),
-            Text(_telegramNotice, style: theme.textTheme.bodySmall),
           ],
         ),
       ),

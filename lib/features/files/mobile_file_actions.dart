@@ -18,9 +18,15 @@ typedef _PendingExport = ({
 /// Mobile providers receive only a completed, verified local result after an
 /// explicit export. A cancelled picker leaves that result available to retry.
 class MobileFileActions extends StatefulWidget {
-  const MobileFileActions({super.key, required this.vault, this.onEncrypted});
+  const MobileFileActions({
+    super.key,
+    required this.vault,
+    this.onEncrypted,
+    this.onImported,
+  });
 
   final LocalVault vault;
+  final Future<void> Function(ProviderArchiveArtifacts)? onImported;
   final Future<void> Function(TvlManifest)? onEncrypted;
 
   @override
@@ -42,6 +48,7 @@ class _MobileFileActionsState extends State<MobileFileActions> {
 
   Future<void> _prepare(bool restore) => _run(() async {
     final onEncrypted = widget.onEncrypted;
+    final onImported = widget.onImported;
     final leases = await _picker.pick(multiple: restore);
     try {
       if (!mounted || leases.isEmpty) return;
@@ -70,6 +77,21 @@ class _MobileFileActionsState extends State<MobileFileActions> {
             );
       if (!mounted) {
         await _delete(result);
+        return;
+      }
+      if (!restore && onImported != null) {
+        var imported = false;
+        try {
+          await onImported(result);
+          imported = true;
+          if (mounted) setState(() => _notice = 'Datei hinzugefügt.');
+        } finally {
+          TransferActivity.instance.finishExport(
+            result.directory,
+            exported: imported,
+          );
+          if (!imported) await _delete(result);
+        }
         return;
       }
       setState(() {
@@ -176,17 +198,24 @@ class _MobileFileActionsState extends State<MobileFileActions> {
       children: [
         if (pending == null) ...[
           ListTile(
-            leading: const Icon(Icons.lock_outline),
-            title: const Text('Lokale Datei verschlüsseln'),
-            subtitle: const Text(
-              'Benötigt zusätzlichen Speicher für den Export.',
+            leading: const Icon(Icons.add_rounded),
+            title: Text(
+              widget.onImported == null
+                  ? 'Lokale Datei verschlüsseln'
+                  : 'Datei hinzufügen',
             ),
             onTap: _busy ? null : () => _prepare(false),
           ),
-          ListTile(
-            leading: const Icon(Icons.restore),
-            title: const Text('TVL-Datei wiederherstellen'),
-            onTap: _busy ? null : () => _prepare(true),
+          ExpansionTile(
+            leading: const Icon(Icons.more_horiz_rounded),
+            title: const Text('Weitere Optionen'),
+            children: [
+              ListTile(
+                leading: const Icon(Icons.restore),
+                title: const Text('TVL-Datei wiederherstellen'),
+                onTap: _busy ? null : () => _prepare(true),
+              ),
+            ],
           ),
         ] else ...[
           FilledButton(

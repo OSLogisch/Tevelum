@@ -2,8 +2,33 @@ import 'package:flutter/material.dart';
 
 import 'vault_secret_field.dart';
 
-Future<String?> showLocalVaultPassword(BuildContext context) =>
-    showDialog<String>(
+/// In-memory credential for worker APIs that still unwrap the vault themselves.
+class VaultSession {
+  String? password;
+
+  void lock() => password = null;
+}
+
+class VaultSessionScope extends InheritedWidget {
+  const VaultSessionScope({
+    super.key,
+    required this.session,
+    required super.child,
+  });
+
+  final VaultSession session;
+
+  static VaultSession? read(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<VaultSessionScope>()?.session;
+
+  @override
+  bool updateShouldNotify(VaultSessionScope oldWidget) =>
+      !identical(session, oldWidget.session);
+}
+
+Future<String?> showLocalVaultPassword(BuildContext context) async =>
+    VaultSessionScope.read(context)?.password ??
+    await showDialog<String>(
       context: context,
       builder: (_) => const _PasswordDialog(),
     );

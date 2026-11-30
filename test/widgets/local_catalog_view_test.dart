@@ -74,7 +74,7 @@ void main() {
 
     Future<void> focusFirstFolder() async {
       await tester.tap(search);
-      for (var index = 0; index < 3; index++) {
+      for (var index = 0; index < 4; index++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();
       }
@@ -114,6 +114,26 @@ void main() {
     });
     await _waitForCatalog(tester, find.text('Keine Einträge'));
     expect(find.byTooltip('Eine Ebene nach oben'), findsOneWidget);
+    await _disposeCatalog(tester);
+  }, skip: !Platform.isLinux);
+
+  testWidgets('opens folders in grid view and returns to the list', (
+    tester,
+  ) async {
+    await _openFolderCatalog(tester);
+    await tester.tap(find.byTooltip('Rasteransicht'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Listenansicht'), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.text('Privat')));
+    await _waitForCatalog(tester, find.text('Keine Einträge'));
+    expect(find.byTooltip('Eine Ebene nach oben'), findsOneWidget);
+    await tester.runAsync(
+      () => tester.tap(find.byTooltip('Eine Ebene nach oben')),
+    );
+    await _waitForCatalog(tester, find.text('Projekte'));
+    await tester.tap(find.byTooltip('Listenansicht'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ListTile, 'Projekte'), findsOneWidget);
     await _disposeCatalog(tester);
   }, skip: !Platform.isLinux);
 
@@ -345,7 +365,7 @@ void main() {
       );
       final reportY = tester.getTopLeft(actionFor('Bericht.txt')).dy;
       final unknownY = tester.getTopLeft(actionFor('Unbekannt.bin')).dy;
-      final tabsToReport = reportY < unknownY ? 5 : 6;
+      final tabsToReport = reportY < unknownY ? 6 : 7;
       for (var index = 0; index < tabsToReport; index++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();

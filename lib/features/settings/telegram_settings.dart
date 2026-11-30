@@ -26,6 +26,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   final _apiId = TextEditingController();
   final _apiHash = TextEditingController();
   final _input = TextEditingController();
+  final _phone = TextEditingController();
+  final _password = TextEditingController();
+  String? _groupName;
+  bool _showConfiguration = false;
   var _autoOpen = true;
   var _working = false;
   var _configured = false;
@@ -46,8 +50,21 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         setState(() {
           _configured = autoOpen != null;
           if (autoOpen != null) _autoOpen = autoOpen;
+          if (_scope != group) _groupName = null;
           _scope = group;
         });
+      }
+      final workspace = widget.workspace;
+      final storage = workspace?.storage;
+      if (group != null && storage != null) {
+        try {
+          final inspected = await storage.inspectGroup(group);
+          if (mounted && _scope == inspected.scope) {
+            setState(() => _groupName = inspected.title);
+          }
+        } on StorageTransportException {
+          // The saved group remains selectable while disconnected.
+        }
       }
     } on Object {
       if (mounted)
@@ -60,6 +77,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     _apiId.dispose();
     _apiHash.dispose();
     _input.dispose();
+    _phone.dispose();
+    _password.dispose();
     super.dispose();
   }
 
@@ -159,8 +178,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         void submitLogin() {
           if (_working) return;
           _run(() {
-            final input = _input.text;
-            _input.clear();
+            final input = switch (step) {
+              TelegramAuthStep.phone => normalizeTelegramPhone(_phone.text),
+              TelegramAuthStep.password => _password.text,
+              _ => _input.text,
+            };
+            if (step == TelegramAuthStep.password) _password.clear();
             return switch (step) {
               TelegramAuthStep.phone => auth.submitPhone(input),
               TelegramAuthStep.code => auth.submitCode(input),
@@ -188,11 +211,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             else
               title,
             const SizedBox(height: 8),
-            Text(
-              workspace.useTestDc
-                  ? 'Telegram-Testserver. Nur reservierte Testnummern und synthetische Dateien verwenden.'
-                  : 'Tevelum ist unabhängig und verbindet dein Gerät über die Telegram-API.',
-            ),
+            if (workspace.useTestDc) const Text('Telegram-Testserver'),
             const SizedBox(height: 16),
             if (_error case final error?)
               Semantics(
@@ -235,7 +254,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 ),
               if (isIOS && state.onlineReady) ...[
                 const SizedBox(height: 16),
-                Text('Dateiablage', style: theme.textTheme.titleMedium),
+                Text(
+                  _groupName ?? 'Dateiablage',
+                  style: theme.textTheme.titleMedium,
+                ),
               ],
               if (state.onlineReady)
                 OutlinedButton(
@@ -268,9 +290,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 step == TelegramAuthStep.password) ...[
               TextField(
                 key: ValueKey(step),
-                controller: _input,
+                controller: switch (step) {
+                  TelegramAuthStep.phone => _phone,
+                  TelegramAuthStep.password => _password,
+                  _ => _input,
+                },
                 enabled: !_working,
-                obscureText: step != TelegramAuthStep.phone,
+                obscureText: step == TelegramAuthStep.password,
                 autocorrect: false,
                 enableSuggestions: false,
                 keyboardType: switch (step) {
@@ -290,13 +316,40 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                       }
                     : null,
                 textInputAction: isIOS ? TextInputAction.go : null,
-                onSubmitted: isIOS ? (_) => submitLogin() : null,
+                onSubmitted: (_) => submitLogin(),
+                inputFormatters: [
+                  if (step == TelegramAuthStep.phone)
+                    FilteringTextInputFormatter.allow(RegExp(r'[+0-9 ()-]')),
+                  if (step == TelegramAuthStep.code)
+                    FilteringTextInputFormatter.digitsOnly,
+                ],
                 decoration: InputDecoration(labelText: _label(state)),
               ),
               const SizedBox(height: 8),
-              FilledButton(
-                onPressed: _working ? null : submitLogin,
-                child: const Text('Weiter'),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  TextButton.icon(
+                    icon: const Icon(Icons.arrow_back_rounded),
+                    label: const Text('Zurück'),
+                    onPressed: _working
+                        ? null
+                        : () => _run(() async {
+                            _input.clear();
+                            await auth.close();
+                            if (step == TelegramAuthStep.phone) {
+                              if (mounted)
+                                setState(() => _showConfiguration = true);
+                            } else {
+                              await workspace.start();
+                            }
+                          }),
+                  ),
+                  FilledButton(
+                    onPressed: _working ? null : submitLogin,
+                    child: const Text('Weiter'),
+                  ),
+                ],
               ),
             ] else if (registration != null)
               FilledButton(
@@ -339,7 +392,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               const Text(
                 'Telegram verlangt eine zusätzliche Prüfung. Du kannst lokal weiterarbeiten.',
               )
-            else if (_configured)
+            else if (_configured && !_showConfiguration)
               FilledButton(
                 onPressed: _working ? null : () => _run(workspace.start),
                 child: Text(
@@ -387,6 +440,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                           autoOpen: _autoOpen,
                         );
                         if (mounted) {
+                          _showConfiguration = false;
                           _apiId.clear();
                           _apiHash.clear();
                         }
@@ -394,65 +448,75 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 child: const Text('Telegram verbinden'),
               ),
             ],
-            TextButton.icon(
-              icon: const Icon(Icons.copy_rounded),
-              label: const Text('Verbindungsdiagnose kopieren'),
-              onPressed: () async {
-                await Clipboard.setData(
-                  ClipboardData(text: workspace.connectionReport()),
-                );
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Verbindungsdiagnose kopiert.'),
-                    ),
-                  );
-                }
-              },
-            ),
-            if (_configured) ...[
-              const SizedBox(height: 12),
-              if (isIOS) ...[
-                const Divider(),
-                const SizedBox(height: 8),
-                Text('Sitzung', style: theme.textTheme.titleMedium),
-              ],
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                value: _autoOpen,
-                onChanged: _working
-                    ? null
-                    : (value) => _run(() => workspace.setAutoOpen(value)),
-                title: const Text('Telegram beim Start öffnen'),
-              ),
-              OutlinedButton(
-                onPressed: _working ? null : () => _run(workspace.workOffline),
-                child: const Text('Offline arbeiten'),
-              ),
-              if (step == TelegramAuthStep.ready)
-                OutlinedButton(
-                  onPressed: _working ? null : () => _run(auth.logout),
-                  child: const Text('Von Telegram abmelden'),
-                ),
-              TextButton(
-                onPressed: _working ? null : () => _remove(workspace),
-                child: const Text('Nur von diesem Gerät entfernen'),
-              ),
-            ],
-            if (_scope case final scope? when workspace.canReadGroup(scope))
-              if (widget.vault case final vault?)
-                OutlinedButton.icon(
-                  onPressed: _working
-                      ? null
-                      : () => showOfflineRemoteCatalog(
-                          context,
-                          vault,
-                          scope,
-                          workspace: workspace,
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: const Text('Erweiterte Einstellungen'),
+              children: [
+                TextButton.icon(
+                  icon: const Icon(Icons.copy_rounded),
+                  label: const Text('Verbindungsdiagnose kopieren'),
+                  onPressed: () async {
+                    await Clipboard.setData(
+                      ClipboardData(text: workspace.connectionReport()),
+                    );
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Verbindungsdiagnose kopiert.'),
                         ),
-                  icon: const Icon(Icons.inventory_2_outlined),
-                  label: const Text('Gespeicherten Telegram-Katalog öffnen'),
+                      );
+                    }
+                  },
                 ),
+                if (_configured) ...[
+                  const SizedBox(height: 12),
+                  if (isIOS) ...[
+                    const Divider(),
+                    const SizedBox(height: 8),
+                    Text('Sitzung', style: theme.textTheme.titleMedium),
+                  ],
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    value: _autoOpen,
+                    onChanged: _working
+                        ? null
+                        : (value) => _run(() => workspace.setAutoOpen(value)),
+                    title: const Text('Telegram beim Start öffnen'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _working
+                        ? null
+                        : () => _run(workspace.workOffline),
+                    child: const Text('Offline arbeiten'),
+                  ),
+                  if (step == TelegramAuthStep.ready)
+                    OutlinedButton(
+                      onPressed: _working ? null : () => _run(auth.logout),
+                      child: const Text('Von Telegram abmelden'),
+                    ),
+                  TextButton(
+                    onPressed: _working ? null : () => _remove(workspace),
+                    child: const Text('Nur von diesem Gerät entfernen'),
+                  ),
+                ],
+                if (_scope case final scope? when workspace.canReadGroup(scope))
+                  if (widget.vault case final vault?)
+                    OutlinedButton.icon(
+                      onPressed: _working
+                          ? null
+                          : () => showOfflineRemoteCatalog(
+                              context,
+                              vault,
+                              scope,
+                              workspace: workspace,
+                            ),
+                      icon: const Icon(Icons.inventory_2_outlined),
+                      label: const Text(
+                        'Gespeicherten Telegram-Katalog öffnen',
+                      ),
+                    ),
+              ],
+            ),
           ],
         );
         if (!isIOS) return connection;
@@ -516,8 +580,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   String? _problem(TelegramAuthProblem? problem) => switch (problem) {
     null => null,
-    TelegramAuthProblem.invalidPhone => 'Die Telefonnummer ist ungültig.',
-    TelegramAuthProblem.invalidCode => 'Der Bestätigungscode ist falsch.',
+    TelegramAuthProblem.invalidPhone =>
+      'Gib die Nummer mit internationaler Vorwahl ein, etwa +49 für Deutschland.',
+    TelegramAuthProblem.invalidCode =>
+      'Prüfe den zuletzt erhaltenen Bestätigungscode und versuche es erneut.',
     TelegramAuthProblem.expiredCode => 'Der Bestätigungscode ist abgelaufen.',
     TelegramAuthProblem.invalidPassword =>
       'Das Telegram-2FA-Passwort ist falsch.',
@@ -546,4 +612,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       'Telegram hat nicht rechtzeitig geantwortet.',
     _ => 'Die Telegram-Sitzung ist derzeit nicht verfügbar.',
   };
+}
+
+/// Accepts pasted international numbers and the common 00 dialing prefix.
+String normalizeTelegramPhone(String input) {
+  final compact = input.trim().replaceAll(RegExp(r'[ ()-]'), '');
+  return compact.startsWith('00') ? '+${compact.substring(2)}' : compact;
 }
