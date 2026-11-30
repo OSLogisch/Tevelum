@@ -23,7 +23,7 @@ Die Ursache der ursprünglichen kontoübergreifenden Abmeldung bleibt offen. Fü
 
 ## Verifikation und verbleibende Risiken
 
-Die Regressionstests verwenden ausschließlich eine simulierte TDLib-Verbindung. Sie prüfen Schlüsselduplikate bei einer Speicheranfrage, gesperrte Transporte, eine verspätete Kontoantwort und einen Neustart mit gesperrtem Profil. `git diff --check` war erfolgreich. Die lokale Flutter-Ausführung scheiterte beim Download des Dart-SDK mit HTTP 403. Die Tests müssen im Offline-Job des Pull Requests bestätigt werden.
+Die Regressionstests verwenden ausschließlich eine simulierte TDLib-Verbindung. Sie prüfen Schlüsselduplikate bei einer Speicheranfrage, gesperrte Transporte, eine verspätete Kontoantwort und einen Neustart mit gesperrtem Profil. Der WASM-Port von dart_style hat alle geänderten Dart-Dateien geparst und formatiert. `git diff --check` war erfolgreich. Die lokale Flutter-Ausführung scheiterte beim Download des Dart-SDK mit HTTP 403. Die Tests müssen im Offline-Job des Pull Requests bestätigt werden.
 
 Ein Entzug, der nur andere Geräte betrifft, kann für Tevelum unsichtbar bleiben. Vor dem ersten Lauf eines Bestandsprofils mit dieser Version fehlt der neue Autorisierungsvermerk. Wenn der geschützte Speicher das Schreiben der Sperre verweigert, sperrt der laufende Controller das Profil weiterhin und meldet den Speicherfehler. Prozessübergreifende Persistenz ist in diesem Fehlerfall unbestätigt. Eine unerwartete Zustandsrückkehr kann auch auf einen lokalen Datenverlust zurückgehen. Tevelum sperrt vorsorglich und überlässt die Entscheidung zur ausdrücklich bestätigten lokalen Bereinigung dem Nutzer.
 

@@ -416,13 +416,17 @@ void main() {
     tester,
   ) async {
     const scope = (accountId: 42, chatId: -12);
-    final (workspace, wire) = (await tester.runAsync(() async {
-      final wire = _Wire();
+    final (workspace, wires) = (await tester.runAsync(() async {
+      final wires = <_Wire>[];
       final workspace = TelegramWorkspace(
         liveApproved: true,
         secrets: fixture.secrets,
         directories: fixture.directories,
-        createClient: () => TdlibClient(() => wire),
+        createClient: () {
+          final wire = _Wire();
+          wires.add(wire);
+          return TdlibClient(() => wire);
+        },
       );
       await workspace.configure(
         apiId: 1,
@@ -432,11 +436,12 @@ void main() {
       final ready = workspace.auth.states.firstWhere(
         (state) => state.onlineReady,
       );
+      final wire = wires.last;
       wire.connection('Ready');
       wire.replies['getMe'] = {'@type': 'user', 'id': scope.accountId};
       wire.auth('Ready');
       await ready.timeout(const Duration(seconds: 2));
-      return (workspace, wire);
+      return (workspace, wires);
     }))!;
     try {
       await tester.pumpWidget(
@@ -486,10 +491,13 @@ void main() {
 
       Future<void> switchAccount(int id) async {
         await tester.runAsync(() async {
+          await workspace.auth.close();
+          await workspace.start();
+          final wire = wires.last;
           final ready = workspace.auth.states.firstWhere(
             (state) => state.accountId == id,
           );
-          wire.auth('WaitPhoneNumber');
+          wire.connection('Ready');
           wire.replies['getMe'] = {'@type': 'user', 'id': id};
           wire.auth('Ready');
           await ready.timeout(const Duration(seconds: 2));
@@ -522,7 +530,7 @@ void main() {
           final changed = workspace.auth.states.firstWhere(
             (state) => state.connection == expected,
           );
-          wire.connection(native);
+          wires.last.connection(native);
           await changed.timeout(const Duration(seconds: 2));
         });
         await tester.pumpAndSettle();
@@ -538,7 +546,7 @@ void main() {
       await switchAccount(42);
       expect(find.text('Private Testgruppe'), findsNothing);
       expect(confirm, findsNothing);
-      final previousRequestCount = wire.requests.length;
+      final previousRequestCount = wires.last.requests.length;
       await expectLater(
         workspace.selectGroup(scope, authorization: authorization),
         throwsA(
@@ -549,7 +557,7 @@ void main() {
           ),
         ),
       );
-      expect(wire.requests, hasLength(previousRequestCount));
+      expect(wires.last.requests, hasLength(previousRequestCount));
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(workspace.auth.dispose);
@@ -599,7 +607,7 @@ void main() {
   test(
     'retains the explicitly bound backup topic in the selected scope',
     () async {
-      final wire = _Wire();
+      var wire = _Wire();
       final workspace = TelegramWorkspace(
         liveApproved: true,
         secrets: fixture.secrets,
@@ -646,8 +654,9 @@ void main() {
       expect(await workspace.readGroup(), topic.scope);
       expect(await workspace.readBackupTopic(), topic);
 
-      wire.auth('WaitPhoneNumber');
-      await Future<void>.delayed(Duration.zero);
+      await workspace.auth.close();
+      wire = _Wire();
+      await workspace.start();
       wire.replies['getMe'] = {'@type': 'user', 'id': 43};
       final switched = workspace.auth.states.firstWhere(
         (state) => state.accountId == 43,
