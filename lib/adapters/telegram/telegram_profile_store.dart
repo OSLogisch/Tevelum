@@ -14,6 +14,7 @@ enum TelegramProfileError {
   configurationConflict,
   sessionCleanupPending,
   sessionInUse,
+  sessionRevoked,
 }
 
 final class TelegramProfileException implements Exception {
@@ -75,6 +76,8 @@ final class TelegramProfile {
 enum _SessionState {
   unprovisioned,
   provisioned,
+  authorized,
+  revoked,
   logoutPending,
   cleanup,
   cleanupAndForget,
@@ -198,6 +201,11 @@ final class TelegramProfileStore {
       if (record.cleanupPending) {
         throw const TelegramProfileException(
           TelegramProfileError.sessionCleanupPending,
+        );
+      }
+      if (record.state == _SessionState.revoked) {
+        throw const TelegramProfileException(
+          TelegramProfileError.sessionRevoked,
         );
       }
       final keyId = _databaseKeyId(profileId);
@@ -409,14 +417,19 @@ final class TelegramSession {
 
   bool get pendingLogout => _record.state == _SessionState.logoutPending;
 
-  Future<void> markLogoutPending() {
+  bool get wasAuthorized => _record.state == _SessionState.authorized;
+
+  Future<void> markAuthorized() => _markState(_SessionState.authorized);
+  Future<void> markRevoked() => _markState(_SessionState.revoked);
+  Future<void> markLogoutPending() => _markState(_SessionState.logoutPending);
+
+  Future<void> _markState(_SessionState state) {
     _checkUsable();
     return _enqueue(() async {
-      final updated = _ProfileRecord(
-        _record.config,
-        _record.autoOpen,
-        _SessionState.logoutPending,
-      );
+      if (_record.state == state || _record.state == _SessionState.revoked) {
+        return;
+      }
+      final updated = _ProfileRecord(_record.config, _record.autoOpen, state);
       await _store._writeRecord(_profileId, updated);
       _record = updated;
     });
