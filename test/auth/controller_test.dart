@@ -1121,6 +1121,36 @@ void main() {
   );
 
   test(
+    'a TDLib-initiated logout issues no logout request and preserves local state',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+
+      wire.auth('LoggingOut');
+      await fixture.until(TelegramAuthStep.loggingOut);
+      await expectLater(auth.logout(), throwsStateError);
+      await wire.finish();
+      await fixture.until(TelegramAuthStep.failed);
+
+      expect(auth.state.problem, TelegramAuthProblem.sessionRevoked);
+      expect(wire.requests.map((request) => request['@type']), [
+        'setTdlibParameters',
+        'getMe',
+      ]);
+      expect(fixture.directories.prepared, isTrue);
+      final report = fixture.diagnostics.report(
+        testDc: false,
+        authorization: auth.state.step.name,
+      );
+      expect(report, contains('TDLib-Autorisierung: loggingOut'));
+      expect(report, isNot(contains('Tevelum-Anfrage: logOut')));
+    },
+  );
+
+  test(
     'online logout resolves only after TDLib closes and cleanup finishes',
     () async {
       await auth.start(fixture.profileId);
@@ -1141,6 +1171,11 @@ void main() {
       await pending;
       expect(finished, isTrue);
       expect(fixture.directories.prepared, isFalse);
+      final report = fixture.diagnostics.report(
+        testDc: false,
+        authorization: auth.state.step.name,
+      );
+      expect(report, contains('Tevelum-Anfrage: logOut'));
     },
   );
 

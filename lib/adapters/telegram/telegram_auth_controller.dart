@@ -311,6 +311,7 @@ final class TelegramAuthController {
   void _authorization(_AuthRun run, TdlibAuthState value) {
     if (_run != run) return;
     final step = value.step;
+    diagnostics?.authorizationState(step);
     if (step == TdlibAuthStep.closed) {
       final remove = run.sawLoggingOut && run.logoutSent;
       if (remove) run.logoutConfirmed = true;
@@ -470,6 +471,7 @@ final class TelegramAuthController {
       if (!_canIdentify(run, identification)) return;
       final problem = _failure(error);
       if (problem == TelegramAuthProblem.sessionRevoked) {
+        diagnostics?.fail(error);
         unawaited(_shutdown(run, TelegramAuthStep.failed, problem: problem));
         return;
       }
@@ -653,7 +655,7 @@ final class TelegramAuthController {
     if (run == null || session == null || run.stopping) {
       throw StateError('No active Telegram session');
     }
-    if (!run.authorized) {
+    if (!run.authorized || run.sawLoggingOut) {
       throw StateError('Telegram session is not authorized');
     }
     if (!run.pendingLogout) {
@@ -690,8 +692,11 @@ final class TelegramAuthController {
 
   Future<bool> _requestLogout(_AuthRun run) async {
     await run.opened.future;
-    if (run.stopping || !run.authorized) return run.logoutConfirmed;
+    if (run.stopping || !run.authorized || !run.pendingLogout) {
+      return run.logoutConfirmed;
+    }
     if (run.logoutSent) return true;
+    if (run.sawLoggingOut) return false;
     if (run.connection == TelegramConnection.offline) {
       _publish(
         TelegramAuthStep.loggingOut,
@@ -701,6 +706,7 @@ final class TelegramAuthController {
     }
     run.logoutSent = true;
     try {
+      diagnostics?.logoutRequested();
       await run.client!.request({'@type': 'logOut'});
       return true;
     } on Exception catch (error) {

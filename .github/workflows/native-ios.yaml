@@ -36,13 +36,9 @@ on:
         description: Build a separate SideStore IPA for official Telegram test DCs
         type: boolean
         default: false
-      include_telegram_live:
-        description: Build a separate IPA for private verification with a regular Telegram account
-        type: boolean
-        default: false
 
 concurrency:
-  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}-${{ (inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live')) && 'live' || 'standard' }}
+  group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
   cancel-in-progress: true
 
 permissions:
@@ -51,8 +47,8 @@ permissions:
 jobs:
   native-ios:
     if: >-
-      ${{ github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc' ||
-          github.event.label.name == 'telegram-live' }}
+      ${{ !contains(github.event.pull_request.labels.*.name, 'telegram-live') &&
+          (github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc') }}
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -129,14 +125,10 @@ jobs:
       - name: Build and verify the unsigned device packages
         env:
           BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
-          BUILD_TELEGRAM_LIVE: ${{ inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live') }}
         run: |
           variants=(public)
           if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
             variants+=(telegram-test)
-          fi
-          if [ "$BUILD_TELEGRAM_LIVE" = true ]; then
-            variants+=(telegram-live)
           fi
           native=build/native/ios-arm64
           staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
@@ -149,10 +141,6 @@ jobs:
               args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
               package=build/tevelum-ios-telegram-test-dc
               ipa=Tevelum-Telegram-Test.ipa
-            elif [ "$variant" = telegram-live ]; then
-              args+=(--dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
-              package=build/tevelum-ios-telegram-live
-              ipa=Tevelum-Telegram-Live.ipa
             fi
             flutter build ios "${args[@]}"
             git diff --exit-code -- pubspec.lock
@@ -191,16 +179,9 @@ jobs:
           path: build/tevelum-ios-telegram-test-dc/
           if-no-files-found: error
           compression-level: 6
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live')
-        with:
-          name: tevelum-ios-telegram-live
-          path: build/tevelum-ios-telegram-live/
-          if-no-files-found: error
-          compression-level: 6
   ios-storage-simulator:
     if: >-
-      ${{ inputs.include_telegram_live ||
+      ${{ inputs.include_telegram_test_dc ||
           contains(github.event.pull_request.labels.*.name, 'telegram-live') ||
           contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
     runs-on: macos-15
@@ -209,6 +190,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Select Xcode 26.2 for the iOS simulator
+        run: |
+          for xcode in /Applications/Xcode*.app; do
+            if DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version | grep -Fxq 'Build version 17C52'; then
+              echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
       - name: Set up Flutter
         run: |
           git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -218,12 +208,12 @@ jobs:
         run: |
           simulator=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
-          runtimes = json.load(sys.stdin)["devices"]
-          print(next(device["udid"] for runtime, devices in reversed(list(runtimes.items()))
-                     if ".iOS-" in runtime for device in devices
+          devices = json.load(sys.stdin)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-2"]
+          print(next(device["udid"] for device in devices
                      if device["name"].startswith("iPhone") and device["isAvailable"]))
           ')
           xcrun simctl boot "$simulator"
+          open -a "$DEVELOPER_DIR/Applications/Simulator.app" --args -CurrentDeviceUDID "$simulator"
           xcrun simctl bootstatus "$simulator" -b
           flutter pub get --enforce-lockfile
           flutter test --verbose --reporter expanded --no-pub \

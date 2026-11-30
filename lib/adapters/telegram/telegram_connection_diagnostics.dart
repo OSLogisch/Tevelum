@@ -38,6 +38,14 @@ final class TelegramConnectionDiagnostics {
     _append('setAuthenticationPhoneNumber $result / connection $connection');
   }
 
+  void authorizationState(TdlibAuthStep step) {
+    _append('TDLib-Autorisierung: ${step.name}');
+  }
+
+  void logoutRequested() {
+    _append('Tevelum-Anfrage: logOut');
+  }
+
   void fail(Object error, {TelegramSetupStage? operation}) {
     final detail = switch (error) {
       DeviceSecretStoreException() => [
