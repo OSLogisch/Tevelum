@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
+import 'package:tevelum/adapters/telegram/telegram_connection_diagnostics.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
 import 'package:tevelum/app/tevelum_app.dart';
 import 'package:tevelum/features/settings/storage_group_dialog.dart';
@@ -144,6 +146,7 @@ class _Fixture {
   final secrets = _Secrets();
   final directories = _Directories();
   final wires = <_Wire>[];
+  final diagnostics = TelegramConnectionDiagnostics();
   late final profiles = TelegramProfileStore(
     secrets: secrets,
     directories: directories,
@@ -159,6 +162,7 @@ class _Fixture {
     deviceModel: 'Synthetic fixture',
     useTestDc: useTestDc,
     appVersion: '0.0.0',
+    diagnostics: diagnostics,
     now: () => now,
   );
   var now = DateTime.utc(2026);
@@ -192,6 +196,97 @@ void main() {
   });
 
   tearDown(() => auth.dispose());
+
+  test(
+    'QR authorization uses the existing client and survives reopening',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.auth('WaitPhoneNumber');
+      await fixture.until(TelegramAuthStep.phone);
+
+      const requestType = 'requestQrCodeAuthentication';
+      wire.deferred.add(requestType);
+      final request = auth.requestQrLogin();
+      await expectLater(auth.submitPhone('+61400000000'), throwsStateError);
+      final sent = wire.requests.singleWhere((r) => r['@type'] == requestType);
+      expect(sent['other_user_ids'], isEmpty);
+      wire.respond(sent, {'@type': 'ok'});
+      await request;
+
+      const oldLink = 'tg://login?token=YWJj';
+      const newLink = 'tg://login?token=ZGVm';
+      final first = auth.states.firstWhere((state) => state.qrLink == oldLink);
+      wire.auth('WaitOtherDeviceConfirmation', {'link': oldLink});
+      await first;
+      final renewed = auth.states.firstWhere(
+        (state) => state.qrLink == newLink,
+      );
+      wire.auth('WaitOtherDeviceConfirmation', {'link': newLink});
+      await renewed;
+      final report = fixture.diagnostics.report(
+        testDc: false,
+        authorization: auth.state.step.name,
+      );
+      expect(report, contains('TDLib / otherDevice'));
+      expect(report, isNot(contains(oldLink)));
+      expect(report, isNot(contains(newLink)));
+
+      wire.auth('WaitPassword');
+      await fixture.until(TelegramAuthStep.password);
+      expect(auth.state.qrLink, isNull);
+      await auth.submitPassword('fixture');
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+      expect(fixture.wires, hasLength(1));
+      await auth.close();
+
+      await auth.start(fixture.profileId);
+      final reopened = fixture.wire;
+      reopened.replies['getMe'] = {'@type': 'user', 'id': 42};
+      reopened.auth('Ready');
+      await fixture.until(TelegramAuthStep.ready);
+      expect(auth.state.accountId, 42);
+      expect(
+        reopened.requests.map((r) => r['@type']),
+        unorderedEquals(['setTdlibParameters', 'getMe']),
+      );
+    },
+  );
+
+  test('a timed-out phone request blocks further auth input', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    wire.deferred.add('setAuthenticationPhoneNumber');
+
+    fakeAsync((clock) {
+      var finished = false;
+      unawaited(auth.submitPhone('+61400000000').then((_) => finished = true));
+      clock.elapse(const Duration(seconds: 31));
+      expect(finished, isTrue);
+    });
+
+    expect(auth.state.problem, TelegramAuthProblem.timeout);
+    await expectLater(auth.requestQrLogin(), throwsStateError);
+    expect(
+      wire.requests.map((r) => r['@type']),
+      unorderedEquals(['setTdlibParameters', 'setAuthenticationPhoneNumber']),
+    );
+  });
+
+  test('malformed QR updates cannot be displayed', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    await auth.requestQrLogin();
+    wire.auth('WaitOtherDeviceConfirmation', {'link': 'https://example.org'});
+    await fixture.until(TelegramAuthStep.qr);
+    expect(auth.state.qrLink, isNull);
+  });
 
   test(
     'test-DC authorization rejects production phone numbers locally',
