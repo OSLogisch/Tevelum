@@ -1,0 +1,52 @@
+name: iOS simulator diagnostics
+on:
+  push:
+    branches: [codex/tevelum-ios-simulator-11]
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Select the device build's Xcode and an iOS 26.2 simulator
+        run: |
+          for xcode in /Applications/Xcode*.app; do
+            if DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version | grep -Fxq 'Build version 17C52'; then
+              echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+              echo "SIMULATOR_APP=$xcode/Contents/Developer/Applications/Simulator.app" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
+      - name: Boot the iPhone simulator
+        run: |
+          simulator=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-2"]
+          print(next(device["udid"] for device in devices if device["name"].startswith("iPhone") and device["isAvailable"]))
+          ')
+          echo "SIMULATOR_ID=$simulator" >> "$GITHUB_ENV"
+          xcrun simctl boot "$simulator"
+          open -a "$SIMULATOR_APP" --args -CurrentDeviceUDID "$simulator"
+          xcrun simctl bootstatus "$simulator" -b
+      - name: Set up Flutter and run the integration test
+        timeout-minutes: 13
+        run: |
+          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = db50e20168db8fee486b9abf32fc912de3bc5b6a
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter pub get --enforce-lockfile
+          flutter test --verbose --reporter expanded --no-pub \
+            integration_test/native_storage_test.dart -d "$SIMULATOR_ID"
+      - name: Read simulator process diagnostics
+        if: failure() && env.SIMULATOR_ID != ''
+        run: |
+          xcrun simctl spawn "$SIMULATOR_ID" log show --last 12m \
+            --predicate 'process == "Runner" OR eventMessage CONTAINS "app.tevelum.tevelum"' \
+            --style compact | tail -150
