@@ -10,6 +10,7 @@ enum TelegramAuthStep {
   offline,
   opening,
   phone,
+  qr,
   code,
   password,
   extraVerification,
@@ -58,6 +59,7 @@ final class TelegramAuthState {
     this.code,
     this.accountId,
     this.verificationStatus,
+    this.qrLink,
   });
 
   final TelegramAuthStep step;
@@ -66,6 +68,7 @@ final class TelegramAuthState {
   final TelegramCodeInfo? code;
   final int? accountId;
   final TdlibAuthStep? verificationStatus;
+  final String? qrLink;
 
   bool get onlineReady =>
       step == TelegramAuthStep.ready && connection == TelegramConnection.online;
@@ -109,6 +112,11 @@ final class TelegramAuthController {
 
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
+
+  bool get inputAwaitingTdlib {
+    final run = _run;
+    return run != null && run.timedOutInputGeneration == run.authGeneration;
+  }
 
   ({String text, int minAge})? get testRegistrationTerms =>
       useTestDc && state.verificationStatus == TdlibAuthStep.registration
@@ -301,6 +309,7 @@ final class TelegramAuthController {
             code: state.code,
             accountId: state.accountId,
             verificationStatus: state.verificationStatus,
+            qrLink: state.qrLink,
           );
           if (run.pendingLogout &&
               run.authorized &&
@@ -341,7 +350,10 @@ final class TelegramAuthController {
     final step = value.step;
     final previousStep = run.tdlibStep;
     run.tdlibStep = step;
-    if (step != previousStep) run.authGeneration++;
+    if (step != previousStep) {
+      run.authGeneration++;
+      diagnostics?.tdlibAuthorization(step);
+    }
     if (step == TdlibAuthStep.closed) {
       final remove = run.sawLoggingOut && run.logoutSent;
       if (remove) run.logoutConfirmed = true;
@@ -408,6 +420,7 @@ final class TelegramAuthController {
       case TdlibAuthStep.ready:
         if (run.authorized) return;
         run.authorized = true;
+        _publish(TelegramAuthStep.opening);
         if (run.pendingLogout) {
           _publish(TelegramAuthStep.loggingOut);
           unawaited(_requestLogout(run));
@@ -430,10 +443,16 @@ final class TelegramAuthController {
       case TdlibAuthStep.registration:
         run.registrationTerms = value.registrationTerms;
         _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
+      case TdlibAuthStep.otherDevice:
+        final link = value.qrLink;
+        final valid =
+            link != null &&
+            link.length <= 512 &&
+            RegExp(r'^tg://login[?]token=[A-Za-z0-9_-]+={0,2}$').hasMatch(link);
+        _publish(TelegramAuthStep.qr, qrLink: valid ? link : null);
       case TdlibAuthStep.emailAddress:
       case TdlibAuthStep.emailCode:
       case TdlibAuthStep.premiumPurchase:
-      case TdlibAuthStep.otherDevice:
       case TdlibAuthStep.unsupported:
         _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
     }
@@ -546,6 +565,11 @@ final class TelegramAuthController {
       state.step != TelegramAuthStep.loggingOut &&
       state.step != TelegramAuthStep.closing;
 
+  Future<void> requestQrLogin() => _submit(TelegramAuthStep.phone, {
+    '@type': 'requestQrCodeAuthentication',
+    'other_user_ids': <int>[],
+  });
+
   Future<void> submitPhone(String phone) => _submit(
     TelegramAuthStep.phone,
     {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
@@ -603,7 +627,9 @@ final class TelegramAuthController {
         run.pendingLogout) {
       throw StateError('Telegram is not waiting for this input');
     }
-    if (run.inputPending) throw StateError('Telegram input is already pending');
+    if (run.inputPending || inputAwaitingTdlib) {
+      throw StateError('Telegram input is already pending');
+    }
     final generation = run.authGeneration;
     final code = state.code;
     final verification = state.verificationStatus;
@@ -621,6 +647,8 @@ final class TelegramAuthController {
     try {
       await run.client!.request(request);
     } on Exception catch (error) {
+      diagnostics?.authInputFailure(error);
+      if (error is TimeoutException) run.timedOutInputGeneration = generation;
       if (!run.stopping &&
           state.step == step &&
           run.authGeneration == generation) {
@@ -790,6 +818,7 @@ final class TelegramAuthController {
     TelegramCodeInfo? code,
     int? accountId,
     TdlibAuthStep? verificationStatus,
+    String? qrLink,
   }) {
     final connection = _run?.connection ?? TelegramConnection.unknown;
     if (step != _state.step ||
@@ -804,6 +833,7 @@ final class TelegramAuthController {
       code: code,
       accountId: accountId,
       verificationStatus: verificationStatus,
+      qrLink: qrLink,
     );
     if (!_states.isClosed) _states.add(_state);
     final run = _run;
@@ -888,6 +918,7 @@ final class _AuthRun {
   bool parametersSent = false;
   ({String text, int minAge})? registrationTerms;
   bool inputPending = false;
+  int? timedOutInputGeneration;
   bool authorized = false;
   Object? identification;
   ({bool online, Object attempt})? requestedPresence;

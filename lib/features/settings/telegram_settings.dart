@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr/qr.dart';
 
 import '../../adapters/platform/device_secret_store.dart';
-
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../adapters/telegram/telegram_profile_store.dart';
 import '../../services/local_vault.dart';
@@ -156,14 +156,15 @@ class _TelegramSettingsState extends State<TelegramSettings> {
         final step = state.step;
         final problem = _problem(state.problem);
         final registration = auth.testRegistrationTerms;
+        final inputBlocked = _working || auth.inputAwaitingTdlib;
         void submitLogin() {
-          if (_working) return;
+          if (inputBlocked) return;
           _run(() {
             final input = _input.text;
             _input.clear();
             return switch (step) {
-              TelegramAuthStep.phone => auth.submitPhone(input),
-              TelegramAuthStep.code => auth.submitCode(input),
+              TelegramAuthStep.phone => auth.submitPhone(input.trim()),
+              TelegramAuthStep.code => auth.submitCode(input.trim()),
               _ => auth.submitPassword(input),
             };
           });
@@ -266,10 +267,19 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             ] else if (step == TelegramAuthStep.phone ||
                 step == TelegramAuthStep.code ||
                 step == TelegramAuthStep.password) ...[
+              if (step == TelegramAuthStep.phone) ...[
+                OutlinedButton(
+                  onPressed: inputBlocked
+                      ? null
+                      : () => _run(auth.requestQrLogin),
+                  child: const Text('Mit Telegram anmelden'),
+                ),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 key: ValueKey(step),
                 controller: _input,
-                enabled: !_working,
+                enabled: !inputBlocked,
                 obscureText: step != TelegramAuthStep.phone,
                 autocorrect: false,
                 enableSuggestions: false,
@@ -295,12 +305,40 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               ),
               const SizedBox(height: 8),
               FilledButton(
-                onPressed: _working ? null : submitLogin,
-                child: const Text('Weiter'),
+                onPressed: inputBlocked ? null : submitLogin,
+                child: Text(
+                  step == TelegramAuthStep.phone
+                      ? 'Mit Telefonnummer anmelden'
+                      : 'Weiter',
+                ),
               ),
+            ] else if (step == TelegramAuthStep.qr) ...[
+              if (state.qrLink case final link?) ...[
+                if (workspace.useTestDc)
+                  const Text(
+                    'Verwende eine Telegram-Sitzung auf den Testservern.',
+                  ),
+                const Text(
+                  'Öffne Telegram auf einem anderen Gerät. Wähle unter '
+                  'Einstellungen → Geräte die Option zum Verknüpfen eines '
+                  'Geräts und scanne diesen QR-Code.',
+                ),
+                const SizedBox(height: 12),
+                Center(
+                  child: CustomPaint(
+                    size: const Size.square(240),
+                    painter: _TelegramLoginQr(link),
+                    child: const SizedBox.square(
+                      dimension: 240,
+                      child: Semantics(label: 'Telegram-Anmeldecode'),
+                    ),
+                  ),
+                ),
+              ] else
+                const Text('Telegram hat keinen lesbaren QR-Code geliefert.'),
             ] else if (registration != null)
               FilledButton(
-                onPressed: _working
+                onPressed: inputBlocked
                     ? null
                     : () => _run(() async {
                         final accepted = await showDialog<bool>(
@@ -540,7 +578,46 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     TelegramAuthProblem.logoutPending =>
       'Die Abmeldung wird beim nächsten Online-Start fortgesetzt.',
     TelegramAuthProblem.timeout =>
-      'Telegram hat nicht rechtzeitig geantwortet.',
+      'Telegram hat nicht rechtzeitig geantwortet. Warte auf den nächsten Schritt oder schließe die Verbindung über „Offline arbeiten“.',
     _ => 'Die Telegram-Sitzung ist derzeit nicht verfügbar.',
   };
+}
+
+final class _TelegramLoginQr extends CustomPainter {
+  _TelegramLoginQr(this.link);
+
+  final String link;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final image = QrImage(
+      QrCode.fromData(data: link, errorCorrectLevel: QrErrorCorrectLevel.M),
+    );
+    final module = (size.shortestSide / (image.moduleCount + 8))
+        .floorToDouble();
+    final offset = ((size.shortestSide - image.moduleCount * module) / 2)
+        .floorToDouble();
+    final paint = Paint()..color = Colors.white;
+    canvas.drawRect(Offset.zero & size, paint);
+    paint.color = Colors.black;
+    paint.isAntiAlias = false;
+    for (var row = 0; row < image.moduleCount; row++) {
+      for (var column = 0; column < image.moduleCount; column++) {
+        if (image.isDark(row, column)) {
+          canvas.drawRect(
+            Rect.fromLTWH(
+              offset + column * module,
+              offset + row * module,
+              module,
+              module,
+            ),
+            paint,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TelegramLoginQr oldDelegate) => link != oldDelegate.link;
 }

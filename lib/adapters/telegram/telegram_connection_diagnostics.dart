@@ -50,6 +50,19 @@ final class TelegramConnectionDiagnostics {
     _append('${stage?.name ?? 'setup'} failed: $detail');
   }
 
+  void tdlibAuthorization(TdlibAuthStep step) {
+    _append('TDLib / ${step.name}');
+  }
+
+  void authInputFailure(Exception error) {
+    final detail = switch (error) {
+      TdlibRequestError() => 'TDLib code ${error.code}',
+      TimeoutException() => 'timeout',
+      _ => 'requestFailed',
+    };
+    _append('auth input / $detail');
+  }
+
   void authTransition(String step, String connection, String? problem) {
     _append(
       ['auth', step, connection, if (problem != null) problem].join(' / '),
