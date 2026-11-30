@@ -39,6 +39,10 @@ enum TelegramAuthProblem {
   requestFailed,
   nativeTdlib,
   parametersRejected,
+  apiCredentialsRejected,
+  phoneBanned,
+  rateLimited,
+  phoneRequestRejected,
 }
 
 enum TelegramCodeDelivery { telegram, sms, call, fragment, firebase, other }
@@ -502,17 +506,23 @@ final class TelegramAuthController {
       state.step != TelegramAuthStep.loggingOut &&
       state.step != TelegramAuthStep.closing;
 
-  Future<void> submitPhone(String phone) => _submit(
-    TelegramAuthStep.phone,
-    {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
-    invalid:
-        !(useTestDc
+  Future<void> submitPhone(String input) {
+    final phone = input.trim();
+    final valid =
+        (useTestDc
                 ? RegExp(r'^\+99966[1-3]\d{4}$')
                 : RegExp(r'^\+[1-9]\d{1,14}$'))
-            .hasMatch(phone)
-        ? TelegramAuthProblem.invalidPhone
-        : null,
-  );
+            .hasMatch(phone);
+    return _submit(
+      TelegramAuthStep.phone,
+      {
+        '@type': 'setAuthenticationPhoneNumber',
+        'phone_number': phone,
+        'settings': null,
+      },
+      invalid: valid ? null : TelegramAuthProblem.invalidPhone,
+    );
+  }
 
   Future<void> submitCode(String code) => _submit(TelegramAuthStep.code, {
     '@type': 'checkAuthenticationCode',
@@ -552,17 +562,25 @@ final class TelegramAuthController {
     TdlibJson request, {
     TelegramAuthProblem? invalid,
   }) async {
+    final phoneRequest = step == TelegramAuthStep.phone;
+    const phoneStage = TelegramSetupStage.setAuthenticationPhoneNumber;
     final run = _run;
     if (run == null ||
         state.step != step ||
         run.stopping ||
         run.pendingLogout) {
+      if (phoneRequest) {
+        diagnostics?.phoneResult('sessionNotReady', state.connection.name);
+      }
       throw StateError('Telegram is not waiting for this input');
     }
     if (run.inputPending) throw StateError('Telegram input is already pending');
     final code = state.code;
     final verification = state.verificationStatus;
     if (invalid != null) {
+      if (phoneRequest) {
+        diagnostics?.phoneResult('invalidInput', run.connection.name);
+      }
       _publish(
         step,
         problem: invalid,
@@ -574,12 +592,34 @@ final class TelegramAuthController {
     run.inputPending = true;
     _publish(step, code: code, verificationStatus: verification);
     try {
-      await run.client!.request(request);
+      if (phoneRequest) {
+        diagnostics?.step(phoneStage);
+        diagnostics?.phoneResult('dispatch', run.connection.name);
+      }
+      await run.client!.request(
+        request,
+        // TDLib allows 60 seconds of MTProto retries for its auth query.
+        timeout: phoneRequest
+            ? const Duration(seconds: 90)
+            : const Duration(seconds: 30),
+      );
+      if (phoneRequest && identical(_run, run) && !run.stopping) {
+        diagnostics?.phoneResult('accepted', run.connection.name);
+      }
     } on Exception catch (error) {
-      if (!run.stopping && state.step == step) {
+      if (identical(_run, run) && !run.stopping) {
+        if (phoneRequest) {
+          diagnostics?.fail(error, operation: phoneStage);
+          diagnostics?.phoneResult('rejected', run.connection.name);
+        }
+      }
+      if (identical(_run, run) && !run.stopping && state.step == step) {
+        final problem = _failure(error);
         _publish(
           step,
-          problem: _failure(error),
+          problem: phoneRequest && problem == TelegramAuthProblem.requestFailed
+              ? TelegramAuthProblem.phoneRequestRejected
+              : problem,
           code: code,
           verificationStatus: verification,
         );
@@ -774,9 +814,18 @@ final class TelegramAuthController {
   }
 
   TelegramAuthProblem _failure(Object error) {
-    if (error is TimeoutException) return TelegramAuthProblem.timeout;
+    if (error is TimeoutException) {
+      return state.connection == TelegramConnection.offline
+          ? TelegramAuthProblem.network
+          : TelegramAuthProblem.timeout;
+    }
+    if (error is TdlibUnavailable) return TelegramAuthProblem.nativeTdlib;
     if (error is TdlibRequestError) {
       final problem = switch (error.authProblem) {
+        TdlibAuthProblem.apiCredentialsRejected =>
+          TelegramAuthProblem.apiCredentialsRejected,
+        TdlibAuthProblem.phoneNumberBanned => TelegramAuthProblem.phoneBanned,
+        TdlibAuthProblem.rateLimited => TelegramAuthProblem.rateLimited,
         TdlibAuthProblem.invalidPhoneNumber => TelegramAuthProblem.invalidPhone,
         TdlibAuthProblem.invalidCode => TelegramAuthProblem.invalidCode,
         TdlibAuthProblem.expiredCode => TelegramAuthProblem.expiredCode,
