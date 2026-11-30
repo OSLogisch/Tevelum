@@ -36,6 +36,10 @@ on:
         description: Build a separate SideStore IPA for official Telegram test DCs
         type: boolean
         default: false
+      include_telegram_live:
+        description: Build a separate IPA for private verification with a regular Telegram account
+        type: boolean
+        default: false
 
 concurrency:
   group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
@@ -46,7 +50,12 @@ permissions:
 
 jobs:
   native-ios:
-    if: github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc'
+    needs: ios-storage-simulator
+    if: >-
+      ${{ !cancelled() &&
+          (needs.ios-storage-simulator.result == 'success' || needs.ios-storage-simulator.result == 'skipped') &&
+          (github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc' ||
+           github.event.label.name == 'telegram-live') }}
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -123,10 +132,14 @@ jobs:
       - name: Build and verify the unsigned device packages
         env:
           BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
+          BUILD_TELEGRAM_LIVE: ${{ inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live') }}
         run: |
           variants=(public)
           if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
             variants+=(telegram-test)
+          fi
+          if [ "$BUILD_TELEGRAM_LIVE" = true ]; then
+            variants+=(telegram-live)
           fi
           native=build/native/ios-arm64
           staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
@@ -139,6 +152,10 @@ jobs:
               args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
               package=build/tevelum-ios-telegram-test-dc
               ipa=Tevelum-Telegram-Test.ipa
+            elif [ "$variant" = telegram-live ]; then
+              args+=(--dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
+              package=build/tevelum-ios-telegram-live
+              ipa=Tevelum-Telegram-Live.ipa
             fi
             flutter build ios "${args[@]}"
             git diff --exit-code -- pubspec.lock
@@ -177,8 +194,18 @@ jobs:
           path: build/tevelum-ios-telegram-test-dc/
           if-no-files-found: error
           compression-level: 6
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.include_telegram_live || contains(github.event.pull_request.labels.*.name, 'telegram-live')
+        with:
+          name: tevelum-ios-telegram-live
+          path: build/tevelum-ios-telegram-live/
+          if-no-files-found: error
+          compression-level: 6
   ios-storage-simulator:
-    if: contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
+    if: >-
+      ${{ inputs.include_telegram_live ||
+          contains(github.event.pull_request.labels.*.name, 'telegram-live') ||
+          contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
     runs-on: macos-15
     timeout-minutes: 20
     steps:

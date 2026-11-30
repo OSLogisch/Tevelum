@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -7,6 +8,8 @@ import 'package:integration_test/integration_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/platform/native_telegram_storage.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/adapters/telegram/tdlib_client.dart';
+import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -78,6 +81,68 @@ void main() {
         }
       } finally {
         if (key != null) key.fillRange(0, key.length, 0);
+        await profiles.removeLocalSession(profileId, forgetConfiguration: true);
+      }
+    },
+  );
+
+  testWidgets(
+    'native iOS profile completes the simulated production login',
+    (_) async {
+      final profiles = TelegramProfileStore(
+        secrets: store,
+        directories: directories,
+      );
+      final profileId = profiles.newProfileId();
+      const phone = '+12025550100';
+      final wire = _PhoneAuthWire(phone);
+      final auth = TelegramAuthController(
+        profiles: profiles,
+        createClient: () => TdlibClient(() => wire),
+        systemLanguageCode: 'de',
+        deviceModel: 'Synthetic iOS fixture',
+        appVersion: '0.0.0',
+      );
+      try {
+        await profiles.configure(
+          profileId,
+          apiId: 1,
+          apiHash: '00000000000000000000000000000000',
+        );
+        Future<void> advance(
+          Future<void> Function() action,
+          TelegramAuthStep step,
+        ) async {
+          final next = auth.states.firstWhere((state) => state.step == step);
+          await action();
+          await next.timeout(const Duration(seconds: 10));
+        }
+
+        await advance(() => auth.start(profileId), TelegramAuthStep.phone);
+        await advance(
+          () => auth.submitPhone('+1 (202) 555-0100'),
+          TelegramAuthStep.emailAddress,
+        );
+        await advance(
+          () => auth.submitEmailAddress('login@example.invalid'),
+          TelegramAuthStep.emailCode,
+        );
+        await advance(
+          () => auth.submitEmailCode('123456'),
+          TelegramAuthStep.code,
+        );
+        await advance(
+          () => auth.submitCode('654321'),
+          TelegramAuthStep.password,
+        );
+        await advance(
+          () => auth.submitPassword('synthetic password'),
+          TelegramAuthStep.ready,
+        );
+        expect(auth.state.accountId, 42);
+        expect(wire.phoneRequests, 1);
+      } finally {
+        await auth.dispose();
         await profiles.removeLocalSession(profileId, forgetConfiguration: true);
       }
     },
@@ -161,5 +226,64 @@ void main() {
         if (await probe.exists()) await probe.delete();
       }
     });
+  }
+}
+
+// Exercises the Dart request lifecycle on an actual iOS engine and native
+// profile. This fixture does not contact Telegram or need API credentials.
+final class _PhoneAuthWire implements TdlibWire {
+  _PhoneAuthWire(this.phone);
+  final String phone;
+  int phoneRequests = 0;
+  final _events = StreamController<TdlibJson>.broadcast();
+
+  @override
+  Stream<TdlibJson> get messages => _events.stream;
+
+  void _auth(String step) => _events.add({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {'@type': 'authorizationState$step'},
+  });
+
+  @override
+  Future<void> start() async => _auth('WaitTdlibParameters');
+
+  @override
+  void send(TdlibJson request) {
+    switch (request['@type']) {
+      case 'setTdlibParameters':
+        expect(request['use_test_dc'], isFalse);
+        _auth('WaitPhoneNumber');
+      case 'setAuthenticationPhoneNumber':
+        expect(request['phone_number'], phone);
+        expect(request['settings'], isNull);
+        phoneRequests++;
+        _auth('WaitEmailAddress');
+      case 'setAuthenticationEmailAddress':
+        expect(request['email_address'], 'login@example.invalid');
+        _auth('WaitEmailCode');
+      case 'checkAuthenticationEmailCode':
+        expect(request['code'], {
+          '@type': 'emailAddressAuthenticationCode',
+          'code': '123456',
+        });
+        _auth('WaitCode');
+      case 'checkAuthenticationCode':
+        expect(request['code'], '654321');
+        _auth('WaitPassword');
+      case 'checkAuthenticationPassword':
+        expect(request['password'], 'synthetic password');
+        _auth('Ready');
+      case 'getMe':
+        _events.add({'@type': 'user', 'id': 42, '@extra': request['@extra']});
+        return;
+      case 'close':
+        _auth('Closed');
+        unawaited(_events.close());
+        return;
+      default:
+        throw StateError('Unexpected test request');
+    }
+    _events.add({'@type': 'ok', '@extra': request['@extra']});
   }
 }

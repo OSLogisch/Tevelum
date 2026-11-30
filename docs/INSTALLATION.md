@@ -212,6 +212,19 @@ App-API-ID und den API-Hash erst auf dem Gerät unter
 Sitzungsdateien gehören weder in Buildargumente noch in Artefakte.
 [Telegram-Client-Bedingungen](https://core.telegram.org/api/terms)
 
+Für die private Installation mit einem regulären Telegram-Konto den
+Release-Build mit Produktionsservern und aktivierter Anmeldung erstellen.
+Anschließend mit dem eigenen Team signieren und installieren.
+
+```sh
+flutter build ios --release --no-codesign --dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true
+```
+
+Für denselben Modus im nativen iOS-Workflow bei einem manuellen Lauf
+`include_telegram_live` auswählen. Das Artefakt
+`tevelum-ios-telegram-live` enthält die unsignierte
+`Tevelum-Telegram-Live.ipa`.
+
 Den Livepfad auf dem iPhone mit einem kontrollierten Konto prüfen
 
 1. Anmelden, App vollständig beenden, neu öffnen und die bestehende

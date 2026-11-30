@@ -163,6 +163,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             _input.clear();
             return switch (step) {
               TelegramAuthStep.phone => auth.submitPhone(input),
+              TelegramAuthStep.emailAddress => auth.submitEmailAddress(input),
+              TelegramAuthStep.emailCode => auth.submitEmailCode(input),
               TelegramAuthStep.code => auth.submitCode(input),
               _ => auth.submitPassword(input),
             };
@@ -264,18 +266,23 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                   child: const Text('Themen der Speichergruppe'),
                 ),
             ] else if (step == TelegramAuthStep.phone ||
+                step == TelegramAuthStep.emailAddress ||
+                step == TelegramAuthStep.emailCode ||
                 step == TelegramAuthStep.code ||
                 step == TelegramAuthStep.password) ...[
               TextField(
                 key: ValueKey(step),
                 controller: _input,
                 enabled: !_working,
-                obscureText: step != TelegramAuthStep.phone,
+                obscureText:
+                    step != TelegramAuthStep.phone &&
+                    step != TelegramAuthStep.emailAddress,
                 autocorrect: false,
                 enableSuggestions: false,
                 keyboardType: switch (step) {
                   TelegramAuthStep.phone => TextInputType.phone,
-                  TelegramAuthStep.code when isIOS => TextInputType.number,
+                  TelegramAuthStep.emailAddress => TextInputType.emailAddress,
+                  TelegramAuthStep.emailCode => TextInputType.number,
                   _ => TextInputType.text,
                 },
                 autofillHints: isIOS
@@ -283,9 +290,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                         TelegramAuthStep.phone => const [
                           AutofillHints.telephoneNumber,
                         ],
-                        TelegramAuthStep.code => const [
-                          AutofillHints.oneTimeCode,
-                        ],
+                        TelegramAuthStep.code || TelegramAuthStep.emailCode =>
+                          const [AutofillHints.oneTimeCode],
                         _ => null,
                       }
                     : null,
@@ -475,6 +481,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   String _label(TelegramAuthState state) => switch (state.step) {
     TelegramAuthStep.phone => 'Telefonnummer mit Ländervorwahl',
+    TelegramAuthStep.emailAddress =>
+      'E-Mail-Adresse für die Telegram-Anmeldung',
+    TelegramAuthStep.emailCode => 'Bestätigungscode aus der E-Mail',
     TelegramAuthStep.password => _telegramTwoFactorLabel,
     _ => switch (state.code?.delivery) {
       TelegramCodeDelivery.telegram => 'Bestätigungscode aus Telegram',
@@ -521,6 +530,14 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     TelegramAuthProblem.expiredCode => 'Der Bestätigungscode ist abgelaufen.',
     TelegramAuthProblem.invalidPassword =>
       'Das Telegram-2FA-Passwort ist falsch.',
+    TelegramAuthProblem.apiCredentialsRejected =>
+      'Telegram lehnt die App-API-Daten ab. Entferne die lokale Telegram-Konfiguration und gib die zusammengehörige API-ID und den API-Hash aus my.telegram.org erneut ein.',
+    TelegramAuthProblem.phoneBanned =>
+      'Telegram hat diese Telefonnummer gesperrt.',
+    TelegramAuthProblem.rateLimited =>
+      'Telegram begrenzt zurzeit die Anmeldeversuche. Warte vor einem erneuten Versuch.',
+    TelegramAuthProblem.phoneRequestRejected =>
+      'Telegram konnte keinen Anmeldecode anfordern. Kopiere die Verbindungsdiagnose.',
     TelegramAuthProblem.nativeTdlib =>
       'Die native TDLib konnte nicht geladen oder initialisiert werden. Kopiere die Verbindungsdiagnose.',
     TelegramAuthProblem.parametersRejected =>
