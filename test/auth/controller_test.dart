@@ -262,12 +262,12 @@ void main() {
     await fixture.until(TelegramAuthStep.phone);
     wire.deferred.add('setAuthenticationPhoneNumber');
 
-    final attempt = fakeAsync((clock) {
-      final attempt = auth.submitPhone('+61400000000');
+    fakeAsync((clock) {
+      var finished = false;
+      unawaited(auth.submitPhone('+61400000000').then((_) => finished = true));
       clock.elapse(const Duration(seconds: 31));
-      return attempt;
+      expect(finished, isTrue);
     });
-    await attempt;
 
     expect(auth.state.problem, TelegramAuthProblem.timeout);
     await expectLater(auth.requestQrLogin(), throwsStateError);
