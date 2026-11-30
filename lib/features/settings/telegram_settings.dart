@@ -521,6 +521,14 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     TelegramAuthProblem.expiredCode => 'Der Bestätigungscode ist abgelaufen.',
     TelegramAuthProblem.invalidPassword =>
       'Das Telegram-2FA-Passwort ist falsch.',
+    TelegramAuthProblem.apiCredentialsRejected =>
+      'Telegram lehnt die App-API-Daten ab. Entferne die lokale Telegram-Konfiguration und gib die zusammengehörige API-ID und den API-Hash aus my.telegram.org erneut ein.',
+    TelegramAuthProblem.phoneBanned =>
+      'Telegram hat diese Telefonnummer gesperrt. Verwende im Testmodus eine andere reservierte Testnummer.',
+    TelegramAuthProblem.rateLimited =>
+      'Telegram begrenzt zurzeit die Anmeldeversuche. Warte vor einem erneuten Versuch.',
+    TelegramAuthProblem.phoneRequestRejected =>
+      'Telegram konnte keinen Anmeldecode anfordern. Kopiere die Verbindungsdiagnose.',
     TelegramAuthProblem.nativeTdlib =>
       'Die native TDLib konnte nicht geladen oder initialisiert werden. Kopiere die Verbindungsdiagnose.',
     TelegramAuthProblem.parametersRejected =>

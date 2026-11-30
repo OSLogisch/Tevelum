@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/telegram/tdlib_client.dart';
 import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
+import 'package:tevelum/adapters/telegram/telegram_connection_diagnostics.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
 import 'package:tevelum/app/tevelum_app.dart';
 import 'package:tevelum/features/settings/storage_group_dialog.dart';
@@ -141,6 +142,7 @@ class _Fixture {
   _Fixture({this.useTestDc = false});
 
   final bool useTestDc;
+  final diagnostics = TelegramConnectionDiagnostics();
   final secrets = _Secrets();
   final directories = _Directories();
   final wires = <_Wire>[];
@@ -158,6 +160,7 @@ class _Fixture {
     systemLanguageCode: 'de',
     deviceModel: 'Synthetic fixture',
     useTestDc: useTestDc,
+    diagnostics: diagnostics,
     appVersion: '0.0.0',
     now: () => now,
   );
@@ -311,6 +314,52 @@ void main() {
       expect(workspace.connectionReport(), isNot(contains(hash)));
       expect(workspace.connectionReport(), isNot(contains('1234567')));
       expect(workspace.connectionReport(), isNot(contains('/sandbox')));
+    },
+  );
+
+  test(
+    'records a redacted phone rejection and permits another attempt',
+    () async {
+      await auth.start(fixture.profileId);
+      final wire = fixture.wire;
+      wire.auth('WaitPhoneNumber');
+      wire.connection('Ready');
+      await fixture.until(TelegramAuthStep.phone);
+      wire.replies['setAuthenticationPhoneNumber'] = {
+        '@type': 'error',
+        'code': 400,
+        'message': 'API_ID_INVALID',
+      };
+      await auth.submitPhone(' +9996611234 ');
+      expect(auth.state.problem, TelegramAuthProblem.apiCredentialsRejected);
+      final request = wire.requests.last;
+      expect(request['phone_number'], '+9996611234');
+      expect(request['settings'], isNull);
+      final report = fixture.diagnostics.report(
+        testDc: true,
+        authorization: auth.state.step.name,
+      );
+      expect(
+        report,
+        contains(
+          'setAuthenticationPhoneNumber failed: TDLib code 400 / apiCredentialsRejected',
+        ),
+      );
+      expect(report, contains('connection online'));
+      expect(report, isNot(contains('9996611234')));
+      expect(report, isNot(contains('API_ID_INVALID')));
+
+      final second = auth.submitPhone('+9996611234');
+      wire.auth('WaitCode');
+      await second;
+      await fixture.until(TelegramAuthStep.code);
+      expect(
+        fixture.diagnostics.report(
+          testDc: true,
+          authorization: auth.state.step.name,
+        ),
+        contains('setAuthenticationPhoneNumber accepted'),
+      );
     },
   );
 

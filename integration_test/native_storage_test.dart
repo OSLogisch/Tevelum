@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -7,6 +8,8 @@ import 'package:integration_test/integration_test.dart';
 import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/platform/native_telegram_storage.dart';
 import 'package:tevelum/adapters/telegram/telegram_profile_store.dart';
+import 'package:tevelum/adapters/telegram/tdlib_client.dart';
+import 'package:tevelum/adapters/telegram/telegram_auth_controller.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -78,6 +81,48 @@ void main() {
         }
       } finally {
         if (key != null) key.fillRange(0, key.length, 0);
+        await profiles.removeLocalSession(profileId, forgetConfiguration: true);
+      }
+    },
+  );
+
+  testWidgets(
+    'native iOS profile reaches code entry through the phone request',
+    (_) async {
+      final profiles = TelegramProfileStore(
+        secrets: store,
+        directories: directories,
+      );
+      final profileId = profiles.newProfileId();
+      const phone = '+9996611234';
+      final wire = _PhoneAuthWire(phone);
+      final auth = TelegramAuthController(
+        profiles: profiles,
+        createClient: () => TdlibClient(() => wire),
+        systemLanguageCode: 'de',
+        deviceModel: 'Synthetic iOS fixture',
+        appVersion: '0.0.0',
+        useTestDc: true,
+      );
+      try {
+        await profiles.configure(
+          profileId,
+          apiId: 1,
+          apiHash: '00000000000000000000000000000000',
+        );
+        final phoneStep = auth.states.firstWhere(
+          (state) => state.step == TelegramAuthStep.phone,
+        );
+        await auth.start(profileId);
+        await phoneStep.timeout(const Duration(seconds: 10));
+        final codeStep = auth.states.firstWhere(
+          (state) => state.step == TelegramAuthStep.code,
+        );
+        await auth.submitPhone(phone);
+        await codeStep.timeout(const Duration(seconds: 10));
+        expect(wire.phoneRequests, 1);
+      } finally {
+        await auth.dispose();
         await profiles.removeLocalSession(profileId, forgetConfiguration: true);
       }
     },
@@ -161,5 +206,46 @@ void main() {
         if (await probe.exists()) await probe.delete();
       }
     });
+  }
+}
+
+// Exercises the Dart request lifecycle on an actual iOS engine and native
+// profile. This fixture does not contact Telegram or need API credentials.
+final class _PhoneAuthWire implements TdlibWire {
+  _PhoneAuthWire(this.phone);
+  final String phone;
+  int phoneRequests = 0;
+  final _events = StreamController<TdlibJson>.broadcast();
+
+  @override
+  Stream<TdlibJson> get messages => _events.stream;
+
+  void _auth(String step) => _events.add({
+    '@type': 'updateAuthorizationState',
+    'authorization_state': {'@type': 'authorizationState$step'},
+  });
+
+  @override
+  Future<void> start() async => _auth('WaitTdlibParameters');
+
+  @override
+  void send(TdlibJson request) {
+    switch (request['@type']) {
+      case 'setTdlibParameters':
+        expect(request['use_test_dc'], isTrue);
+        _auth('WaitPhoneNumber');
+      case 'setAuthenticationPhoneNumber':
+        expect(request['phone_number'], phone);
+        expect(request['settings'], isNull);
+        phoneRequests++;
+        _auth('WaitCode');
+      case 'close':
+        _auth('Closed');
+        unawaited(_events.close());
+        return;
+      default:
+        throw StateError('Unexpected test request');
+    }
+    _events.add({'@type': 'ok', '@extra': request['@extra']});
   }
 }
