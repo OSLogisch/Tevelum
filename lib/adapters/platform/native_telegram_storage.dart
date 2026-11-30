@@ -25,8 +25,11 @@ final class NativeDeviceSecretStore implements DeviceSecretStore {
   const NativeDeviceSecretStore();
 
   @override
-  Future<Uint8List?> read(DeviceSecretId id) =>
-      _invoke<Uint8List>('secretRead', {'id': _recordId(id)});
+  Future<Uint8List?> read(DeviceSecretId id) async {
+    final bytes = await _invoke<Uint8List>('secretRead', {'id': _recordId(id)});
+    // The engine owns the read-only response buffer. Callers zero their copy.
+    return bytes == null ? null : Uint8List.fromList(bytes);
+  }
 
   @override
   Future<void> write(

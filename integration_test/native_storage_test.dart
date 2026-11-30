@@ -47,6 +47,42 @@ void main() {
     },
   );
 
+  testWidgets(
+    'fresh native Telegram profile opens and reopens its database key',
+    (_) async {
+      final profiles = TelegramProfileStore(
+        secrets: store,
+        directories: directories,
+      );
+      final profileId = profiles.newProfileId();
+      expect(await profiles.getProfile(profileId), isNull);
+      await profiles.configure(
+        profileId,
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+      );
+      Uint8List? key;
+      try {
+        final first = await profiles.openSession(profileId);
+        try {
+          key = Uint8List.fromList(first.databaseKey);
+          expect(await Directory(first.databaseDirectory).exists(), isTrue);
+        } finally {
+          await first.close();
+        }
+        final reopened = await profiles.openSession(profileId);
+        try {
+          expect(reopened.databaseKey, key);
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        if (key != null) key.fillRange(0, key.length, 0);
+        await profiles.removeLocalSession(profileId, forgetConfiguration: true);
+      }
+    },
+  );
+
   testWidgets('native directory lease excludes a second owner and reopens', (
     _,
   ) async {
