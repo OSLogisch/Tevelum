@@ -86,67 +86,63 @@ void main() {
     },
   );
 
-  testWidgets(
-    'native iOS profile completes the simulated production login',
-    (_) async {
-      final profiles = TelegramProfileStore(
-        secrets: store,
-        directories: directories,
+  testWidgets('native iOS profile completes the simulated production login', (
+    _,
+  ) async {
+    final profiles = TelegramProfileStore(
+      secrets: store,
+      directories: directories,
+    );
+    final profileId = profiles.newProfileId();
+    const phone = '+12025550100';
+    final wire = _PhoneAuthWire(phone);
+    final auth = TelegramAuthController(
+      profiles: profiles,
+      createClient: () => TdlibClient(() => wire),
+      systemLanguageCode: 'de',
+      deviceModel: 'Synthetic iOS fixture',
+      appVersion: '0.0.0',
+    );
+    try {
+      await profiles.configure(
+        profileId,
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
       );
-      final profileId = profiles.newProfileId();
-      const phone = '+12025550100';
-      final wire = _PhoneAuthWire(phone);
-      final auth = TelegramAuthController(
-        profiles: profiles,
-        createClient: () => TdlibClient(() => wire),
-        systemLanguageCode: 'de',
-        deviceModel: 'Synthetic iOS fixture',
-        appVersion: '0.0.0',
-      );
-      try {
-        await profiles.configure(
-          profileId,
-          apiId: 1,
-          apiHash: '00000000000000000000000000000000',
-        );
-        Future<void> advance(
-          Future<void> Function() action,
-          TelegramAuthStep step,
-        ) async {
-          final next = auth.states.firstWhere((state) => state.step == step);
-          await action();
-          await next.timeout(const Duration(seconds: 10));
-        }
-
-        await advance(() => auth.start(profileId), TelegramAuthStep.phone);
-        await advance(
-          () => auth.submitPhone('+1 (202) 555-0100'),
-          TelegramAuthStep.emailAddress,
-        );
-        await advance(
-          () => auth.submitEmailAddress('login@example.invalid'),
-          TelegramAuthStep.emailCode,
-        );
-        await advance(
-          () => auth.submitEmailCode('123456'),
-          TelegramAuthStep.code,
-        );
-        await advance(
-          () => auth.submitCode('654321'),
-          TelegramAuthStep.password,
-        );
-        await advance(
-          () => auth.submitPassword('synthetic password'),
-          TelegramAuthStep.ready,
-        );
-        expect(auth.state.accountId, 42);
-        expect(wire.phoneRequests, 1);
-      } finally {
-        await auth.dispose();
-        await profiles.removeLocalSession(profileId, forgetConfiguration: true);
+      Future<void> advance(
+        Future<void> Function() action,
+        TelegramAuthStep step,
+      ) async {
+        final next = auth.states.firstWhere((state) => state.step == step);
+        await action();
+        await next.timeout(const Duration(seconds: 10));
       }
-    },
-  );
+
+      await advance(() => auth.start(profileId), TelegramAuthStep.phone);
+      await advance(
+        () => auth.submitPhone('+1 (202) 555-0100'),
+        TelegramAuthStep.emailAddress,
+      );
+      await advance(
+        () => auth.submitEmailAddress('login@example.invalid'),
+        TelegramAuthStep.emailCode,
+      );
+      await advance(
+        () => auth.submitEmailCode('123456'),
+        TelegramAuthStep.code,
+      );
+      await advance(() => auth.submitCode('654321'), TelegramAuthStep.password);
+      await advance(
+        () => auth.submitPassword('synthetic password'),
+        TelegramAuthStep.ready,
+      );
+      expect(auth.state.accountId, 42);
+      expect(wire.phoneRequests, 1);
+    } finally {
+      await auth.dispose();
+      await profiles.removeLocalSession(profileId, forgetConfiguration: true);
+    }
+  });
 
   testWidgets('native directory lease excludes a second owner and reopens', (
     _,
