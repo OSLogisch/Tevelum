@@ -9,6 +9,7 @@ import '../adapters/telegram/telegram_auth_controller.dart';
 import '../features/files/change_vault_password_dialog.dart';
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_gallery_view.dart';
+import '../features/files/vault_protection_dialog.dart';
 import '../features/files/vault_setup_dialog.dart';
 import '../features/messaging/telegram_chats.dart';
 import '../features/settings/storage_usage_dialog.dart';
@@ -720,23 +721,39 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                           child: Text('Sicherheit'),
                         ),
                         TevelumPanel(
-                          child: ListTile(
-                            leading: const Icon(Icons.lock_outline),
-                            title: const Text('Tresorpasswort ändern'),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: () async {
-                              final changed = await showChangeVaultPassword(
-                                context,
-                                vault,
-                              );
-                              if (changed && context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Tresorpasswort geändert.'),
+                          child: Column(
+                            children: [
+                              if (Platform.isIOS)
+                                ListTile(
+                                  leading: const Icon(Icons.fingerprint),
+                                  title: const Text('Face ID / Touch ID'),
+                                  trailing: const Icon(Icons.chevron_right),
+                                  onTap: () => showVaultProtectionSettings(
+                                    context,
+                                    vault,
                                   ),
-                                );
-                              }
-                            },
+                                ),
+                              ListTile(
+                                leading: const Icon(Icons.lock_outline),
+                                title: const Text('Tresorpasswort ändern'),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: () async {
+                                  final changed = await showChangeVaultPassword(
+                                    context,
+                                    vault,
+                                  );
+                                  if (changed && context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Tresorpasswort geändert.',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                            ],
                           ),
                         ),
                       ],

@@ -63,6 +63,14 @@ final class LocalVault {
     return wrapper;
   });
 
+  Future<void> verifyPassword(String password) async {
+    final wrapper = await readWrapper();
+    await Isolate.run(() async {
+      final vault = TvlVaultCrypto(await openSodium());
+      vault.unwrap(wrapper, password).dispose();
+    });
+  }
+
   Future<void> changePassword(String current, String replacement) =>
       _update((target) async {
         final previous = await _read(target);

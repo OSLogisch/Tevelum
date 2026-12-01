@@ -56,14 +56,16 @@ class _ChangePasswordState extends State<_ChangePasswordDialog> {
       if (Platform.isIOS) {
         try {
           final quickAccess = VaultQuickAccess(widget.vault);
-          if (await quickAccess.enabled()) await quickAccess.disable();
+          if (await quickAccess.enabled()) {
+            await quickAccess.enable(_next.text);
+          }
         } on Object {
           // The new wrapper rejects the old device record even if deletion fails.
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text(
-                  'Das alte Geräteschutzprofil konnte nicht entfernt werden.',
+                  'Face ID konnte nicht aktualisiert werden. Entsperre mit dem neuen Passwort.',
                 ),
               ),
             );

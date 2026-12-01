@@ -28,7 +28,7 @@ import 'gallery_thumbnail.dart';
 import 'file_visibility_dialog.dart';
 import 'local_file_actions.dart';
 import 'vault_operation_dialog.dart';
-import 'vault_password_dialog.dart';
+import 'vault_protection_dialog.dart';
 import 'virtual_topics.dart';
 
 enum _FileAction { favorite, hide, trash }
@@ -248,19 +248,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _configureQuickAccess() async {
     if (_busy) return;
-    if (_quickAccessEnabled) {
-      await _act(() async {
-        await _quickAccess.disable();
-        if (mounted) setState(() => _quickAccessEnabled = false);
-      });
-      return;
-    }
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
-    await _act(() async {
-      await _quickAccess.enable(password);
-      if (mounted) setState(() => _quickAccessEnabled = true);
-    });
+    final changed = await showVaultProtectionSettings(context, widget.vault);
+    if (changed && mounted) await _readQuickAccess();
   }
 
   Future<void> _act(Future<void> Function() run) async {
