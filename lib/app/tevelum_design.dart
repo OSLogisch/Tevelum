@@ -2,17 +2,17 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-const tevelumGraphite = Color(0xff202020);
-const tevelumLime = Color(0xffb6d80b);
+const tevelumGraphite = Color(0xff000000);
+const tevelumLime = Color(0xffd3ee3c);
 
-const _panel = Color(0xff2b2b29);
-const _raised = Color(0xff353531);
-const _ink = Color(0xfff2f2ea);
-const _muted = Color(0xffbdbfb4);
-const _edge = Color(0xff55564e);
-const _selection = Color(0xff353d1c);
+const _panel = Color(0xff141414);
+const _raised = Color(0xff1e1e1e);
+const _ink = Color(0xfff5f5f5);
+const _muted = Color(0xffc0c0c0);
+const _edge = Color(0xff383838);
 
 ThemeData buildTevelumTheme({Color accent = tevelumLime}) {
+  final selection = Color.alphaBlend(accent.withAlpha(36), _panel);
   final scheme =
       ColorScheme.fromSeed(
         seedColor: accent,
@@ -20,11 +20,11 @@ ThemeData buildTevelumTheme({Color accent = tevelumLime}) {
       ).copyWith(
         primary: accent,
         onPrimary: tevelumGraphite,
-        primaryContainer: _selection,
+        primaryContainer: selection,
         onPrimaryContainer: accent,
         secondary: accent,
         onSecondary: tevelumGraphite,
-        secondaryContainer: _selection,
+        secondaryContainer: selection,
         onSecondaryContainer: accent,
         tertiary: _ink,
         onTertiary: tevelumGraphite,
@@ -37,22 +37,23 @@ ThemeData buildTevelumTheme({Color accent = tevelumLime}) {
         surfaceContainerLow: _panel,
         surfaceContainer: _panel,
         surfaceContainerHigh: _raised,
-        surfaceContainerHighest: const Color(0xff41413b),
+        surfaceContainerHighest: const Color(0xff292929),
         onSurface: _ink,
         onSurfaceVariant: _muted,
         outline: _edge,
-        outlineVariant: const Color(0xff3d3e36),
+        outlineVariant: const Color(0xff292929),
         inverseSurface: _ink,
         onInverseSurface: tevelumGraphite,
         inversePrimary: const Color(0xff495900),
         surfaceTint: Colors.transparent,
       );
   final shape = RoundedRectangleBorder(
-    borderRadius: BorderRadius.circular(26),
-    side: const BorderSide(color: Color(0xff44453d)),
+    borderRadius: BorderRadius.circular(18),
+    side: const BorderSide(color: Color(0xff323232)),
   );
   final base = ThemeData(
     brightness: Brightness.dark,
+    fontFamily: 'Inter',
     colorScheme: scheme,
     scaffoldBackgroundColor: tevelumGraphite,
     canvasColor: tevelumGraphite,
@@ -138,24 +139,27 @@ ThemeData buildTevelumTheme({Color accent = tevelumLime}) {
       ),
     ),
     dividerTheme: const DividerThemeData(
-      color: Color(0xff494a42),
+      color: Color(0xff303030),
       thickness: 1,
     ),
-    navigationBarTheme: const NavigationBarThemeData(
+    navigationBarTheme: NavigationBarThemeData(
       backgroundColor: _panel,
-      indicatorColor: _selection,
+      indicatorColor: selection,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
+      labelTextStyle: WidgetStateProperty.all(
+        const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+      ),
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: tevelumGraphite,
-      indicatorColor: _selection,
+      indicatorColor: selection,
       useIndicator: true,
       selectedIconTheme: IconThemeData(color: accent),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(
       color: accent,
-      linearTrackColor: _selection,
+      linearTrackColor: selection,
     ),
     textSelectionTheme: TextSelectionThemeData(
       cursorColor: accent,
@@ -165,27 +169,35 @@ ThemeData buildTevelumTheme({Color accent = tevelumLime}) {
   );
   return base.copyWith(
     textTheme: base.textTheme.copyWith(
+      bodyLarge: base.textTheme.bodyLarge?.copyWith(letterSpacing: 0),
+      bodyMedium: base.textTheme.bodyMedium?.copyWith(letterSpacing: 0),
+      bodySmall: base.textTheme.bodySmall?.copyWith(letterSpacing: 0),
+      labelLarge: base.textTheme.labelLarge?.copyWith(
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0,
+      ),
       headlineLarge: base.textTheme.headlineLarge?.copyWith(
         fontWeight: FontWeight.w700,
-        letterSpacing: -1.3,
+        letterSpacing: 0,
       ),
       headlineSmall: base.textTheme.headlineSmall?.copyWith(
         fontWeight: FontWeight.w700,
-        letterSpacing: -.55,
+        letterSpacing: 0,
       ),
       titleMedium: base.textTheme.titleMedium?.copyWith(
         fontWeight: FontWeight.w600,
+        letterSpacing: 0,
       ),
     ),
   );
 }
 
-const tevelumAtmosphere = BoxDecoration(
+BoxDecoration tevelumAtmosphere(Color accent) => BoxDecoration(
   color: tevelumGraphite,
   gradient: RadialGradient(
-    center: Alignment(.85, -.75),
-    radius: .8,
-    colors: [Color(0xff353726), tevelumGraphite],
+    center: Alignment.topRight,
+    radius: .55,
+    colors: [accent.withAlpha(30), tevelumGraphite],
   ),
 );
 
@@ -226,22 +238,25 @@ class TevelumIconBadge extends StatelessWidget {
   final IconData icon;
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: 38,
-    height: 38,
-    decoration: const BoxDecoration(
-      shape: BoxShape.circle,
-      gradient: RadialGradient(
-        center: Alignment(-.4, -.4),
-        colors: [Color(0xff474b2c), Color(0xff292b22)],
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: RadialGradient(
+          center: const Alignment(-.4, -.4),
+          colors: [accent.withAlpha(72), accent.withAlpha(18)],
+        ),
+        border: Border.all(color: accent.withAlpha(45)),
       ),
-      border: Border.fromBorderSide(BorderSide(color: Color(0xff62673d))),
-    ),
-    child: Icon(icon, size: 19, color: Theme.of(context).colorScheme.primary),
-  );
+      child: Icon(icon, size: 19, color: accent),
+    );
+  }
 }
 
-/// Raised gradient surface for groups of related controls.
+/// Bounded graphite surface with a static accent highlight.
 class TevelumPanel extends StatelessWidget {
   const TevelumPanel({super.key, required this.child});
 
@@ -249,34 +264,23 @@ class TevelumPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(28);
+    final accent = Theme.of(context).colorScheme.primary;
+    final radius = BorderRadius.circular(18);
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x4d000000),
-            blurRadius: 22,
-            offset: Offset(0, 9),
-          ),
-        ],
+        border: Border.all(color: _edge),
+        gradient: RadialGradient(
+          center: Alignment.topLeft,
+          radius: .8,
+          colors: [Color.alphaBlend(accent.withAlpha(28), _panel), _panel],
+        ),
       ),
       child: Material(
-        color: Colors.transparent,
+        type: MaterialType.transparency,
         borderRadius: radius,
         clipBehavior: Clip.antiAlias,
-        child: Ink(
-          decoration: BoxDecoration(
-            borderRadius: radius,
-            border: Border.all(color: const Color(0xff4f5143)),
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Color(0xff3b3d30), _panel, Color(0xff272725)],
-            ),
-          ),
-          child: child,
-        ),
+        child: child,
       ),
     );
   }

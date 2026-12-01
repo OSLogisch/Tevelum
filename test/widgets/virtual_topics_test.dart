@@ -76,6 +76,16 @@ void main() {
       ),
     );
 
+    expect(find.text('Telegram-Themen'), findsOneWidget);
+    expect(
+      find.text(
+        'Wähle in den Einstellungen eine Telegram-Speichergruppe.',
+        skipOffstage: false,
+      ),
+      findsNothing,
+    );
+    expect(tester.getSize(find.byType(VirtualTopics)).height, lessThan(80));
+
     Future<void> until(bool Function() ready) async {
       final wait = Stopwatch()..start();
       while (!ready() && wait.elapsed < const Duration(seconds: 5)) {

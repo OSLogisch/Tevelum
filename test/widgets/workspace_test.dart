@@ -25,7 +25,11 @@ void main() {
 
     await tester.tap(find.text('Telegram verbinden'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Telegram-Verbindung'));
+    await tester.pumpAndSettle();
     expect(find.text('Kein Telegram-Profil eingerichtet'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('Über Tevelum'));
     await tester.pumpAndSettle();
@@ -263,6 +267,8 @@ void main() {
 
     final theme = Theme.of(tester.element(find.text('Akzentfarbe')));
     expect(theme.brightness, Brightness.dark);
+    expect(theme.scaffoldBackgroundColor, Colors.black);
+    expect(theme.textTheme.bodyMedium?.fontFamily, 'Inter');
     expect(theme.colorScheme.primary, const Color(0xffd9bbff));
   });
 

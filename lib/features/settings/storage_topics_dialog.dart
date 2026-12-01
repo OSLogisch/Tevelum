@@ -4,7 +4,7 @@ import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_backup_jobs.dart';
 import '../../services/telegram_workspace.dart';
-import '../files/vault_password_dialog.dart';
+import '../files/vault_operation_dialog.dart';
 import 'backup_dialog.dart';
 import 'telegram_group_dialog.dart';
 import 'topic_files_dialog.dart';
@@ -247,13 +247,19 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   Future<void> _discoverBackups() => _run(() async {
     final vault = widget.vault;
     if (vault == null) return;
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
-    final result = await TelegramBackupDiscovery(
-      vault,
-      widget.storage,
-      scope: widget.group,
-    ).discover(password: password);
+    final credential = await showVaultOperationCredential(context, vault);
+    if (credential == null) return;
+    final BackupDiscoveryResult result;
+    try {
+      if (!mounted) return;
+      result = await TelegramBackupDiscovery(
+        vault,
+        widget.storage,
+        scope: widget.group,
+      ).discover(credential: credential);
+    } finally {
+      credential.dispose();
+    }
     if (!mounted) return;
     if (result.candidates.isEmpty) {
       setState(

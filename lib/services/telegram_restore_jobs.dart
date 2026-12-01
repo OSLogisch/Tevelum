@@ -217,7 +217,8 @@ final class TelegramRestoreJobs {
   /// Deletes the selected verified manifest after explicit confirmation.
   /// Pass [includeFragments] for complete deletion of pinned Telegram parts.
   Future<TelegramManifestDeletion> deleteManifest({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required RemoteManifestRevision revision,
     required bool confirmed,
     bool includeFragments = false,
@@ -228,6 +229,7 @@ final class TelegramRestoreJobs {
     }
     return _run(
       password: password,
+      credential: credential,
       topic: revision.document.ref.topic,
       mutation: (revision: revision, name: null, archive: includeFragments),
       isCancelled: isCancelled,

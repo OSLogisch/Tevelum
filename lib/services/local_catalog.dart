@@ -14,6 +14,7 @@ import 'local_vault.dart';
 import 'remote_manifest_index.dart';
 import 'storage_transport.dart';
 import 'telegram_backup_jobs.dart';
+import 'vault_operation_credential.dart';
 import 'vault_quick_access.dart';
 
 enum _Action {
@@ -58,6 +59,11 @@ final class LocalCatalog {
 
   static Future<LocalCatalog> unlock(LocalVault vault, String password) =>
       _open(vault, password);
+
+  static Future<LocalCatalog> unlockWithCredential(
+    LocalVault vault,
+    VaultOperationCredential credential,
+  ) => _open(vault, VaultOperationCredential.workerInput(null, credential));
 
   static Future<LocalCatalog> unlockWithDeviceProtection(
     LocalVault vault,

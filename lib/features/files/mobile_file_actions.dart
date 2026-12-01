@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../app/tevelum_design.dart';
 import '../../adapters/platform/document_sources.dart';
 import '../../services/local_vault.dart';
 import '../../services/vault_operation_credential.dart';
@@ -213,18 +214,25 @@ class _MobileFileActionsState extends State<MobileFileActions> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (pending == null) ...[
-          ListTile(
-            leading: const Icon(Icons.lock_outline),
-            title: const Text('Lokale Datei verschlüsseln'),
-            subtitle: const Text(
-              'Benötigt zusätzlichen Speicher für den Export.',
+          TevelumPanel(
+            child: ListTile(
+              leading: const TevelumIconBadge(Icons.lock_outline),
+              title: const Text('Lokale Datei verschlüsseln'),
+              subtitle: const Text(
+                'Benötigt zusätzlichen Speicher für den Export.',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _busy ? null : () => _prepare(false),
             ),
-            onTap: _busy ? null : () => _prepare(false),
           ),
-          ListTile(
-            leading: const Icon(Icons.restore),
-            title: const Text('TVL-Datei wiederherstellen'),
-            onTap: _busy ? null : () => _prepare(true),
+          const SizedBox(height: 8),
+          TevelumPanel(
+            child: ListTile(
+              leading: const TevelumIconBadge(Icons.restore),
+              title: const Text('TVL-Datei wiederherstellen'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _busy ? null : () => _prepare(true),
+            ),
           ),
         ] else ...[
           FilledButton(
