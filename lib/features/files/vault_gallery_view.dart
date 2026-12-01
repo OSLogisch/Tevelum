@@ -104,8 +104,9 @@ class _VaultGalleryState extends State<VaultGalleryView> {
   void didUpdateWidget(covariant VaultGalleryView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_entry == null) _switchVault(_initialChoice);
-    if (widget.active && !oldWidget.active && _catalog != null && !_busy) {
-      unawaited(_run(_load));
+    if (widget.active && !oldWidget.active) {
+      _readQuickAccess();
+      if (_catalog != null && !_busy) unawaited(_run(_load));
     }
   }
 

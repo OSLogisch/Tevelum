@@ -75,6 +75,80 @@ void main() {
     expect(find.text('Standardtresor'), findsNothing);
   }, skip: !Platform.isLinux);
 
+  testWidgets(
+    'keeps offline iPhone file sections bounded when switching empty vaults',
+    (tester) async {
+      const password = 'synthetic layout passphrase';
+      final vault = (await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('tevelum-layout-');
+        addTearDown(() => root.delete(recursive: true));
+        final vault = LocalVault(directory: () async => root);
+        final library = VaultLibrary(vault);
+        final other = library.newVault();
+        await vault.create((await vault.prepare(password)).wrapper);
+        await other.create((await other.prepare(password)).wrapper);
+        await library.rename(other, 'Zweiter Tresor', VaultIcon.shield);
+        return vault;
+      }))!;
+      final telegram = TelegramWorkspace(
+        liveApproved: true,
+        secrets: const _GalleryGroup('unused'),
+      );
+      addTearDown(telegram.auth.dispose);
+      tester.view.physicalSize = const Size(320, 460);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          TevelumApp(vault: vault, telegram: telegram, offline: true),
+        );
+        await _waitFor(tester, 'Standardtresor');
+      });
+
+      Future<void> unlock() async {
+        final button = find.text('Tresor entsperren');
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), password);
+        await tester.runAsync(() async {
+          await tester.tap(find.text('Entsperren'));
+          await _waitFor(tester, 'Keine Einträge');
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await unlock();
+      final empty = find.text('Keine Einträge');
+      final topics = find.text('Telegram-Themen');
+      final list = find.byType(ListView).first;
+      await tester.ensureVisible(topics);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(topics).dy - tester.getBottomLeft(empty).dy,
+        lessThan(130),
+      );
+      expect(
+        find.text('Wähle in den Einstellungen eine Telegram-Speichergruppe.'),
+        findsNothing,
+      );
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pumpAndSettle();
+      expect(find.text('Cloud offline').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Tresore verwalten'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Zweiter Tresor'));
+      await tester.pumpAndSettle();
+      expect(find.text('Keine Einträge'), findsNothing);
+      await unlock();
+      expect(tester.takeException(), isNull);
+      await tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+    skip: !Platform.isLinux,
+  );
+
   testWidgets('uses a rail at wider widths', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1024, 768));
     addTearDown(() => tester.binding.setSurfaceSize(null));

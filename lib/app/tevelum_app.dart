@@ -496,7 +496,10 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
-                key: PageStorageKey(section),
+                key: PageStorageKey((
+                  section,
+                  section == _Section.files ? _selectedVault?.vault.id : null,
+                )),
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
@@ -557,6 +560,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                           key: ValueKey(entry.vault.id),
                           vault: entry.vault,
                           telegram: widget.telegram,
+                          active: _section == _Section.files,
                         ),
                       ] else if (ios)
                         _VaultWelcome(
@@ -671,7 +675,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                           ],
                         ),
                       ),
-                      if (_activeVault case final vault?) ...[
+                      if (_selectedVault?.vault case final vault?) ...[
                         const Padding(
                           padding: EdgeInsets.fromLTRB(12, 18, 12, 8),
                           child: Text('Sicherheit'),
@@ -681,8 +685,19 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                             leading: const Icon(Icons.lock_outline),
                             title: const Text('Tresorpasswort ändern'),
                             trailing: const Icon(Icons.chevron_right),
-                            onTap: () =>
-                                showChangeVaultPassword(context, vault),
+                            onTap: () async {
+                              final changed = await showChangeVaultPassword(
+                                context,
+                                vault,
+                              );
+                              if (changed && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Tresorpasswort geändert.'),
+                                  ),
+                                );
+                              }
+                            },
                           ),
                         ),
                       ],

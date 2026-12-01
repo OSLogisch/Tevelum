@@ -86,10 +86,16 @@ enum _CatalogSort {
 }
 
 class LocalCatalogView extends StatefulWidget {
-  const LocalCatalogView({super.key, required this.vault, this.telegram});
+  const LocalCatalogView({
+    super.key,
+    required this.vault,
+    this.telegram,
+    this.active = true,
+  });
 
   final LocalVault vault;
   final TelegramWorkspace? telegram;
+  final bool active;
 
   @override
   State<LocalCatalogView> createState() => _LocalCatalogViewState();
@@ -153,6 +159,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
         _queueTrashSync();
         _reloadGroupVisibility();
       });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant LocalCatalogView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (Platform.isIOS && widget.active && !oldWidget.active) {
+      unawaited(_readQuickAccess());
     }
   }
 
@@ -723,12 +737,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
-      if (_quickAccessEnabled) {
-        await _act(() async {
-          await _quickAccess.disable();
-          if (mounted) setState(() => _quickAccessEnabled = false);
-        });
-      }
+      if (Platform.isIOS) await _readQuickAccess();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,

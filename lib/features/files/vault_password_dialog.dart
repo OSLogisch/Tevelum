@@ -101,6 +101,7 @@ class _PasswordDialogState<T> extends State<_PasswordDialog<T>> {
         VaultSecretField(
           controller: _password,
           label: 'Tresorpasswort',
+          enabled: !_authenticating,
           onSubmitted: _submit,
         ),
       ],
