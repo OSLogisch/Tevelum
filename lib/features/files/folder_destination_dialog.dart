@@ -7,16 +7,25 @@ Future<({String? parent})?> showCatalogFolderDestination(
   BuildContext context,
   LocalCatalog catalog, {
   String? excludedId,
+  bool gallerySource = false,
 }) => showDialog<({String? parent})>(
   context: context,
-  builder: (_) =>
-      _FolderDestinationDialog(catalog: catalog, excludedId: excludedId),
+  builder: (_) => _FolderDestinationDialog(
+    catalog: catalog,
+    excludedId: excludedId,
+    gallerySource: gallerySource,
+  ),
 );
 
 class _FolderDestinationDialog extends StatefulWidget {
-  const _FolderDestinationDialog({required this.catalog, this.excludedId});
+  const _FolderDestinationDialog({
+    required this.catalog,
+    this.excludedId,
+    required this.gallerySource,
+  });
   final LocalCatalog catalog;
   final String? excludedId;
+  final bool gallerySource;
 
   @override
   State<_FolderDestinationDialog> createState() => _FolderDestinationState();
@@ -64,7 +73,9 @@ class _FolderDestinationState extends State<_FolderDestinationDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
-    title: const Text('Zielordner auswählen'),
+    title: Text(
+      widget.gallerySource ? 'Quellordner wählen' : 'Zielordner auswählen',
+    ),
     content: SizedBox(
       width: 440,
       child: Column(
@@ -113,7 +124,9 @@ class _FolderDestinationState extends State<_FolderDestinationDialog> {
             ? null
             : () => Navigator.pop(context, (parent: _parents.lastOrNull?.id)),
         child: Text(
-          _parents.isEmpty
+          widget.gallerySource
+              ? 'Als Quelle verwenden'
+              : _parents.isEmpty
               ? 'In die Wurzel verschieben'
               : 'Hierher verschieben',
         ),

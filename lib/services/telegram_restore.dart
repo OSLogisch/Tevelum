@@ -10,6 +10,13 @@ import 'provider_archive.dart';
 import 'storage_transport.dart';
 import 'telegram_restore_scratch.dart';
 
+/// The requester paused between transport operations.
+final class TelegramRestorePaused implements Exception {
+  const TelegramRestorePaused({this.transferId});
+
+  final int? transferId;
+}
+
 /// Restore one explicitly selected Telegram manifest. The transport must
 /// validate that downloaded files belong to its controlled cache directory.
 final class TelegramRestore {
@@ -196,6 +203,7 @@ final class TelegramRestore {
       final preserve =
           error is FileSystemException ||
           error is ProviderSpaceException ||
+          error is TelegramRestorePaused ||
           error is StorageTransportException && canResumeAfter(error.problem);
       try {
         await stage?.delete(recursive: true);

@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' show PlatformDispatcher;
 
 import '../adapters/platform/device_secret_store.dart';
 import '../adapters/platform/native_telegram_storage.dart';
@@ -44,8 +46,8 @@ final class TelegramWorkspace {
               );
             }
           : null,
-      systemLanguageCode: 'de',
-      deviceModel: 'Tevelum',
+      systemLanguageCode: PlatformDispatcher.instance.locale.toLanguageTag(),
+      deviceModel: 'Tevelum (${Platform.operatingSystem})',
       appVersion: '0.1.0',
     );
   }
@@ -74,6 +76,31 @@ final class TelegramWorkspace {
         ? '44444444444444444444444444444444'
         : 'dddddddddddddddddddddddddddddddd',
   );
+  Future<List<String>> Function()? additionalVaultIds;
+  bool _selectingGroup = false;
+  static final _vaultShape = RegExp(r'^[0-9a-f]{30}$');
+
+  DeviceSecretId _vaultPointer(String? id, {required bool backup}) {
+    if (id == null) return backup ? _backupPointer : _groupPointer;
+    if (id.length != 30 || !_vaultShape.hasMatch(id)) {
+      throw ArgumentError.value(id, 'vaultId', 'Invalid vault identifier');
+    }
+    final prefix = useTestDc ? (backup ? 'b2' : 'b1') : (backup ? 'a2' : 'a1');
+    return DeviceSecretId(DeviceSecretNamespace.telegramProfile, '$prefix$id');
+  }
+
+  Future<bool> _storageGroupContains(
+    StorageScope scope, {
+    String? except,
+    bool skip = false,
+  }) async {
+    for (final id in [null, ...?await additionalVaultIds?.call()]) {
+      if (skip && id == except) continue;
+      if (await readGroup(vaultId: id) == scope) return true;
+    }
+    return false;
+  }
+
   static final _profileShape = RegExp(r'^[0-9a-f]{32}$');
 
   final DeviceSecretStore _secrets;
@@ -87,6 +114,8 @@ final class TelegramWorkspace {
   final bool useTestDc;
   late final TelegramProfileStore _profiles;
   late final TelegramAuthController auth;
+  final _bindings = StreamController<String?>.broadcast();
+  Stream<String?> get bindingChanges => _bindings.stream;
 
   TdlibClient? _client;
   TelegramDocumentOutbox? _documentOutbox;
@@ -107,10 +136,15 @@ final class TelegramWorkspace {
       mediaCache: Directory(files),
       documentOutbox: _documentOutbox,
       mayUseForum: (chatId) async {
-        final group = await readGroup();
+        final accountId = auth.state.accountId;
+        if (accountId == null) return false;
+        final reserved = await _storageGroupContains((
+          accountId: accountId,
+          chatId: chatId,
+        ));
         return identical(auth.readyAuthorization, authorization) &&
             auth.state.onlineReady &&
-            group?.chatId != chatId;
+            !reserved;
       },
       isReady: () =>
           identical(client, _client) &&
@@ -165,9 +199,9 @@ final class TelegramWorkspace {
   bool _groupMatchesAccount(StorageScope scope, int? account) =>
       liveApproved && (account == null || account == scope.accountId);
 
-  Future<StorageScope?> readGroup() async {
+  Future<StorageScope?> readGroup({String? vaultId}) async {
     if (!liveApproved) return null;
-    final value = await _secrets.read(_groupPointer);
+    final value = await _secrets.read(_vaultPointer(vaultId, backup: false));
     if (value == null) return null;
     try {
       if (value.length != 16) {
@@ -193,38 +227,54 @@ final class TelegramWorkspace {
   Future<void> selectGroup(
     StorageScope scope, {
     required Object authorization,
+    String? vaultId,
   }) async {
-    bool canSelect() =>
-        auth.state.onlineReady &&
-        auth.state.accountId == scope.accountId &&
-        identical(auth.readyAuthorization, authorization);
-    final active = storage;
-    if (active == null || !canSelect()) {
+    if (_selectingGroup) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
-    final verified = await active.inspectGroup(scope);
-    if (verified.scope != scope || !canSelect()) {
-      throw const StorageTransportException(StorageTransportProblem.outOfScope);
-    }
-    final raw = Uint8List(16);
-    ByteData.sublistView(raw)
-      ..setInt64(0, scope.accountId, Endian.little)
-      ..setInt64(8, scope.chatId, Endian.little);
+    _selectingGroup = true;
     try {
-      await _secrets.write(
-        _groupPointer,
-        raw,
-        access: DeviceSecretAccess.deviceBound,
-      );
+      bool canSelect() =>
+          auth.state.onlineReady &&
+          auth.state.accountId == scope.accountId &&
+          identical(auth.readyAuthorization, authorization);
+      final active = storage;
+      if (active == null || !canSelect()) {
+        throw const StorageTransportException(
+          StorageTransportProblem.outOfScope,
+        );
+      }
+      final verified = await active.inspectGroup(scope);
+      if (verified.scope != scope ||
+          await _storageGroupContains(scope, except: vaultId, skip: true) ||
+          !canSelect()) {
+        throw const StorageTransportException(
+          StorageTransportProblem.outOfScope,
+        );
+      }
+      final raw = Uint8List(16);
+      ByteData.sublistView(raw)
+        ..setInt64(0, scope.accountId, Endian.little)
+        ..setInt64(8, scope.chatId, Endian.little);
+      try {
+        await _secrets.write(
+          _vaultPointer(vaultId, backup: false),
+          raw,
+          access: DeviceSecretAccess.deviceBound,
+        );
+        _bindings.add(vaultId);
+      } finally {
+        raw.fillRange(0, raw.length, 0);
+      }
     } finally {
-      raw.fillRange(0, raw.length, 0);
+      _selectingGroup = false;
     }
   }
 
-  Future<StorageTopicRef?> readBackupTopic() async {
-    final group = await readGroup();
+  Future<StorageTopicRef?> readBackupTopic({String? vaultId}) async {
+    final group = await readGroup(vaultId: vaultId);
     if (group == null) return null;
-    final raw = await _secrets.read(_backupPointer);
+    final raw = await _secrets.read(_vaultPointer(vaultId, backup: true));
     if (raw == null) return null;
     try {
       if (raw.length != 24) {
@@ -251,11 +301,11 @@ final class TelegramWorkspace {
     }
   }
 
-  Future<void> bindBackupTopic(StorageTopicRef topic) async {
-    final existing = await readBackupTopic();
+  Future<void> bindBackupTopic(StorageTopicRef topic, {String? vaultId}) async {
+    final existing = await readBackupTopic(vaultId: vaultId);
     if (topic.topicId <= 0 ||
         (existing != null && existing != topic) ||
-        topic.scope != await readGroup() ||
+        topic.scope != await readGroup(vaultId: vaultId) ||
         !auth.state.onlineReady ||
         topic.scope.accountId != auth.state.accountId) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
@@ -268,20 +318,58 @@ final class TelegramWorkspace {
       ..setInt64(16, topic.topicId, Endian.little);
     try {
       await _secrets.write(
-        _backupPointer,
+        _vaultPointer(vaultId, backup: true),
         raw,
         access: DeviceSecretAccess.deviceBound,
       );
+      _bindings.add(vaultId);
     } finally {
       raw.fillRange(0, raw.length, 0);
     }
   }
 
-  Future<void> forgetBackupTopic(StorageTopicRef topic) async {
-    if (await readBackupTopic() != topic) {
+  Future<void> bindRecoveredVault(
+    StorageTopicRef topic, {
+    required String vaultId,
+    required Object authorization,
+  }) async {
+    final group = _vaultPointer(vaultId, backup: false);
+    final backup = _vaultPointer(vaultId, backup: true);
+    if (await _secrets.read(group) != null ||
+        await _secrets.read(backup) != null) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
-    await _secrets.delete(_backupPointer);
+    await selectGroup(
+      topic.scope,
+      authorization: authorization,
+      vaultId: vaultId,
+    );
+    try {
+      if (!identical(auth.readyAuthorization, authorization)) {
+        throw const StorageTransportException(
+          StorageTransportProblem.outOfScope,
+        );
+      }
+      await bindBackupTopic(topic, vaultId: vaultId);
+    } on Object {
+      try {
+        await _secrets.delete(backup);
+      } finally {
+        await _secrets.delete(group);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> forgetBackupTopic(
+    StorageTopicRef topic, {
+    String? vaultId,
+  }) async {
+    if (await readBackupTopic(vaultId: vaultId) != topic) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    await _secrets.delete(_vaultPointer(vaultId, backup: true));
+    _bindings.add(vaultId);
   }
 
   Future<String?> _selected() async {
@@ -443,8 +531,10 @@ final class TelegramWorkspace {
     await auth.removeLocalSession(id, forgetConfiguration: forgetConfiguration);
     if (forgetConfiguration) {
       await _secrets.delete(_startupPreference);
-      await _secrets.delete(_backupPointer);
-      await _secrets.delete(_groupPointer);
+      for (final vaultId in [null, ...?await additionalVaultIds?.call()]) {
+        await _secrets.delete(_vaultPointer(vaultId, backup: true));
+        await _secrets.delete(_vaultPointer(vaultId, backup: false));
+      }
       await _secrets.delete(_pointer);
     }
   }

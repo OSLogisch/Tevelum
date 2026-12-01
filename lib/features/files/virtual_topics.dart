@@ -9,6 +9,7 @@ import '../../services/telegram_workspace.dart';
 import '../settings/offline_remote_catalog_dialog.dart';
 import '../settings/topic_files_dialog.dart';
 import 'folder_destination_dialog.dart';
+import 'gallery_thumbnail.dart';
 
 /// Shows Telegram topic references where they are organized locally.
 class VirtualTopics extends StatefulWidget {
@@ -18,12 +19,14 @@ class VirtualTopics extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.parent,
+    this.onCatalogChanged,
   });
 
   final LocalCatalog catalog;
   final LocalVault vault;
   final TelegramWorkspace workspace;
   final String? parent;
+  final Future<void> Function()? onCatalogChanged;
 
   @override
   State<VirtualTopics> createState() => _VirtualTopicsState();
@@ -80,7 +83,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   }
 
   Future<void> _reload() async {
-    final scope = await widget.workspace.readGroup();
+    final scope = await widget.workspace.readGroup(vaultId: widget.vault.id);
     if (!mounted) return;
     setState(() {
       _scope = scope;
@@ -177,9 +180,18 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       throw const StorageTransportException(StorageTransportProblem.notFound);
     }
     final group = await storage.inspectGroup(scope);
-    final backup = await widget.workspace.readBackupTopic();
+    final backup = await widget.workspace.readBackupTopic(
+      vaultId: widget.vault.id,
+    );
     if (!mounted || !widget.workspace.canReadGroup(scope)) return;
     setState(() => _names[id] = topic);
+    var catalogChanged = false;
+    final catalog = widget.catalog;
+    final vaultId = widget.vault.id;
+    bool isCurrent() =>
+        mounted &&
+        widget.catalog == catalog &&
+        widget.workspace.canReadGroup(scope);
     await showTopicFiles(
       context,
       storage,
@@ -190,8 +202,53 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       connectivity: widget.workspace.connectivityFor(storage),
       backupBound: backup == ref,
       canBindBackup: backup == null && topic.name == '_backend',
-      bindBackup: widget.workspace.bindBackupTopic,
+      bindBackup: (ref) =>
+          widget.workspace.bindBackupTopic(ref, vaultId: widget.vault.id),
+      recordCatalogFiles: (rows) async {
+        if (!isCurrent() ||
+            await widget.workspace.readGroup(vaultId: vaultId) != scope ||
+            !isCurrent())
+          return;
+        if (await catalog.recordTelegramFiles(ref, rows) > 0)
+          catalogChanged = true;
+      },
+      recordVerifiedFile: (documentRef, restored) async {
+        if (documentRef.topic != ref || !isCurrent()) return false;
+        final manifest = restored.manifest;
+        final thumbnail = await galleryThumbnailFromFile(
+          manifest,
+          restored.files.single,
+        );
+        try {
+          if (!isCurrent() ||
+              await widget.workspace.readGroup(vaultId: vaultId) != scope) {
+            return false;
+          }
+          final placements = await catalog.topicPlacements(
+            accountId: scope.accountId,
+            chat: scope.chatId.toString(),
+            topicIds: [id],
+          );
+          if (!isCurrent()) return false;
+          await catalog.putFile(
+            manifest,
+            parent: placements[id]?.parent,
+            thumbnail: thumbnail,
+            telegramSource: documentRef,
+          );
+          catalogChanged = true;
+          return thumbnail != null;
+        } finally {
+          thumbnail?.fillRange(0, thumbnail.length, 0);
+        }
+      },
+      forgetCatalogFile: (documentRef) async {
+        if (documentRef.topic != ref) return;
+        await catalog.removeTelegramFile(documentRef);
+        catalogChanged = true;
+      },
     );
+    if (mounted && catalogChanged) await widget.onCatalogChanged?.call();
   });
 
   Future<void> _move() => _run(() async {

@@ -10,6 +10,7 @@ import '../adapters/platform/document_sources.dart';
 import 'local_vault.dart';
 import 'provider_archive.dart';
 import 'transfer_activity.dart';
+import 'vault_operation_credential.dart';
 
 /// Keeps mobile platform reads and cryptography off the Flutter UI isolate.
 /// The caller owns all leases and explicitly exports any verified result.
@@ -20,29 +21,31 @@ final class ProviderArchiveJobs {
   static bool _active = false;
 
   Future<ProviderArchiveArtifacts> encrypt({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required DocumentSource source,
     required int fragmentBytes,
   }) => _run(
     TransferKind.localEncryption,
-    password,
+    VaultOperationCredential.workerInput(password, credential),
     (service, master) =>
         service.encrypt(master, source, fragmentBytes: fragmentBytes),
   );
 
   Future<ProviderArchiveArtifacts> restore({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required DocumentSource manifest,
     required List<DocumentSource> fragments,
   }) => _run(
     TransferKind.localRestore,
-    password,
+    VaultOperationCredential.workerInput(password, credential),
     (service, master) => service.restore(master, manifest, fragments),
   );
 
   Future<ProviderArchiveArtifacts> _run(
     TransferKind kind,
-    String password,
+    Object credential,
     Future<ProviderArchiveArtifacts> Function(ProviderArchive, SecureKey) job,
   ) async {
     if (_active) {
@@ -65,7 +68,7 @@ final class ProviderArchiveJobs {
       final cache = await getTemporaryDirectory();
       final wrapper = await _vault.readWrapper();
       activity.report(id, TransferPhase.transferring);
-      final result = await _worker(token, cache.path, wrapper, password, job);
+      final result = await _worker(token, cache.path, wrapper, credential, job);
       activity.readyForExport(result.directory, id, result.manifest.size);
       return result;
     } catch (_) {
@@ -80,7 +83,7 @@ final class ProviderArchiveJobs {
     RootIsolateToken token,
     String cachePath,
     Uint8List wrapper,
-    String password,
+    Object credential,
     Future<ProviderArchiveArtifacts> Function(ProviderArchive, SecureKey) job,
   ) => Isolate.run(() async {
     BackgroundIsolateBinaryMessenger.ensureInitialized(token);
@@ -90,7 +93,7 @@ final class ProviderArchiveJobs {
       LocalVault.sodiumLibrary(),
       compression: ZstdCodec(LocalVault.zstdLibrary()),
     );
-    final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+    final master = VaultOperationCredential.unwrap(sodium, wrapper, credential);
     try {
       return await job(
         ProviderArchive(

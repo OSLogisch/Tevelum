@@ -6,6 +6,7 @@ import '../../services/backup_snapshot.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_backup_jobs.dart';
+import '../../services/telegram_vault_recovery.dart';
 import '../files/vault_password_dialog.dart';
 import '../../services/telegram_workspace.dart';
 import 'telegram_group_dialog.dart';
@@ -160,6 +161,44 @@ class _BackupDialogState extends State<_BackupDialog> {
     }
   }
 
+  Future<void> _prepareRecovery(BackupSnapshot snapshot) async {
+    if (!await _confirm(
+      'Telegram-Recovery vorbereiten',
+      'Tevelum speichert eine passwortverschlüsselte Kopie des Tresorschlüssels '
+          'im gebundenen Backup-Thema.',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+    await _run((_, password) async {
+      final recovery = TelegramVaultRecovery(widget.storage, widget.topic.ref);
+      final directory = await nativeBackupDirectory();
+      Future<void> publish({String? previous}) => recovery.publish(
+        vault: widget.vault,
+        password: password,
+        snapshotId: snapshot.id,
+        privateDirectory: directory,
+        previousPassword: previous,
+      );
+      try {
+        await publish();
+      } on TelegramRecoveryPreviousPasswordRequired {
+        if (!mounted) return;
+        final previous = await showLocalVaultPassword(
+          context,
+          title: 'Bisherigen Telegram-Schlüssel entsperren',
+        );
+        if (previous == null || !mounted) return;
+        await publish(previous: previous);
+      }
+      if (mounted) {
+        setState(
+          () => _status = 'Der Wiederherstellungsschlüssel wurde verifiziert.',
+        );
+      }
+    });
+  }
+
   Future<void> _load(BackupSnapshot snapshot) => _run((jobs, password) async {
     if (!await _confirm(
       'Ordnerstand wiederherstellen',
@@ -264,6 +303,14 @@ class _BackupDialogState extends State<_BackupDialog> {
                 if (baseline != null)
                   Text(
                     'Lokaler Basisstand vom ${describeDate(baseline.created)}',
+                  ),
+                if (history.graph.heads.length == 1)
+                  TextButton.icon(
+                    onPressed: _running || !_accepted || widget.topic.isClosed
+                        ? null
+                        : () => _prepareRecovery(history.graph.heads.single),
+                    icon: const Icon(Icons.key_outlined),
+                    label: const Text('Telegram-Recovery vorbereiten'),
                   ),
                 if (history.graph.hasConflict)
                   const Text('Mehrere unabhängige Sicherungsstände.'),

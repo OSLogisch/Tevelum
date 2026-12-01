@@ -8,6 +8,7 @@ import 'package:tvl_core/tvl_core.dart';
 import 'local_archive_service.dart';
 import 'local_vault.dart';
 import 'transfer_activity.dart';
+import 'vault_operation_credential.dart';
 import 'windows_local_archive_service.dart';
 
 final class LocalArchiveJobs {
@@ -21,43 +22,49 @@ final class LocalArchiveJobs {
           WindowsLocalArchiveService.isSupported);
 
   Future<TvlManifest> encrypt({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required Uint8List wrapper,
     required String source,
     required String destination,
-  }) => _withArchive(TransferKind.localEncryption, password, wrapper, (
-    service,
-    master,
-  ) async {
-    final result = await service.encrypt(
-      masterKey: master,
-      sourcePath: source,
-      destinationDirectory: destination,
-    );
-    return result.manifest;
-  });
+  }) => _withArchive(
+    TransferKind.localEncryption,
+    VaultOperationCredential.workerInput(password, credential),
+    wrapper,
+    (service, master) async {
+      final result = await service.encrypt(
+        masterKey: master,
+        sourcePath: source,
+        destinationDirectory: destination,
+      );
+      return result.manifest;
+    },
+  );
 
   Future<void> recover({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required Uint8List wrapper,
     required String manifest,
     required List<String> fragments,
     required String destination,
-  }) => _withArchive(TransferKind.localRestore, password, wrapper, (
-    service,
-    master,
-  ) async {
-    await service.restore(
-      masterKey: master,
-      manifestPath: manifest,
-      fragmentPaths: fragments,
-      destinationDirectory: destination,
-    );
-  });
+  }) => _withArchive(
+    TransferKind.localRestore,
+    VaultOperationCredential.workerInput(password, credential),
+    wrapper,
+    (service, master) async {
+      await service.restore(
+        masterKey: master,
+        manifestPath: manifest,
+        fragmentPaths: fragments,
+        destinationDirectory: destination,
+      );
+    },
+  );
 
   static Future<T> _withArchive<T>(
     TransferKind kind,
-    String password,
+    Object credential,
     Uint8List wrapper,
     Future<T> Function(LocalArchiveOperations service, SecureKey master) job,
   ) async {
@@ -81,7 +88,11 @@ final class LocalArchiveJobs {
           compression: ZstdCodec(zstdLibrary),
         );
         final archive = TvlArchive(sodium, codec);
-        final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+        final master = VaultOperationCredential.unwrap(
+          sodium,
+          wrapper,
+          credential,
+        );
         try {
           final service = Platform.isWindows
               ? WindowsLocalArchiveService(archive, sodium)

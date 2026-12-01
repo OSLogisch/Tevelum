@@ -32,14 +32,27 @@ final class NativeDocumentSources {
   }
 
   /// Exports already verified files through the user's native picker.
-  Future<bool> export(List<String> paths) async =>
-      await _channel.invokeMethod<bool>('exportFiles', {'paths': paths}) ??
+  Future<bool> export(List<String> paths, {bool restoredBatch = false}) async =>
+      await _channel.invokeMethod<bool>('exportFiles', {
+        'paths': paths,
+        if (restoredBatch) 'restoredBatch': true,
+      }) ??
       false;
 
-  Future<List<DocumentSource>> pick({required bool multiple}) async {
-    final response = await _channel.invokeListMethod<Object?>('pickSources', {
-      'multiple': multiple,
-    });
+  Future<List<DocumentSource>> pick({required bool multiple}) =>
+      _pick('pickSources', {'multiple': multiple});
+
+  Future<bool> photoPickerAvailable() async =>
+      await _channel.invokeMethod<bool>('photoPickerAvailable') ?? false;
+
+  Future<DocumentSource?> pickPhoto() async =>
+      (await _pick('pickPhoto', const {})).singleOrNull;
+
+  Future<List<DocumentSource>> _pick(
+    String method,
+    Map<String, Object> options,
+  ) async {
+    final response = await _channel.invokeListMethod<Object?>(method, options);
     if (response == null) return const [];
     return [
       for (final item in response)

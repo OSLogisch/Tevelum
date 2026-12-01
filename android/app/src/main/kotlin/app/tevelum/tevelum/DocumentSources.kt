@@ -36,7 +36,13 @@ internal class DocumentSources(
     private val worker = Executors.newSingleThreadExecutor()
     private val sources = mutableMapOf<String, Source>()
     private var picker: MethodChannel.Result? = null
-    private var exportPicker: Pair<MethodChannel.Result, List<String>>? = null
+    private data class ExportRequest(
+        val result: MethodChannel.Result,
+        val paths: List<String>,
+        val restoredBatch: Boolean,
+    )
+
+    private var exportPicker: ExportRequest? = null
 
     init {
         channel.setMethodCallHandler(::handle)
@@ -118,7 +124,7 @@ internal class DocumentSources(
             return
         }
         val paths = raw.filterIsInstance<String>()
-        exportPicker = result to paths
+        exportPicker = ExportRequest(result, paths, call.argument<Boolean>("restoredBatch") == true)
         try {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -130,7 +136,7 @@ internal class DocumentSources(
         }
     }
 
-    private fun exportFiles(tree: Uri, paths: List<String>): Boolean {
+    private fun exportFiles(tree: Uri, paths: List<String>, restoredBatch: Boolean): Boolean {
         require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
         val cache = activity.cacheDir.canonicalFile
         val files = paths.map { path ->
@@ -138,11 +144,12 @@ internal class DocumentSources(
             val file = original.canonicalFile
             val stage = file.parentFile ?: error("Missing stage")
             require(file == original && file.isFile && stage.parentFile == cache)
-            require(stage.name.startsWith("tvl-stage-"))
+            require(stage.name.startsWith(if (restoredBatch) "tvl-stage-telegram-" else "tvl-stage-"))
             file
         }
         val stage = files.first().parentFile
-        require(files.toSet().size == files.size && files.all { it.parentFile == stage })
+        require(files.toSet().size == files.size)
+        require(restoredBatch || files.all { it.parentFile == stage })
         val target = DocumentsContract.buildDocumentUriUsingTree(
             tree, DocumentsContract.getTreeDocumentId(tree),
         )
@@ -150,7 +157,7 @@ internal class DocumentSources(
         val created = mutableListOf<Uri>()
         var finished = false
         try {
-            val parent = if (files.size > 1) {
+            val parent = if (files.size > 1 && !restoredBatch) {
                 val manifest = files.last().name
                 require(Regex("^[0-9a-f]{32}[.]tvlm$").matches(manifest))
                 require(files.dropLast(1).all { it.name.startsWith(manifest.substringBefore('.') + "_") })
@@ -181,13 +188,13 @@ internal class DocumentSources(
 
     fun onResult(code: Int, outcome: Int, data: Intent?): Boolean {
         if (code == exportRequestCode) {
-            val (result, paths) = exportPicker ?: return true
+            val (result, paths, restoredBatch) = exportPicker ?: return true
             exportPicker = null
             val tree = data?.data
             if (outcome != Activity.RESULT_OK || tree == null) {
                 result.success(false)
             } else {
-                dispatch(result) { exportFiles(tree, paths) }
+                dispatch(result) { exportFiles(tree, paths, restoredBatch) }
             }
             return true
         }
@@ -253,7 +260,7 @@ internal class DocumentSources(
         channel.setMethodCallHandler(null)
         picker?.error("unavailable", null, null)
         picker = null
-        exportPicker?.first?.error("unavailable", null, null)
+        exportPicker?.result?.error("unavailable", null, null)
         exportPicker = null
         worker.execute {
             for (source in sources.values) {

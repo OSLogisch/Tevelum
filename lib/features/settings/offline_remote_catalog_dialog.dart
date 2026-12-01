@@ -6,7 +6,7 @@ import '../../services/local_vault.dart';
 import '../../services/offline_remote_catalog.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
-import '../files/vault_password_dialog.dart';
+import '../files/vault_operation_dialog.dart';
 import 'telegram_group_dialog.dart';
 
 Future<void> showOfflineRemoteCatalog(
@@ -17,26 +17,31 @@ Future<void> showOfflineRemoteCatalog(
   int? topicId,
 }) async {
   if (!workspace.canReadGroup(scope)) return;
-  var password = await showLocalVaultPassword(context);
-  if (!context.mounted || password == null) return;
+  final credential = await showVaultOperationCredential(context, vault);
+  if (credential == null) return;
   Future<OfflineRemoteCatalog>? unlock;
-  await showTelegramGroupDialog(
-    context,
-    workspace,
-    scope,
-    (_) => _OfflineRemoteCatalogDialog(
-      initialTopic: topicId,
-      unlock: () {
-        final pending = unlock ??= OfflineRemoteCatalog.unlock(
-          vault,
-          password!,
-          scope,
-        );
-        password = null;
-        return pending;
-      },
-    ),
-  );
+  try {
+    if (!context.mounted) return;
+    await showTelegramGroupDialog(
+      context,
+      workspace,
+      scope,
+      (_) => _OfflineRemoteCatalogDialog(
+        initialTopic: topicId,
+        unlock: () {
+          final pending = unlock ??= OfflineRemoteCatalog.unlockUsing(
+            vault,
+            credential,
+            scope,
+          );
+          credential.dispose();
+          return pending;
+        },
+      ),
+    );
+  } finally {
+    credential.dispose();
+  }
 }
 
 class _OfflineRemoteCatalogDialog extends StatefulWidget {

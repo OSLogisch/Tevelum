@@ -7,7 +7,10 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/adapters/sqlite/gallery_cache.dart';
 import 'package:tevelum/services/backup_snapshot.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tvl_core/tvl_core.dart';
 
 void _openSqliteForLinux() => open.overrideFor(
   OperatingSystem.linux,
@@ -43,7 +46,7 @@ void main() {
   setUp(() async {
     master = sodium.secureRandom(32);
     directory = await Directory.systemTemp.createTemp('tevelum-catalog-');
-    path = '${directory.path}/catalog.sqlite';
+    path = '${directory.path}/catalog.sqlite3';
     repository = open();
   });
 
@@ -51,6 +54,330 @@ void main() {
     repository.close();
     master.dispose();
     await directory.delete(recursive: true);
+  });
+
+  test('retains newer trash state when loading an older snapshot', () {
+    BackupTrashEntry entry(int revision, bool trashed) => BackupTrashEntry(
+      fileId: _id(2),
+      originalFolder: _id(3),
+      deletedAt: DateTime.utc(2026, 12, 1),
+      revision: revision,
+      operationId: _id(revision + 4),
+      trashed: trashed,
+    );
+    const account = 7;
+    const chat = '-42';
+    expect(
+      repository.markBackupSavedIfCurrent(
+        0,
+        _id(8),
+        accountId: account,
+        chat: chat,
+        trash: [entry(2, false)],
+      ),
+      isTrue,
+    );
+    final older = BackupSnapshot(
+      id: _id(9),
+      vault: _id(1),
+      chat: chat,
+      device: _id(6),
+      created: DateTime.utc(2026, 12, 1),
+      generation: 1,
+      parents: [],
+      folders: [],
+      topics: [],
+      trash: [entry(1, true)],
+    );
+    expect(
+      repository.restoreBackupIfCurrent(
+        0,
+        older,
+        accountId: account,
+        chat: chat,
+      ),
+      isTrue,
+    );
+    repository.close();
+    repository = open();
+    final tree = repository.readBackupTree(accountId: account, chat: chat);
+    expect(tree.trash.single.toJson(), entry(2, false).toJson());
+    expect(tree.dirty, isTrue);
+    expect(repository.readBackupTree(accountId: 8, chat: chat).trash, isEmpty);
+  });
+
+  test(
+    'hidden files survive reopening and disappear from search and folders',
+    () {
+      final ids = [_id(2), _id(3)];
+      for (final id in ids) {
+        repository.putFile(id: id, name: 'Vertrag.pdf');
+      }
+      repository.setFilesHidden(ids, true);
+      expect(repository.listChildren(CatalogItemKind.file), isEmpty);
+      expect(repository.search('Vertrag'), isEmpty);
+      repository.close();
+      repository = open();
+      expect(repository.listHiddenFiles().map((file) => file.id), ids);
+      repository.setFilesHidden([ids.first], false);
+      expect(repository.search('Vertrag').single.id, ids.first);
+      expect(repository.listHiddenFiles(after: ids.first).single.id, ids.last);
+      repository.deleteFile(ids.last);
+      repository.putFile(id: ids.last, name: 'Vertrag.pdf');
+      expect(repository.listHiddenFiles(), isEmpty);
+    },
+  );
+
+  test('trash records original placement and restores it atomically', () {
+    const scope = (accountId: 7, chatId: -42);
+    final folder = _id(2);
+    final file = _id(3);
+    repository.createFolder(id: folder, name: 'Ablage');
+    repository.putFile(id: file, name: 'Protokoll.pdf', parent: folder);
+    expect(
+      () => repository.setFilesTrashed(scope, [file, _id(4)], true),
+      throwsA(isA<CatalogException>()),
+    );
+    expect(repository.listTrashedFiles(scope), isEmpty);
+    repository.setFilesTrashed(scope, [file], true);
+    final trash = repository.listTrashedFiles(scope).single;
+    expect(trash.name, 'Protokoll.pdf');
+    expect(trash.deletedAt.isUtc, isTrue);
+    expect(repository.search('Protokoll', trashScope: scope), isEmpty);
+    expect(
+      repository.listChildren(
+        CatalogItemKind.file,
+        parent: folder,
+        trashScope: scope,
+      ),
+      isEmpty,
+    );
+    repository.moveFiles([file]);
+    repository.setFilesTrashed(scope, [file], false);
+    expect(repository.listTrashedFiles(scope), isEmpty);
+    expect(
+      repository.search('Protokoll', trashScope: scope).single.parent,
+      folder,
+    );
+    final restore = repository
+        .readBackupTree(accountId: 7, chat: '-42')
+        .trash
+        .single;
+    expect(restore.revision, 2);
+    expect(restore.deletedAt, trash.deletedAt);
+    expect(restore.trashed, isFalse);
+
+    repository.setFilesTrashed(scope, [file], true);
+    repository.moveFiles([file]);
+    repository.deleteFolder(folder);
+    repository.setFilesTrashed(scope, [file], false);
+    expect(
+      repository.search('Protokoll', trashScope: scope).single.parent,
+      isNull,
+    );
+  });
+
+  test('clears encrypted thumbnails without changing vault data', () async {
+    final folder = _id(2);
+    final photo = _id(3);
+    final thumbnail = Uint8List.fromList(List.filled(300, 17));
+    repository.createFolder(id: folder, name: 'Fotos');
+    repository.setFolderGallery(folder, true);
+    repository.putFile(
+      id: photo,
+      name: 'Foto.png',
+      parent: folder,
+      thumbnail: thumbnail,
+    );
+    final inspection = sqlite3.open(path, mode: OpenMode.readOnly);
+    try {
+      final raw = inspection
+          .select('SELECT data FROM gallery_thumbnails')
+          .single;
+      expect(raw['data'], isNot(thumbnail));
+    } finally {
+      inspection.dispose();
+    }
+    repository.close();
+    repository = open();
+    expect(repository.folderPath(folder).single.gallery, isTrue);
+    expect(repository.galleryThumbnail(photo), thumbnail);
+    final vault = LocalVault(directory: () async => directory);
+    final wrapper = await File(
+      '${directory.path}/vault.tvk',
+    ).writeAsBytes([1, 2, 3]);
+    expect(await galleryCacheBytes([vault, vault]), 340);
+    expect(await clearGalleryCache([vault]), isTrue);
+    expect(await galleryCacheBytes([vault]), 0);
+    expect(await wrapper.readAsBytes(), [1, 2, 3]);
+    expect(repository.galleryThumbnail(photo), isNull);
+    expect(repository.folderPath(folder).single.gallery, isTrue);
+    expect(repository.search('Foto').any((item) => item.id == photo), isTrue);
+  });
+
+  test(
+    'scopes Telegram previews and preserves a separately registered local copy',
+    () {
+      const scope = (accountId: 7, chatId: -42);
+      const other = (accountId: 8, chatId: -42);
+      const source = (topic: (scope: scope, topicId: 3), messageId: 10);
+      const localSource = (topic: (scope: scope, topicId: 3), messageId: 11);
+      final photo = _id(2);
+      final folder = _id(3);
+      final local = _id(4);
+      final thumbnail = Uint8List.fromList([5, 6, 7]);
+      repository.createFolder(id: folder, name: 'Reise');
+      repository.putFile(
+        id: photo,
+        name: 'Reise.png',
+        thumbnail: thumbnail,
+        telegramSource: source,
+      );
+      expect(
+        repository.search('Reise').where((item) => item.id == photo),
+        isEmpty,
+      );
+      expect(repository.galleryThumbnail(photo, scope: other), isNull);
+      expect(repository.galleryThumbnail(photo, scope: scope), thumbnail);
+      expect(
+        repository
+            .listChildren(CatalogItemKind.file, trashScope: scope)
+            .single
+            .telegramSource,
+        source,
+      );
+
+      repository.moveFiles([photo], parent: folder);
+      repository.putFile(id: photo, name: 'See.png', telegramSource: source);
+      expect(repository.search('See', trashScope: scope).single.parent, folder);
+      repository.putFile(id: local, name: 'Lokale Kopie.png');
+      repository.putFile(
+        id: local,
+        name: 'Telegram.png',
+        telegramSource: localSource,
+        thumbnail: thumbnail,
+      );
+      repository.removeTelegramFile(source);
+      repository.removeTelegramFile(localSource);
+      expect(repository.search('See', trashScope: scope), isEmpty);
+      expect(repository.galleryThumbnail(photo, scope: scope), isNull);
+      expect(repository.search('Lokale').single.telegramSource, isNull);
+      expect(repository.galleryThumbnail(local), thumbnail);
+    },
+  );
+
+  test('file batch move rolls back if any file is missing', () {
+    final file = _id(2);
+    final folder = _id(3);
+    repository.createFolder(id: folder, name: 'Ziel');
+    repository.putFile(id: file, name: 'Bericht.pdf');
+    repository.setFavorite(CatalogItemKind.file, file, true);
+    expect(
+      () => repository.moveFiles([file, _id(4)], parent: folder),
+      throwsA(isA<CatalogException>()),
+    );
+    expect(repository.search('Bericht').single.parent, isNull);
+    repository.moveFiles([file], parent: folder);
+    final moved = repository.search('Bericht').single;
+    expect(moved.parent, folder);
+    expect(moved.favorite, isTrue);
+  });
+
+  test('keeps encrypted item preferences across reopen and rename', () {
+    final id = _id(2);
+    repository.createFolder(id: id, name: 'Reisen');
+    repository.putFile(id: id, name: 'Reisekarte.jpg');
+    repository.setFavorite(CatalogItemKind.folder, id, true);
+    repository.setFolderIcon(id, CatalogFolderIcon.travel);
+    repository.setFavorite(CatalogItemKind.file, id, true);
+    repository.renameFolder(id, 'Reiseunterlagen');
+    repository.close();
+    repository = open();
+
+    final folder = repository.listChildren(CatalogItemKind.folder).single;
+    expect(folder.favorite, isTrue);
+    expect(folder.folderIcon, CatalogFolderIcon.travel);
+    expect(repository.search('reisekarte').single.favorite, isTrue);
+
+    repository.deleteFolder(id);
+    repository.createFolder(id: id, name: 'Neu');
+    expect(
+      repository.listChildren(CatalogItemKind.folder).single.favorite,
+      isFalse,
+    );
+    expect(
+      repository.listChildren(CatalogItemKind.folder).single.folderIcon,
+      isNull,
+    );
+    expect(
+      repository.listChildren(CatalogItemKind.file).single.favorite,
+      isTrue,
+    );
+  });
+
+  test('recovers folder preferences and Telegram file placement', () {
+    const accountId = 7;
+    const chat = '-42';
+    final folder = _id(2);
+    final fileId = _id(5);
+    const source = (
+      topic: (scope: (accountId: accountId, chatId: -42), topicId: 17),
+      messageId: 40,
+    );
+    repository.createFolder(id: folder, name: 'Reisen');
+    repository.setFavorite(CatalogItemKind.folder, folder, true);
+    repository.setFolderIcon(folder, CatalogFolderIcon.travel);
+    repository.setFolderGallery(folder, true);
+    expect(repository.revision, 4);
+    repository.putFile(id: fileId, name: 'Reise.png', telegramSource: source);
+    repository.moveFiles([fileId], parent: folder);
+    repository.setFavorite(CatalogItemKind.file, fileId, true);
+    final tree = repository.readBackupTree(accountId: accountId, chat: chat);
+    final snapshot = BackupSnapshot(
+      id: _id(3),
+      vault: _id(1),
+      chat: chat,
+      device: _id(4),
+      created: DateTime.utc(2026),
+      generation: 1,
+      parents: const [],
+      folders: tree.folders,
+      topics: tree.topics,
+      files: tree.files,
+    );
+    final decoded = BackupSnapshot.decode(
+      snapshot.encode(),
+      TvlHeader(
+        kind: TvlKind.backup,
+        objectId: Uint8List(16)..[15] = 3,
+        fragmentNumber: 0,
+        streamHeader: Uint8List(24),
+      ),
+      expectedVault: _id(1),
+      expectedChat: chat,
+    );
+    repository.deleteFile(fileId);
+    repository.deleteFolder(folder);
+    expect(
+      repository.restoreBackupIfCurrent(
+        repository.revision,
+        decoded,
+        accountId: accountId,
+        chat: chat,
+      ),
+      isTrue,
+    );
+    final restored = repository.listChildren(CatalogItemKind.folder).single;
+    expect(restored.folderIcon, CatalogFolderIcon.travel);
+    expect(restored.favorite, isTrue);
+    expect(restored.gallery, isTrue);
+    final file = repository
+        .search('Reise.png', trashScope: source.topic.scope)
+        .single;
+    expect(file.telegramSource, source);
+    expect(file.parent, folder);
+    expect(file.favorite, isTrue);
+    expect(tree.revision, 7);
   });
 
   test('tracks local tree revisions and rolls back invalid moves', () {
@@ -424,6 +751,12 @@ void main() {
     repository.createFolder(id: _id(3), name: 'Persisted name');
     repository.close();
     final legacy = sqlite3.open(path);
+    legacy.execute('DROP TABLE item_preferences');
+    legacy.execute('DROP TABLE file_trash');
+    legacy.execute('DROP TABLE hidden_files');
+    legacy.execute('DROP TABLE folder_gallery');
+    legacy.execute('DROP TABLE gallery_thumbnails');
+    legacy.execute('DROP TABLE telegram_file_sources');
     legacy.execute('DROP TABLE topics');
     legacy.execute('DROP TABLE backup_state');
     legacy.userVersion = 1;
@@ -433,7 +766,7 @@ void main() {
     reopened.close();
 
     final inspection = sqlite3.open(path);
-    expect(inspection.userVersion, 2);
+    expect(inspection.userVersion, 7);
     inspection.userVersion = 999;
     inspection.dispose();
     expect(

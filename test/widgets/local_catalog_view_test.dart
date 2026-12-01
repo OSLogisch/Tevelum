@@ -6,9 +6,11 @@ import 'package:flutter/gestures.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/features/files/local_catalog_view.dart';
 import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/telegram_workspace.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 void main() {
@@ -136,6 +138,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Projekte'), findsOneWidget);
     expect(find.text('Privat'), findsOneWidget);
+    await _disposeCatalog(tester);
+  }, skip: !Platform.isLinux);
+
+  testWidgets('marks a folder as favorite and changes its icon', (
+    tester,
+  ) async {
+    await _openFolderCatalog(tester);
+    final row = find.widgetWithText(ListTile, 'Projekte');
+    final menu = find.descendant(
+      of: row,
+      matching: find.byTooltip('Ordneraktionen'),
+    );
+    final star = find.descendant(of: row, matching: find.byIcon(Icons.star));
+    final archive = find.descendant(
+      of: row,
+      matching: find.byIcon(Icons.archive_outlined),
+    );
+
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.text('Als Favorit markieren')));
+    await _waitForCatalog(tester, star);
+    await tester.pumpAndSettle();
+
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text('Favorit entfernen'), findsOneWidget);
+    await tester.tap(find.text('Ordnersymbol ändern'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.text('Archiv')));
+    await _waitForCatalog(tester, archive);
+    await tester.pumpAndSettle();
+    expect(star, findsOneWidget);
     await _disposeCatalog(tester);
   }, skip: !Platform.isLinux);
 
@@ -297,10 +332,17 @@ void main() {
         return vault;
       }))!;
 
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: _StoredGroup(),
+      );
+      addTearDown(workspace.auth.dispose);
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: ListView(children: [LocalCatalogView(vault: vault)]),
+            body: ListView(
+              children: [LocalCatalogView(vault: vault, telegram: workspace)],
+            ),
           ),
         ),
       );
@@ -345,7 +387,7 @@ void main() {
       );
       final reportY = tester.getTopLeft(actionFor('Bericht.txt')).dy;
       final unknownY = tester.getTopLeft(actionFor('Unbekannt.bin')).dy;
-      final tabsToReport = reportY < unknownY ? 5 : 6;
+      final tabsToReport = reportY < unknownY ? 6 : 7;
       for (var index = 0; index < tabsToReport; index++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();
@@ -357,6 +399,8 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(inDialog('Bericht.txt'), findsOneWidget);
+      expect(inDialog('Speicherort'), findsOneWidget);
+      expect(inDialog('Lokale Dateien'), findsOneWidget);
       expect(inDialog('text/plain'), findsOneWidget);
       expect(inDialog('Dateigröße'), findsOneWidget);
       expect(inDialog('0 Bytes'), findsOneWidget);
@@ -374,11 +418,87 @@ void main() {
       await tester.tap(inDialog('Schließen'));
       await tester.pumpAndSettle();
       expect(dialog, findsNothing);
-      await tester.tap(actionFor('Unbekannt.bin'));
+      await tester.runAsync(() => tester.tap(actionFor('Unbekannt.bin')));
       await tester.pumpAndSettle();
       expect(inDialog('Unbekannt.bin'), findsOneWidget);
       expect(inDialog('MIME-Typ'), findsNothing);
       expect(inDialog('Geändert'), findsNothing);
+      await tester.runAsync(() => tester.tap(inDialog('Lokal ausblenden')));
+      await tester.pump(const Duration(milliseconds: 250));
+      await _waitForCatalog(tester, actionFor('Unbekannt.bin'), present: false);
+      await tester.pumpAndSettle();
+      final hidden = find.byTooltip('Ausgeblendete Dateien');
+      await tester.ensureVisible(hidden);
+      await tester.runAsync(() => tester.tap(hidden));
+      await _waitForCatalog(tester, inDialog('Unbekannt.bin'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(find.byTooltip('Einblenden')));
+      await _waitForCatalog(tester, actionFor('Unbekannt.bin'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Dateien auswählen'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Bericht.txt'));
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Unbekannt.bin'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 ausgewählt'), findsOneWidget);
+      await tester.runAsync(
+        () => tester.tap(find.byTooltip('Ausgewählte Dateien verschieben')),
+      );
+      final destination = find.descendant(
+        of: dialog,
+        matching: find.text('Projekte'),
+      );
+      await _waitForCatalog(tester, destination);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(destination));
+      final confirm = find.byWidgetPredicate(
+        (widget) =>
+            widget is FilledButton &&
+            widget.onPressed != null &&
+            widget.child is Text &&
+            (widget.child! as Text).data == 'Hierher verschieben',
+      );
+      await _waitForCatalog(tester, confirm);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(confirm));
+      await _waitForCatalog(tester, find.text('Unbekannt.bin'), present: false);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(find.text('Projekte')));
+      await _waitForCatalog(tester, find.text('Unbekannt.bin'));
+      expect(find.text('Bericht.txt'), findsOneWidget);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(actionFor('Unbekannt.bin')));
+      await _waitForCatalog(tester, inDialog('In den Papierkorb'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(inDialog('In den Papierkorb')));
+      await tester.pump(const Duration(milliseconds: 250));
+      await _waitForCatalog(tester, actionFor('Unbekannt.bin'), present: false);
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => tester.tap(find.byTooltip('Eine Ebene nach oben')),
+      );
+      final trashButton = find.byWidgetPredicate(
+        (widget) =>
+            widget is IconButton &&
+            widget.tooltip == 'Papierkorb' &&
+            widget.onPressed != null,
+      );
+      await _waitForCatalog(tester, trashButton);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(trashButton);
+      await tester.runAsync(() => tester.tap(trashButton));
+      await _waitForCatalog(tester, inDialog('Unbekannt.bin'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => tester.tap(find.byTooltip('Wiederherstellen')),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      await _waitForCatalog(tester, trashButton);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Projekte'));
+      await tester.runAsync(() => tester.tap(find.text('Projekte')));
+      await _waitForCatalog(tester, actionFor('Unbekannt.bin'));
 
       await tester.runAsync(() async {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -439,3 +559,18 @@ Future<void> _waitForCatalog(
 
 Future<void> _disposeCatalog(WidgetTester tester) =>
     tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
+
+final class _StoredGroup implements DeviceSecretStore {
+  @override
+  Future<Uint8List?> read(DeviceSecretId id) async {
+    if (id.scope != 'ffffffffffffffffffffffffffffffff') return null;
+    return (ByteData(16)
+          ..setInt64(0, 42, Endian.little)
+          ..setInt64(8, -12, Endian.little))
+        .buffer
+        .asUint8List();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}

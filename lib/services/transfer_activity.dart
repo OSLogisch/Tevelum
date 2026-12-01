@@ -64,9 +64,27 @@ final class TransferActivity {
 
   ValueListenable<List<TransferEntry>> get entries => _entries;
 
-  int begin(TransferKind kind) {
-    final id = ++_counter;
+  int begin(TransferKind kind, {int? resumeId}) {
     final entries = _entries.value;
+    final paused = entries
+        .where(
+          (entry) =>
+              entry.id == resumeId &&
+              entry.kind == kind &&
+              entry.phase == TransferPhase.paused,
+        )
+        .firstOrNull;
+    if (paused != null) {
+      _publish(
+        TransferEntry(
+          id: paused.id,
+          kind: kind,
+          phase: TransferPhase.preparing,
+        ),
+      );
+      return paused.id;
+    }
+    final id = ++_counter;
     for (final removed in entries.skip(29)) {
       _lastReport.remove(removed.id);
       _rateStarts.remove(removed.id);

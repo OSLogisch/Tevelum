@@ -7,7 +7,9 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
+import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
@@ -28,6 +30,83 @@ void main() {
   late _Storage storage;
   late Uint8List original;
 
+  Future<void> seedArchive({
+    int fragmentBytes = TvlArchive.defaultFragmentBytes,
+  }) async {
+    final sodium = await LocalVault.openSodium();
+    final master = TvlVaultCrypto(
+      sodium,
+    ).unwrap(await vault.readWrapper(), _password);
+    try {
+      final archive = TvlArchive(
+        sodium,
+        TvlCodec(sodium, LocalVault.sodiumLibrary()),
+      );
+      var offset = 0;
+      await archive.encrypt(
+        masterKey: master,
+        name: 'fixture.bin',
+        size: original.length,
+        fragmentBytes: fragmentBytes,
+        read: (limit) async {
+          final end = offset + limit < original.length
+              ? offset + limit
+              : original.length;
+          final chunk = Uint8List.sublistView(original, offset, end);
+          offset = end;
+          return chunk;
+        },
+        write: (name, stream) async {
+          final bytes = await stream.expand((chunk) => chunk).toList();
+          storage.add(name, Uint8List.fromList(bytes));
+        },
+      );
+    } finally {
+      master.dispose();
+    }
+  }
+
+  Future<void> pinArchiveParts() async {
+    final sodium = await LocalVault.openSodium();
+    final master = TvlVaultCrypto(
+      sodium,
+    ).unwrap(await vault.readWrapper(), _password);
+    try {
+      final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
+      final ref = storage.manifest;
+      late TvlHeader header;
+      final clear = await codec
+          .decode(
+            Stream.value(storage._data[ref]!),
+            masterKey: master,
+            onAuthenticatedHeader: (value) => header = value,
+          )
+          .expand((chunk) => chunk)
+          .toList();
+      final metadata = jsonDecode(utf8.decode(clear)) as Map<String, dynamic>;
+      final parts = metadata['parts'] as List<dynamic>;
+      final refs = storage._documents.keys
+          .where((candidate) => candidate != ref)
+          .toList();
+      for (final (index, part) in parts.indexed) {
+        (part as Map<String, dynamic>)['messageId'] = refs[index].messageId
+            .toString();
+      }
+      final sealed = await codec
+          .encode(
+            Stream.value(utf8.encode(jsonEncode(metadata))),
+            masterKey: master,
+            kind: TvlKind.manifest,
+            objectId: header.objectId,
+          )
+          .expand((chunk) => chunk)
+          .toList();
+      storage.replaceBytes(ref, Uint8List.fromList(sealed));
+    } finally {
+      master.dispose();
+    }
+  }
+
   setUp(() async {
     root = await Directory.systemTemp.createTemp('tevelum-restore-worker-');
     addTearDown(() => root.delete(recursive: true));
@@ -39,31 +118,7 @@ void main() {
     final setup = await vault.prepare(_password);
     await vault.create(setup.wrapper);
 
-    final sodium = await LocalVault.openSodium();
-    final master = TvlVaultCrypto(sodium).recover(setup.recoveryCode);
-    try {
-      final archive = TvlArchive(
-        sodium,
-        TvlCodec(sodium, LocalVault.sodiumLibrary()),
-      );
-      var readCompleted = false;
-      await archive.encrypt(
-        masterKey: master,
-        name: 'fixture.bin',
-        size: original.length,
-        read: (_) async {
-          if (readCompleted) return Uint8List(0);
-          readCompleted = true;
-          return original;
-        },
-        write: (name, stream) async {
-          final bytes = await stream.expand((chunk) => chunk).toList();
-          storage.add(name, Uint8List.fromList(bytes));
-        },
-      );
-    } finally {
-      master.dispose();
-    }
+    await seedArchive();
   });
 
   TelegramRestoreJobs createJobs({Future<int> Function()? availableBytes}) =>
@@ -73,6 +128,71 @@ void main() {
         temporaryDirectory: () async => staging,
         availableBytes: availableBytes,
       );
+
+  test(
+    'authenticated Telegram metadata supports scoped batch placement',
+    () async {
+      await seedArchive();
+      final catalog = await LocalCatalog.unlock(vault, _password);
+      addTearDown(catalog.close);
+      await catalog.createFolder('Eingang');
+      await catalog.createFolder('Archiv');
+      final source = (await catalog.search('Eingang')).single.id;
+      final archive = (await catalog.search('Archiv')).single.id;
+      await catalog.moveTopics(
+        accountId: _topic.scope.accountId,
+        chat: _topic.scope.chatId.toString(),
+        topicIds: [_topic.topicId.toString()],
+        parent: source,
+      );
+      final page = await createJobs().inspectPage(
+        password: _password,
+        topic: _topic,
+      );
+      expect(await catalog.recordTelegramFiles(_topic, page.items), 2);
+      final files = await catalog.children(
+        CatalogItemKind.file,
+        parent: source,
+        trashScope: _topic.scope,
+      );
+      expect(files, hasLength(2));
+      expect(
+        files.every(
+          (file) =>
+              file.name == 'fixture.bin' &&
+              file.size == original.length &&
+              file.telegramSource?.topic == _topic,
+        ),
+        isTrue,
+      );
+      expect(
+        await catalog.children(CatalogItemKind.file, parent: source),
+        isEmpty,
+      );
+
+      await catalog.moveFiles(
+        files.map((file) => file.id).toList(),
+        parent: archive,
+      );
+      await catalog.recordTelegramFiles(_topic, page.items);
+      expect(
+        await catalog.children(
+          CatalogItemKind.file,
+          parent: source,
+          trashScope: _topic.scope,
+        ),
+        isEmpty,
+      );
+      expect(
+        await catalog.children(
+          CatalogItemKind.file,
+          parent: archive,
+          trashScope: _topic.scope,
+        ),
+        hasLength(2),
+      );
+    },
+  );
 
   test(
     'keeps transport on its owner isolate and returns verified private output',
@@ -243,6 +363,45 @@ void main() {
     expect(
       TransferActivity.instance.entries.value.first.phase,
       TransferPhase.waiting,
+    );
+  });
+
+  test('resumes a paused download without refetching verified parts', () async {
+    storage = _Storage(cache);
+    await seedArchive(fragmentBytes: TvlHeader.length + 28);
+    var pause = false;
+    storage.onReleased = (ref) {
+      if (ref == storage.fragment) pause = true;
+    };
+    await expectLater(
+      createJobs().restore(
+        password: _password,
+        manifestRef: storage.manifest,
+        isPauseRequested: () => pause,
+      ),
+      throwsA(isA<TelegramRestorePaused>()),
+    );
+    expect(storage.released, [storage.manifest, storage.fragment]);
+    expect(
+      TransferActivity.instance.entries.value.first.phase,
+      TransferPhase.paused,
+    );
+    storage.onReleased = null;
+    storage.released.clear();
+    final transferId = TransferActivity.instance.entries.value.first.id;
+    final restored = await createJobs().restore(
+      password: _password,
+      manifestRef: storage.manifest,
+      resumeTransferId: transferId,
+    );
+    addTearDown(restored.discard);
+    expect(await restored.files.single.readAsBytes(), original);
+    expect(storage.released, hasLength(3));
+    expect(storage.released, isNot(contains(storage.fragment)));
+    expect(TransferActivity.instance.entries.value.first.id, transferId);
+    expect(
+      TransferActivity.instance.entries.value.first.phase,
+      TransferPhase.verified,
     );
   });
 
@@ -634,9 +793,93 @@ void main() {
       expect(cached.items, isEmpty);
     },
   );
+
+  test(
+    'permanent deletion resumes after a committed fragment deletion',
+    () async {
+      await pinArchiveParts();
+      final jobs = createJobs();
+      final selected = await selectManifest(jobs);
+      final manifest = storage.manifest;
+      final fragment = storage.fragment;
+      storage.afterDelete = () => throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+      Future<void> remove() => jobs.deleteManifest(
+        password: _password,
+        revision: selected,
+        confirmed: true,
+        includeFragments: true,
+      );
+      await expectLater(remove(), throwsA(isA<StorageTransportException>()));
+      expect(storage.deleted, [fragment]);
+      expect(storage._documents.keys, [manifest]);
+      storage.afterDelete = null;
+      await remove();
+      expect(storage.deleted, [fragment, manifest]);
+      expect(storage._documents, isEmpty);
+      expect(
+        (await jobs.cachedPage(password: _password, topic: _topic)).items,
+        isEmpty,
+      );
+    },
+  );
+
+  test('checks all deletion rights before removing any messages', () async {
+    await pinArchiveParts();
+    final jobs = createJobs();
+    final selected = await selectManifest(jobs);
+    storage.refusedDeletion = storage.fragment;
+    await expectLater(
+      jobs.deleteManifest(
+        password: _password,
+        revision: selected,
+        confirmed: true,
+        includeFragments: true,
+      ),
+      throwsA(
+        isA<StorageTransportException>().having(
+          (error) => error.problem,
+          'problem',
+          StorageTransportProblem.forbidden,
+        ),
+      ),
+    );
+    expect(storage.deleted, isEmpty);
+  });
+
+  test(
+    'permanent deletion rejects changed fragments before dispatch',
+    () async {
+      await pinArchiveParts();
+      final jobs = createJobs();
+      final selected = await selectManifest(jobs);
+      storage._data[storage.fragment]!.last ^= 1;
+      await expectLater(
+        jobs.deleteManifest(
+          password: _password,
+          revision: selected,
+          confirmed: true,
+          includeFragments: true,
+        ),
+        throwsA(
+          isA<TvlException>().having(
+            (error) => error.code,
+            'code',
+            TvlErrorCode.conflict,
+          ),
+        ),
+      );
+      expect(storage.deleted, isEmpty);
+    },
+  );
 }
 
-final class _Storage implements StorageTransport, BoundedStorageDownloads {
+final class _Storage
+    implements
+        StorageTransport,
+        BoundedStorageDownloads,
+        StorageDeletionPreflight {
   _Storage(this._cache);
 
   final Directory _cache;
@@ -770,6 +1013,15 @@ final class _Storage implements StorageTransport, BoundedStorageDownloads {
     replaced.add(ref);
     afterReplace?.call();
     return updated;
+  }
+
+  StorageDocumentRef? refusedDeletion;
+
+  @override
+  Future<void> checkDeletionAllowed(StorageDocumentRef ref) async {
+    if (ref == refusedDeletion) {
+      throw const StorageTransportException(StorageTransportProblem.forbidden);
+    }
   }
 
   @override

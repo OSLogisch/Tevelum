@@ -3,13 +3,17 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_upload_jobs.dart';
 import 'package:tevelum/services/transfer_activity.dart';
 import 'package:tevelum/services/upload_coordinator.dart';
+import 'package:tevelum/services/vault_operation_credential.dart';
+import 'package:tevelum/services/vault_quick_access.dart';
 
 const _topic = (scope: (accountId: 7, chatId: -100123), topicId: 3);
 
@@ -27,6 +31,10 @@ void main() {
       final vault = LocalVault(directory: () async => directory);
       final setup = await vault.prepare('synthetic passphrase');
       await vault.create(setup.wrapper);
+      final access = VaultQuickAccess(vault, secrets: _DeviceSecrets());
+      await access.enable('synthetic passphrase');
+      final credential = (await VaultOperationCredential.device(access))!;
+      addTearDown(credential.dispose);
       final storage = _Storage();
       final confirmation = Completer<StorageDocument>();
       final pending = Completer<StorageDocument>();
@@ -35,7 +43,7 @@ void main() {
         return confirmation.future;
       };
       final upload = TelegramUploadJobs(vault, storage).start(
-        password: 'synthetic passphrase',
+        credential: credential,
         source: source.path,
         topic: _topic,
         effectiveFragmentBytes: 1024,
@@ -79,7 +87,7 @@ void main() {
       final resumed = await TelegramUploadJobs(
         vault,
         storage,
-      ).resumePending(password: 'synthetic passphrase', topic: _topic);
+      ).resumePending(credential: credential, topic: _topic);
       expect(resumed, (fileId: paused.fileId, status: UploadResult.done));
       expect(storage.names, [
         '${paused.fileId}_000001.tvlf',
@@ -258,4 +266,28 @@ final class _Storage implements StorageTransport {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _DeviceSecrets implements DeviceSecretStore {
+  Uint8List? _record;
+
+  @override
+  Future<Uint8List?> read(DeviceSecretId id) async =>
+      _record == null ? null : Uint8List.fromList(_record!);
+
+  @override
+  Future<void> write(
+    DeviceSecretId id,
+    Uint8List value, {
+    required DeviceSecretAccess access,
+  }) async {
+    expect(access, DeviceSecretAccess.userPresence);
+    _record = Uint8List.fromList(value);
+  }
+
+  @override
+  Future<void> delete(DeviceSecretId id) async {
+    _record?.fillRange(0, _record!.length, 0);
+    _record = null;
+  }
 }

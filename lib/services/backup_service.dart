@@ -13,14 +13,20 @@ final class BackupTreeRevision {
     required this.remoteBaselineId,
     required List<BackupFolder> folders,
     required List<BackupTopic> topics,
+    List<BackupFile> files = const [],
+    List<BackupTrashEntry> trash = const [],
   }) : folders = List.unmodifiable(folders),
-       topics = List.unmodifiable(topics);
+       topics = List.unmodifiable(topics),
+       files = List.unmodifiable(files),
+       trash = List.unmodifiable(trash);
 
   final int revision;
   final int? savedRevision;
   final String? remoteBaselineId;
   final List<BackupFolder> folders;
   final List<BackupTopic> topics;
+  final List<BackupFile> files;
+  final List<BackupTrashEntry> trash;
 
   bool get dirty => savedRevision != revision;
 }
@@ -29,13 +35,18 @@ abstract interface class BackupCatalog {
   /// Reads the organization, revision and saved state in one transaction.
   Future<BackupTreeRevision> readTree();
 
+  Future<List<BackupTrashEntry>> readTrash();
+
   /// Records the verified remote ID and marks [revision] clean only if it is
   /// still the active revision. Atomically compares and updates catalog state.
-  Future<bool> markSavedIfCurrent(int revision, String snapshotId);
+  Future<bool> markSavedIfCurrent(int revision, BackupSnapshot snapshot);
 
   /// Atomically compares [revision] and replaces the tree and saved baseline.
   /// A version mismatch leaves the tree and dirty state intact.
   Future<bool> restoreIfCurrent(int revision, BackupSnapshot snapshot);
+
+  /// Applies authenticated trash revisions without replacing folder state.
+  Future<bool> mergeTrash(List<BackupTrashEntry> entries);
 }
 
 final class BackupDocument {
@@ -92,13 +103,19 @@ final class BackupActionException implements Exception {
 }
 
 final class BackupHistory {
-  BackupHistory._(List<BackupSnapshot> versions, this.graph, this.skipped)
-    : versions = List.unmodifiable(versions);
+  BackupHistory._(
+    List<BackupSnapshot> versions,
+    this.graph,
+    this.skipped,
+    List<BackupTrashEntry> trash,
+  ) : versions = List.unmodifiable(versions),
+      trash = List.unmodifiable(trash);
 
   /// Authenticated, schema-valid snapshots in descending server order.
   final List<BackupSnapshot> versions;
   final BackupGraph graph;
   final int skipped;
+  final List<BackupTrashEntry> trash;
 }
 
 typedef BackupSaveResult = ({BackupSnapshot snapshot, bool markedClean});
@@ -118,6 +135,7 @@ final class BackupService {
     required this.vault,
     required this.chat,
     required this.device,
+    this.vaultDisplay,
     DateTime Function()? now,
   }) : _catalog = catalog,
        _transport = transport,
@@ -139,6 +157,7 @@ final class BackupService {
   final String vault;
   final String chat;
   final String device;
+  final ({String name, String icon})? vaultDisplay;
   bool _mutating = false;
 
   /// Checks a single envelope without opening a catalog or exposing plaintext.
@@ -150,7 +169,7 @@ final class BackupService {
     required String chat,
   }) async {
     try {
-      await _readSnapshot(
+      await readAuthenticatedSnapshot(
         source,
         codec: codec,
         masterKey: masterKey,
@@ -164,18 +183,60 @@ final class BackupService {
     }
   }
 
-  Future<BackupHistory> history() async {
+  Future<BackupHistory> history() => readHistory(
+    transport: _transport,
+    codec: _codec,
+    sodium: _sodium,
+    masterKey: _masterKey,
+    vault: vault,
+    chat: chat,
+  );
+
+  static Future<BackupHistory> readHistory({
+    required BackupTransport transport,
+    required TvlCodec codec,
+    required Sodium sodium,
+    required SecureKey masterKey,
+    required String vault,
+    required String chat,
+  }) async {
+    final (snapshots, skipped) = await _readSnapshots(
+      transport,
+      (source) => _decodeSnapshot(
+        source,
+        codec: codec,
+        sodium: sodium,
+        masterKey: masterKey,
+        vault: vault,
+        chat: chat,
+      ),
+    );
+    final versions = snapshots
+        .where((snapshot) => !snapshot.trashOnly)
+        .toList();
+    return BackupHistory._(
+      versions,
+      BackupGraph(versions, vault: vault, chat: chat),
+      skipped,
+      BackupTrashEntry.merge(snapshots.expand((snapshot) => snapshot.trash)),
+    );
+  }
+
+  static Future<(List<BackupSnapshot>, int)> _readSnapshots(
+    BackupTransport transport,
+    Future<_DecodedBackup> Function(Stream<List<int>>) decode,
+  ) async {
     final seenDocuments = <String>{};
     final snapshots = <String, _DecodedBackup>{};
     var skipped = 0;
-    await for (final document in _transport.listNewestFirst()) {
+    await for (final document in transport.listNewestFirst()) {
       if (!document.name.toLowerCase().endsWith('.tvlb') ||
           !seenDocuments.add(document.id)) {
         continue;
       }
       final _DecodedBackup decoded;
       try {
-        decoded = await _decode(_transport.open(document));
+        decoded = await decode(transport.open(document));
       } on TvlException catch (error) {
         if (error.code == TvlErrorCode.ioFailure) rethrow;
         skipped++;
@@ -188,54 +249,75 @@ final class BackupService {
         throw const BackupActionException(BackupActionError.remoteConflict);
       }
     }
-    final versions = snapshots.values
-        .map((decoded) => decoded.snapshot)
-        .toList();
-    return BackupHistory._(
-      versions,
-      BackupGraph(versions, vault: vault, chat: chat),
+    return (
+      snapshots.values.map((decoded) => decoded.snapshot).toList(),
       skipped,
     );
   }
 
+  /// Publishes only locally known winning revisions absent from Telegram.
+  /// Remote folder versions remain subject to the manual conflict workflow.
+  Future<bool> syncTrash() => _mutate(() async {
+    final (snapshots, _) = await _readSnapshots(_transport, _decode);
+    final remote = {
+      for (final entry in BackupTrashEntry.merge(
+        snapshots.expand((snapshot) => snapshot.trash),
+      ))
+        entry.fileId: entry,
+    };
+    final local = await _catalog.readTrash();
+    final merged = BackupTrashEntry.merge([...remote.values, ...local]);
+    final pending = merged.where((entry) {
+      final existing = remote[entry.fileId];
+      return existing == null || !existing.sameState(entry);
+    }).toList();
+    if (pending.isNotEmpty) {
+      final update = _snapshot(null, 1, const [], trashDelta: pending);
+      await _publish(update);
+    }
+    return _catalog.mergeTrash(remote.values.toList());
+  });
+
   /// Tests explicit conflict consent against the current set of heads. The
   /// caller may retry after displaying the latest heads to obtain a decision.
-  Future<BackupSaveResult> save({Set<String>? acceptedHeads}) =>
-      _mutate(() async {
-        final tree = await _catalog.readTree();
-        final remote = await history();
-        final heads = remote.graph.heads;
-        final headIds = heads.map((snapshot) => snapshot.id).toSet();
-        final matchesBaseline = heads.isEmpty
-            ? tree.remoteBaselineId == null
-            : heads.length == 1 && heads.single.id == tree.remoteBaselineId;
-        if (!matchesBaseline && !_matchesHeads(acceptedHeads, headIds)) {
-          throw BackupActionException(
-            BackupActionError.remoteConflict,
-            history: remote,
-          );
-        }
-        final maxGeneration = heads.isEmpty ? 0 : heads.first.generation;
-        if (maxGeneration == _maxGeneration) {
-          throw const BackupActionException(BackupActionError.generationLimit);
-        }
-        final snapshot = _snapshot(tree, maxGeneration + 1, heads);
-        final expected = snapshot.encode();
-        try {
-          final confirmed = await _transport.sendConfirmed(
-            '${snapshot.id}.tvlb',
-            _encrypt(snapshot, expected),
-          );
-          await _verify(_transport.open(confirmed), expected);
-          final marked = await _catalog.markSavedIfCurrent(
-            tree.revision,
-            snapshot.id,
-          );
-          return (snapshot: snapshot, markedClean: marked);
-        } finally {
-          expected.fillRange(0, expected.length, 0);
-        }
-      });
+  Future<BackupSaveResult> save({Set<String>? acceptedHeads}) => _mutate(
+    () async {
+      final tree = await _catalog.readTree();
+      final remote = await history();
+      final heads = remote.graph.heads;
+      final headIds = heads.map((snapshot) => snapshot.id).toSet();
+      final matchesBaseline = heads.isEmpty
+          ? tree.remoteBaselineId == null
+          : heads.length == 1 && heads.single.id == tree.remoteBaselineId;
+      if (!matchesBaseline && !_matchesHeads(acceptedHeads, headIds)) {
+        throw BackupActionException(
+          BackupActionError.remoteConflict,
+          history: remote,
+        );
+      }
+      final maxGeneration = heads.isEmpty ? 0 : heads.first.generation;
+      if (maxGeneration == _maxGeneration) {
+        throw const BackupActionException(BackupActionError.generationLimit);
+      }
+      final snapshot = _snapshot(tree, maxGeneration + 1, heads);
+      await _publish(snapshot);
+      final marked = await _catalog.markSavedIfCurrent(tree.revision, snapshot);
+      return (snapshot: snapshot, markedClean: marked);
+    },
+  );
+
+  Future<void> _publish(BackupSnapshot snapshot) async {
+    final expected = snapshot.encode();
+    try {
+      final confirmed = await _transport.sendConfirmed(
+        '${snapshot.id}.tvlb',
+        _encrypt(snapshot, expected),
+      );
+      await _verify(_transport.open(confirmed), expected);
+    } finally {
+      expected.fillRange(0, expected.length, 0);
+    }
+  }
 
   /// Uses the newest verified server document by default. When heads diverge,
   /// the caller must identify the exact snapshot chosen by the user.
@@ -298,10 +380,11 @@ final class BackupService {
   }
 
   BackupSnapshot _snapshot(
-    BackupTreeRevision tree,
+    BackupTreeRevision? tree,
     int generation,
-    List<BackupSnapshot> parents,
-  ) {
+    List<BackupSnapshot> parents, {
+    List<BackupTrashEntry>? trashDelta,
+  }) {
     final id = _sodium.randombytes
         .buf(16)
         .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
@@ -318,8 +401,17 @@ final class BackupService {
       created: time,
       generation: generation,
       parents: parents.map((snapshot) => snapshot.id).toList(),
-      folders: tree.folders,
-      topics: tree.topics,
+      folders: tree?.folders ?? const [],
+      topics: tree?.topics ?? const [],
+      files: tree?.files ?? const [],
+      vaultDisplay: tree == null ? null : vaultDisplay,
+      trashOnly: trashDelta != null,
+      trash:
+          trashDelta ??
+          BackupTrashEntry.merge([
+            ...tree!.trash,
+            for (final parent in parents) ...parent.trash,
+          ]),
     );
   }
 
@@ -337,27 +429,43 @@ final class BackupService {
   Future<void> _verify(Stream<List<int>> source, Uint8List expected) async {
     try {
       final verified = await _decode(source);
-      if (verified.fingerprint == _fingerprint(expected)) return;
+      if (verified.fingerprint == _fingerprint(_sodium, expected)) return;
     } on TvlException catch (error) {
       if (error.code == TvlErrorCode.ioFailure) rethrow;
     }
     throw const BackupActionException(BackupActionError.verificationFailed);
   }
 
-  Future<_DecodedBackup> _decode(Stream<List<int>> source) async {
+  Future<_DecodedBackup> _decode(Stream<List<int>> source) => _decodeSnapshot(
+    source,
+    codec: _codec,
+    sodium: _sodium,
+    masterKey: _masterKey,
+    vault: vault,
+    chat: chat,
+  );
+
+  static Future<_DecodedBackup> _decodeSnapshot(
+    Stream<List<int>> source, {
+    required TvlCodec codec,
+    required Sodium sodium,
+    required SecureKey masterKey,
+    required String vault,
+    required String chat,
+  }) async {
     late final String fingerprint;
-    final snapshot = await _readSnapshot(
+    final snapshot = await readAuthenticatedSnapshot(
       source,
-      codec: _codec,
-      masterKey: _masterKey,
+      codec: codec,
+      masterKey: masterKey,
       vault: vault,
       chat: chat,
-      onVerified: (clear) => fingerprint = _fingerprint(clear),
+      onVerified: (clear) => fingerprint = _fingerprint(sodium, clear),
     );
     return (snapshot: snapshot, fingerprint: fingerprint);
   }
 
-  static Future<BackupSnapshot> _readSnapshot(
+  static Future<BackupSnapshot> readAuthenticatedSnapshot(
     Stream<List<int>> source, {
     required TvlCodec codec,
     required SecureKey masterKey,
@@ -403,8 +511,8 @@ final class BackupService {
     }
   }
 
-  String _fingerprint(Uint8List bytes) =>
-      base64Encode(_sodium.crypto.genericHash(message: bytes, outLen: 32));
+  static String _fingerprint(Sodium sodium, Uint8List bytes) =>
+      base64Encode(sodium.crypto.genericHash(message: bytes, outLen: 32));
 
   static bool _matchesHeads(Set<String>? accepted, Set<String> observed) =>
       accepted != null &&

@@ -25,6 +25,10 @@ class _Catalog implements BackupCatalog {
   int? saved;
   String? baseline;
   var folders = [_folder('Local')];
+  List<BackupTrashEntry> trash = [];
+
+  @override
+  Future<List<BackupTrashEntry>> readTrash() async => List.of(trash);
 
   @override
   Future<BackupTreeRevision> readTree() async => BackupTreeRevision(
@@ -33,13 +37,27 @@ class _Catalog implements BackupCatalog {
     remoteBaselineId: baseline,
     folders: folders,
     topics: [],
+    trash: trash,
   );
 
   @override
-  Future<bool> markSavedIfCurrent(int expected, String snapshotId) async {
+  Future<bool> markSavedIfCurrent(int expected, BackupSnapshot snapshot) async {
     if (expected != revision) return false;
     saved = expected;
-    baseline = snapshotId;
+    trash = snapshot.trash;
+    baseline = snapshot.id;
+    return true;
+  }
+
+  @override
+  Future<bool> mergeTrash(List<BackupTrashEntry> entries) async {
+    final merged = BackupTrashEntry.merge([...trash, ...entries]);
+    if (merged.length == trash.length &&
+        merged.every((entry) => trash.any(entry.sameState))) {
+      return false;
+    }
+    trash = merged;
+    revision++;
     return true;
   }
 
@@ -195,11 +213,64 @@ void main() {
     expect(history.versions, isEmpty);
   });
 
+  test(
+    'syncs trash both ways while preserving independent folder trees',
+    () async {
+      final first = service(catalog);
+      final baseline = (await first.save()).snapshot;
+      final secondCatalog = _Catalog()..change('Independent folders');
+      final second = service(secondCatalog);
+      final deleted = BackupTrashEntry(
+        fileId: _device,
+        originalFolder: null,
+        deletedAt: DateTime.utc(2026, 12, 1),
+        revision: 1,
+        operationId: '2' * 32,
+        trashed: true,
+      );
+      secondCatalog.trash = [deleted];
+      expect(await second.syncTrash(), isFalse);
+      final count = transport.documents.length;
+      expect(await second.syncTrash(), isFalse);
+      expect(transport.documents, hasLength(count));
+
+      expect(await first.syncTrash(), isTrue);
+      expect(catalog.trash.single.sameState(deleted), isTrue);
+      expect(catalog.folders.single.name, 'Local');
+      expect(secondCatalog.folders.single.name, 'Independent folders');
+      expect((await first.history()).graph.heads.single.id, baseline.id);
+
+      catalog.trash = [
+        BackupTrashEntry(
+          fileId: deleted.fileId,
+          originalFolder: deleted.originalFolder,
+          deletedAt: deleted.deletedAt,
+          revision: 2,
+          operationId: '3' * 32,
+          trashed: false,
+        ),
+      ];
+      expect(await first.syncTrash(), isFalse);
+      expect(await second.syncTrash(), isTrue);
+      expect(secondCatalog.trash.single.trashed, isFalse);
+      expect(secondCatalog.baseline, isNull);
+    },
+  );
+
   test('save rejects changed heads and permits an explicit merge', () async {
+    BackupTrashEntry trash({required bool deleted}) => BackupTrashEntry(
+      fileId: _vault,
+      originalFolder: null,
+      deletedAt: DateTime.utc(2026, 12, 1),
+      revision: 1,
+      operationId: deleted ? _vault : _device,
+      trashed: deleted,
+    );
     final first = service(catalog);
     final root = (await first.save()).snapshot;
     final otherCatalog = _Catalog()
       ..baseline = root.id
+      ..trash = [trash(deleted: true)]
       ..change('Other device');
     final other = service(otherCatalog);
     final branch = (await other.save()).snapshot;
@@ -209,7 +280,9 @@ void main() {
     );
 
     // Independent writer appended a separate root between reads.
-    final independent = _Catalog()..change('Independent');
+    final independent = _Catalog()
+      ..trash = [trash(deleted: false)]
+      ..change('Independent');
     final isolated = _Transport();
     final independentService = BackupService(
       catalog: independent,
@@ -234,6 +307,8 @@ void main() {
     )).snapshot;
     expect(merged.parents.toSet(), {branch.id, fork.id});
     expect(merged.generation, 3);
+    expect(merged.trash.single.trashed, isTrue);
+    expect(catalog.trash.single.trashed, isTrue);
     expect((await first.history()).graph.heads.single.id, merged.id);
   });
 

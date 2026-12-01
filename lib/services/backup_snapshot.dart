@@ -24,18 +24,26 @@ final class BackupFolder {
     required this.parent,
     required this.name,
     required this.order,
+    this.preferences,
   });
 
   final String id;
   final String? parent;
   final String name;
   final int order;
+  final ({bool favorite, String? icon, bool gallery})? preferences;
 
   Map<String, Object?> _toJson() => {
     'id': id,
     'parent': parent,
     'name': name,
     'order': order,
+    if (preferences case final settings?)
+      'preferences': {
+        'favorite': settings.favorite,
+        'icon': settings.icon,
+        'gallery': settings.gallery,
+      },
   };
 }
 
@@ -57,7 +65,171 @@ final class BackupTopic {
   };
 }
 
-/// TVL v1 folder and topic organization. A standalone snapshot can be read
+/// An authenticated Telegram manifest reference and its vault placement.
+final class BackupFile {
+  const BackupFile({
+    required this.id,
+    required this.topic,
+    required this.message,
+    required this.name,
+    required this.parent,
+    required this.order,
+    required this.favorite,
+    this.mime,
+    this.size,
+    this.uploaded,
+    this.modified,
+  });
+
+  final String id;
+  final int topic;
+  final int message;
+  final String name;
+  final String? parent;
+  final int order;
+  final bool favorite;
+  final String? mime;
+  final int? size;
+  final DateTime? uploaded;
+  final DateTime? modified;
+
+  factory BackupFile._fromJson(Object? entry) {
+    final file = _object(
+      entry,
+      const {'id', 'topic', 'message', 'name', 'parent', 'order', 'favorite'},
+      const {'mime', 'size', 'uploaded', 'modified'},
+    );
+    final name = file['name'];
+    final mime = file['mime'];
+    final favorite = file['favorite'];
+    if (name is! String ||
+        (mime != null && mime is! String) ||
+        favorite is! bool) {
+      throw _invalidSnapshot;
+    }
+    return BackupFile(
+      id: _requireId(file['id']),
+      topic: _integer(file['topic']),
+      message: _integer(file['message']),
+      name: name,
+      parent: _optionalId(file['parent']),
+      order: _integer(file['order']),
+      favorite: favorite,
+      mime: mime as String?,
+      size: file['size'] == null ? null : _integer(file['size']),
+      uploaded: _dateFromMicros(file['uploaded']),
+      modified: _dateFromMicros(file['modified']),
+    );
+  }
+
+  Map<String, Object?> _toJson() => {
+    'id': id,
+    'topic': topic,
+    'message': message,
+    'name': name,
+    'parent': parent,
+    'order': order,
+    'favorite': favorite,
+    if (mime != null) 'mime': mime,
+    if (size != null) 'size': size,
+    if (uploaded != null) 'uploaded': uploaded!.microsecondsSinceEpoch,
+    if (modified != null) 'modified': modified!.microsecondsSinceEpoch,
+  };
+
+  static DateTime? _dateFromMicros(Object? value) {
+    if (value == null) return null;
+    const dateLimit = 8640000000000000000;
+    if (value is! int || value < -dateLimit || value > dateLimit) {
+      throw _invalidSnapshot;
+    }
+    return DateTime.fromMicrosecondsSinceEpoch(value, isUtc: true);
+  }
+}
+
+/// A restore retains the original deletion time and advances the file revision.
+final class BackupTrashEntry {
+  BackupTrashEntry({
+    required this.fileId,
+    required this.originalFolder,
+    required this.deletedAt,
+    required this.revision,
+    required this.operationId,
+    required this.trashed,
+  }) {
+    _requireId(fileId);
+    _optionalId(originalFolder);
+    _requireId(operationId);
+    if (revision < 1 || !deletedAt.isUtc) throw _invalidSnapshot;
+    _requireTimestamp(deletedAt.toIso8601String());
+  }
+
+  final String fileId;
+  final String? originalFolder;
+  final DateTime deletedAt;
+  final int revision;
+  final String operationId;
+  final bool trashed;
+
+  factory BackupTrashEntry.fromJson(Object? json) {
+    final entry = _object(json, const {
+      'fileId',
+      'originalFolder',
+      'deletedAt',
+      'revision',
+      'operationId',
+      'trashed',
+    });
+    final trashed = entry['trashed'];
+    if (trashed is! bool) throw _invalidSnapshot;
+    return BackupTrashEntry(
+      fileId: _requireId(entry['fileId']),
+      originalFolder: _optionalId(entry['originalFolder']),
+      deletedAt: _requireTimestamp(entry['deletedAt']),
+      revision: _integer(entry['revision']),
+      operationId: _requireId(entry['operationId']),
+      trashed: trashed,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'fileId': fileId,
+    'originalFolder': originalFolder,
+    'deletedAt': deletedAt.toIso8601String(),
+    'revision': revision,
+    'operationId': operationId,
+    'trashed': trashed,
+  };
+
+  /// Prefer the causally newer revision. A concurrent deletion wins a tie.
+  /// Operation IDs provide a device-independent order without wall-clock time.
+  static List<BackupTrashEntry> merge(Iterable<BackupTrashEntry> entries) {
+    final byFile = <String, BackupTrashEntry>{};
+    for (final entry in entries) {
+      final current = byFile[entry.fileId];
+      if (current == null || entry._compare(current) > 0) {
+        byFile[entry.fileId] = entry;
+      }
+    }
+    return byFile.values.toList()
+      ..sort((left, right) => left.fileId.compareTo(right.fileId));
+  }
+
+  bool sameState(BackupTrashEntry other) =>
+      fileId == other.fileId && _compare(other) == 0;
+
+  int _compare(BackupTrashEntry other) {
+    final revisions = revision.compareTo(other.revision);
+    if (revisions != 0) return revisions;
+    if (trashed != other.trashed) return trashed ? 1 : -1;
+    final operations = operationId.compareTo(other.operationId);
+    if (operations != 0) return operations;
+    final dates = deletedAt.compareTo(other.deletedAt);
+    if (dates != 0) return dates;
+    return (originalFolder ?? '').compareTo(other.originalFolder ?? '');
+  }
+}
+
+/// TVLB folder, topic and trash state. A standalone snapshot can be read
 /// without its parents or a current Telegram topic list.
 final class BackupSnapshot {
   BackupSnapshot({
@@ -70,9 +242,15 @@ final class BackupSnapshot {
     required List<String> parents,
     required List<BackupFolder> folders,
     required List<BackupTopic> topics,
+    List<BackupFile> files = const [],
+    List<BackupTrashEntry> trash = const [],
+    this.trashOnly = false,
+    this.vaultDisplay,
   }) : parents = List.unmodifiable(parents),
        folders = List.unmodifiable(folders),
-       topics = List.unmodifiable(topics) {
+       topics = List.unmodifiable(topics),
+       files = List.unmodifiable(files),
+       trash = List.unmodifiable(trash) {
     _validate();
   }
 
@@ -88,6 +266,10 @@ final class BackupSnapshot {
   final List<String> parents;
   final List<BackupFolder> folders;
   final List<BackupTopic> topics;
+  final List<BackupFile> files;
+  final List<BackupTrashEntry> trash;
+  final bool trashOnly;
+  final ({String name, String icon})? vaultDisplay;
 
   /// Only call with a header and JSON payload authenticated by TVL decoding.
   factory BackupSnapshot.decode(
@@ -120,8 +302,10 @@ final class BackupSnapshot {
         decodeTvlJson(
           utf8.decode(bytes),
           maxRootArrayLengths: const {
+            'files': maxTreeEntries,
             'folders': maxTreeEntries,
             'topics': maxTreeEntries,
+            'trash': maxTreeEntries,
           },
         ),
         const {
@@ -136,14 +320,14 @@ final class BackupSnapshot {
           'folders',
           'topics',
         },
-        const {'extensions'},
+        const {'extensions', 'trash', 'trashOnly', 'files', 'vaultDisplay'},
       );
     } on FormatException {
       throw _invalidSnapshot;
     }
     final version = root['version'];
     if (version is! int) throw _invalidSnapshot;
-    if (version != 1) {
+    if (version != 1 && version != 2) {
       throw const TvlException(TvlErrorCode.unsupported, 'Snapshot version');
     }
     final id = _requireId(root['id']);
@@ -160,13 +344,35 @@ final class BackupSnapshot {
     }
     final folders = root['folders'];
     final topics = root['topics'];
+    final files = root.containsKey('files') ? root['files'] : const <Object?>[];
     final parents = root['parents'];
-    if (folders is! List<Object?> ||
-        topics is! List<Object?> ||
-        parents is! List<Object?>) {
+    final trash = version == 2 ? root['trash'] : const <Object?>[];
+    final trashOnly = root['trashOnly'] ?? false;
+    if (root.containsKey('trashOnly') &&
+        (version != 2 || root['trashOnly'] != true)) {
       throw _invalidSnapshot;
     }
-    _checkEntryLimit(folders.length, topics.length);
+    if (version == 1 && root.containsKey('trash')) throw _invalidSnapshot;
+    if (folders is! List<Object?> ||
+        topics is! List<Object?> ||
+        files is! List<Object?> ||
+        parents is! List<Object?> ||
+        trash is! List<Object?>) {
+      throw _invalidSnapshot;
+    }
+    _checkEntryLimit(
+      folders.length + files.length,
+      topics.length,
+      trash.length,
+    );
+    ({String name, String icon})? vaultDisplay;
+    if (root.containsKey('vaultDisplay')) {
+      final display = _object(root['vaultDisplay'], const {'name', 'icon'});
+      final name = display['name'];
+      final icon = display['icon'];
+      if (name is! String || icon is! String) throw _invalidSnapshot;
+      vaultDisplay = (name: name, icon: icon);
+    }
     return BackupSnapshot(
       id: id,
       vault: vault,
@@ -175,15 +381,45 @@ final class BackupSnapshot {
       created: _requireTimestamp(root['created']),
       generation: _integer(root['generation']),
       parents: parents.map(_requireId).toList(),
+      trash: trash.map(BackupTrashEntry.fromJson).toList(),
+      trashOnly: trashOnly == true,
+      vaultDisplay: vaultDisplay,
+      files: files.map(BackupFile._fromJson).toList(),
       folders: folders.map((entry) {
-        final folder = _object(entry, const {'id', 'parent', 'name', 'order'});
+        final folder = _object(
+          entry,
+          const {'id', 'parent', 'name', 'order'},
+          const {'preferences'},
+        );
         final name = folder['name'];
         if (name is! String) throw _invalidSnapshot;
+        ({bool favorite, String? icon, bool gallery})? preferences;
+        if (folder.containsKey('preferences')) {
+          final fields = _object(folder['preferences'], const {
+            'favorite',
+            'icon',
+            'gallery',
+          });
+          final favorite = fields['favorite'];
+          final icon = fields['icon'];
+          final gallery = fields['gallery'];
+          if (favorite is! bool ||
+              (icon != null && icon is! String) ||
+              gallery is! bool) {
+            throw _invalidSnapshot;
+          }
+          preferences = (
+            favorite: favorite,
+            icon: icon as String?,
+            gallery: gallery,
+          );
+        }
         return BackupFolder(
           id: _requireId(folder['id']),
           parent: _optionalId(folder['parent']),
           name: name,
           order: _integer(folder['order']),
+          preferences: preferences,
         );
       }).toList(),
       topics: topics.map((entry) {
@@ -201,7 +437,7 @@ final class BackupSnapshot {
     final output = _BoundedJsonOutput();
     final sink = JsonUtf8Encoder().startChunkedConversion(output);
     sink.add({
-      'version': 1,
+      'version': trash.isEmpty ? 1 : 2,
       'id': id,
       'vault': vault,
       'chat': chat,
@@ -211,6 +447,13 @@ final class BackupSnapshot {
       'parents': parents,
       'folders': folders.map((folder) => folder._toJson()).toList(),
       'topics': topics.map((topic) => topic._toJson()).toList(),
+      if (vaultDisplay case final display?)
+        'vaultDisplay': {'name': display.name, 'icon': display.icon},
+      if (files.isNotEmpty)
+        'files': files.map((file) => file._toJson()).toList(),
+      if (trash.isNotEmpty)
+        'trash': trash.map((entry) => entry.toJson()).toList(),
+      if (trashOnly) 'trashOnly': true,
     });
     sink.close();
     return output.bytes.takeBytes();
@@ -231,21 +474,73 @@ final class BackupSnapshot {
       _requireId(parent);
       if (parent == id || !parentIds.add(parent)) throw _invalidHistory;
     }
-    _checkEntryLimit(folders.length, topics.length);
+    _checkEntryLimit(
+      folders.length + files.length,
+      topics.length,
+      trash.length,
+    );
+    if (vaultDisplay case final display?) {
+      if (display.name.trim().isEmpty ||
+          display.name.runes.length > 60 ||
+          !isTvlScalarText(display.name) ||
+          display.icon.isEmpty ||
+          display.icon.length > 32 ||
+          !isTvlScalarText(display.icon)) {
+        throw _invalidSnapshot;
+      }
+    }
+    if (trashOnly &&
+        (trash.isEmpty ||
+            folders.isNotEmpty ||
+            topics.isNotEmpty ||
+            files.isNotEmpty ||
+            vaultDisplay != null ||
+            generation != 1)) {
+      throw _invalidSnapshot;
+    }
+    if (trash.map((entry) => entry.fileId).toSet().length != trash.length) {
+      throw _invalidSnapshot;
+    }
     final byId = <String, BackupFolder>{};
     for (final folder in folders) {
       _requireId(folder.id);
       _optionalId(folder.parent);
       _integer(folder.order);
+      final icon = folder.preferences?.icon;
       if (!isTvlScalarText(folder.name) ||
           folder.name.isEmpty ||
           folder.name.runes.length > 255 ||
+          (icon != null &&
+              (icon.isEmpty || icon.length > 32 || !isTvlScalarText(icon))) ||
           byId.containsKey(folder.id)) {
         throw _invalidSnapshot;
       }
       byId[folder.id] = folder;
     }
     final depths = _computeDepths(byId);
+    if (files.isNotEmpty && !chat.startsWith('-')) throw _invalidSnapshot;
+    final fileIds = <String>{};
+    final fileReferences = <(int, int)>{};
+    for (final file in files) {
+      _requireId(file.id);
+      final parent = file.parent;
+      final mime = file.mime;
+      if (file.topic <= 0 ||
+          file.message <= 0 ||
+          file.order < 0 ||
+          file.order > 0x7fffffff ||
+          (file.size ?? 0) < 0 ||
+          file.name.isEmpty ||
+          file.name.runes.length > 255 ||
+          !isTvlScalarText(file.name) ||
+          (mime != null &&
+              (mime.runes.length > 255 || !isTvlScalarText(mime))) ||
+          (parent != null && !depths.containsKey(parent)) ||
+          !fileIds.add(file.id) ||
+          !fileReferences.add((file.topic, file.message))) {
+        throw _invalidSnapshot;
+      }
+    }
     final topicIds = <String>{};
     for (final topic in topics) {
       _requireDecimal(topic.topic, _topicId);
@@ -266,8 +561,8 @@ final class BackupSnapshot {
     'Snapshot tree limit',
   );
 
-  static void _checkEntryLimit(int folders, int topics) {
-    if (folders > maxTreeEntries || topics > maxTreeEntries - folders) {
+  static void _checkEntryLimit(int folders, int topics, int trash) {
+    if (folders + topics + trash > maxTreeEntries) {
       throw _treeLimit;
     }
   }

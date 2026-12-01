@@ -88,27 +88,20 @@ final class _Source {
     final temporaryDirectory = await directory.createTemp('download-');
     final download = File.fromUri(temporaryDirectory.uri.resolve(filename));
     try {
-      final result =
-          await Process.run(Platform.isWindows ? 'curl.exe' : 'curl', [
-            '--disable',
-            '--fail',
-            '--silent',
-            '--show-error',
-            '--location',
-            '--proto',
-            '=https',
-            '--proto-redir',
-            '=https',
-            '--connect-timeout',
-            '20',
-            '--max-time',
-            '180',
-            '--max-filesize',
-            '$bytes',
-            '--output',
-            download.path,
-            url.toString(),
-          ]);
+      var result = await _download(url, download, bytes);
+      if (result.exitCode != 0 &&
+          result.stdout.toString().trim() == '618' &&
+          url.host == 'github.com' &&
+          url.pathSegments.skip(2).take(2).join('/') == 'releases/download') {
+        // An expired release-asset redirect needs a fresh request to GitHub.
+        final retryUrl = url.replace(
+          queryParameters: {
+            ...url.queryParameters,
+            'tevelum_retry': DateTime.now().microsecondsSinceEpoch.toString(),
+          },
+        );
+        result = await _download(retryUrl, download, bytes);
+      }
       if (result.exitCode != 0) {
         throw StateError('Download failed for $filename. ${result.stderr}');
       }
@@ -125,6 +118,30 @@ final class _Source {
       await temporaryDirectory.delete(recursive: true);
     }
   }
+
+  static Future<ProcessResult> _download(Uri url, File target, int bytes) =>
+      Process.run(Platform.isWindows ? 'curl.exe' : 'curl', [
+        '--disable',
+        '--fail',
+        '--silent',
+        '--show-error',
+        '--location',
+        '--proto',
+        '=https',
+        '--proto-redir',
+        '=https',
+        '--connect-timeout',
+        '20',
+        '--max-time',
+        '180',
+        '--max-filesize',
+        '$bytes',
+        '--write-out',
+        '%{http_code}',
+        '--output',
+        target.path,
+        url.toString(),
+      ]);
 
   Future<void> _verify(File file) async {
     if (await file.length() != bytes ||

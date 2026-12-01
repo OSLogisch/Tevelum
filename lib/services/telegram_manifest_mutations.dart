@@ -25,7 +25,10 @@ final class TelegramManifestRevision {
   final String fingerprint;
 }
 
-typedef TelegramManifestDeletion = ({int retainedFragments});
+typedef TelegramManifestDeletion = ({
+  int retainedFragments,
+  int deletedFragments,
+});
 
 /// The transport owner stopped the edit before sending it to Telegram.
 final class TelegramManifestEditNotDispatched implements Exception {
@@ -189,18 +192,141 @@ final class TelegramManifestMutations {
       masterKey,
     );
     _clear(current.plaintext);
-    final ref = current.revision.document.ref;
+    await _deleteAndVerify(current.revision.document.ref);
+    return (
+      retainedFragments: current.revision.manifest.parts.length,
+      deletedFragments: 0,
+    );
+  });
+
+  /// Deletes the authenticated fragment messages before the manifest so a
+  /// partial deletion can be retried against the same authenticated revision.
+  Future<TelegramManifestDeletion> deleteArchive(
+    TelegramManifestRevision revision, {
+    required bool confirmed,
+    required SecureKey masterKey,
+  }) => _mutate(() async {
+    if (!confirmed) {
+      throw const StorageTransportException(StorageTransportProblem.forbidden);
+    }
+    final current = await _reopen(
+      revision.document,
+      revision.fingerprint,
+      masterKey,
+    );
+    _clear(current.plaintext);
+    final manifest = current.revision.manifest;
+    final parts = <StorageDocumentRef, TvlManifestPart>{};
+    for (final part in manifest.parts) {
+      final id = int.tryParse(part.messageId ?? '');
+      if (id == null || id <= 0) throw _changed;
+      final ref = (topic: topic, messageId: id);
+      if (ref == revision.document.ref || parts.containsKey(ref))
+        throw _changed;
+      parts[ref] = part;
+    }
+    await _checkSiblings(revision.document, unfiltered: true);
+    final transport = _transport;
+    final preflight = transport is StorageDeletionPreflight
+        ? transport as StorageDeletionPreflight
+        : null;
+    await preflight?.checkDeletionAllowed(revision.document.ref);
+    for (final entry in parts.entries) {
+      if (await _verifyArchivePart(manifest.objectId, entry.key, entry.value)) {
+        await preflight?.checkDeletionAllowed(entry.key);
+      }
+    }
+    final rechecked = await _reopen(
+      revision.document,
+      revision.fingerprint,
+      masterKey,
+    );
+    _clear(rechecked.plaintext);
+    await _checkSiblings(revision.document, unfiltered: true);
+    var removed = 0;
+    for (final entry in parts.entries) {
+      if (!await _verifyArchivePart(
+        manifest.objectId,
+        entry.key,
+        entry.value,
+      )) {
+        continue;
+      }
+      await _deleteAndVerify(entry.key);
+      removed++;
+    }
+    final finalManifest = await _reopen(
+      revision.document,
+      revision.fingerprint,
+      masterKey,
+    );
+    _clear(finalManifest.plaintext);
+    await _checkSiblings(revision.document, unfiltered: true);
+    await _deleteAndVerify(revision.document.ref);
+    return (retainedFragments: 0, deletedFragments: removed);
+  });
+
+  Future<bool> _verifyArchivePart(
+    String objectId,
+    StorageDocumentRef ref,
+    TvlManifestPart part,
+  ) async {
+    final StorageDocument document;
+    try {
+      document = await _transport.inspectDocument(
+        ref,
+        includeNonstandardName: true,
+      );
+    } on StorageTransportException catch (error) {
+      if (error.problem == StorageTransportProblem.notFound) return false;
+      rethrow;
+    }
+    final expectedName =
+        '${objectId}_${part.number.toString().padLeft(6, '0')}.tvlf';
+    if (document.ref != ref ||
+        document.name != expectedName ||
+        document.size != part.storedBytes)
+      throw _changed;
+    final file = await downloadStorageDocument(
+      _transport,
+      ref,
+      maxBytes: part.storedBytes,
+    );
+    try {
+      if (await file.length() != part.storedBytes) throw _changed;
+      final input = await file.open();
+      try {
+        final header = TvlHeader.decode(await input.read(TvlHeader.length));
+        if (header.fileName != expectedName) throw _changed;
+      } finally {
+        await input.close();
+      }
+      final hash = _sodium.crypto.genericHash.createConsumer(outLen: 32);
+      Uint8List digest;
+      try {
+        await for (final bytes in _readExact(file, part.storedBytes)) {
+          hash.add(bytes);
+        }
+      } finally {
+        digest = await hash.close();
+      }
+      if (LocalArchiveInputs.hex(digest) != part.hash) throw _changed;
+      return true;
+    } finally {
+      await _transport.releaseDownloadedDocument(ref);
+    }
+  }
+
+  Future<void> _deleteAndVerify(StorageDocumentRef ref) async {
     await _transport.deleteDocument(ref, confirmed: true);
     try {
       await _transport.inspectDocument(ref, includeNonstandardName: true);
     } on StorageTransportException catch (error) {
-      if (error.problem == StorageTransportProblem.notFound) {
-        return (retainedFragments: current.revision.manifest.parts.length);
-      }
+      if (error.problem == StorageTransportProblem.notFound) return;
       throw _unknown;
     }
     throw _unknown;
-  });
+  }
 
   Future<T> _mutate<T>(Future<T> Function() action) async {
     if (_mutating) throw _changed;
@@ -212,14 +338,18 @@ final class TelegramManifestMutations {
     }
   }
 
-  Future<void> _checkSiblings(StorageDocument selected) async {
+  Future<void> _checkSiblings(
+    StorageDocument selected, {
+    bool unfiltered = false,
+  }) async {
     int? cursor;
     final seen = <int>{};
+    var sawSelected = false;
     do {
       final page = await _transport.listDocuments(
         topic,
         cursor: cursor,
-        fileName: selected.name,
+        fileName: unfiltered ? null : selected.name,
       );
       if (page.items.length > 50) {
         throw const StorageTransportException(
@@ -228,6 +358,9 @@ final class TelegramManifestMutations {
       }
       for (final document in page.items) {
         _checkScope(document.ref);
+        if (document.ref == selected.ref && document.name == selected.name) {
+          sawSelected = true;
+        }
         if (document.name == selected.name && document.ref != selected.ref)
           throw _changed;
       }
@@ -238,6 +371,7 @@ final class TelegramManifestMutations {
         );
       }
     } while (cursor != null);
+    if (unfiltered && !sawSelected) throw _changed;
   }
 
   Future<_Opened> _reopen(
