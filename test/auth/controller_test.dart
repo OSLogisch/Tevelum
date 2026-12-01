@@ -52,6 +52,14 @@ class _Directories implements TelegramSessionDirectories {
   }
 }
 
+class _ProfileDirectories implements TelegramSessionDirectories {
+  final _profiles = <String, _Directories>{};
+
+  @override
+  Future<TelegramSessionDirectoryLease> acquire(String profileId) =>
+      _profiles.putIfAbsent(profileId, _Directories.new).acquire(profileId);
+}
+
 class _Lease implements TelegramSessionDirectoryLease {
   _Lease(this.owner);
 
@@ -779,10 +787,11 @@ void main() {
     'keeps two profile slots and their startup settings independent',
     () async {
       final wires = <_Wire>[];
+      final directories = _ProfileDirectories();
       TelegramWorkspace workspace() => TelegramWorkspace(
         liveApproved: true,
         secrets: fixture.secrets,
-        directories: fixture.directories,
+        directories: directories,
         createClient: () {
           final wire = _Wire();
           wires.add(wire);
