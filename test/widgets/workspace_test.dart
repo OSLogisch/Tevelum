@@ -282,7 +282,7 @@ void main() {
         );
         await _waitForFinder(
           tester,
-          find.widgetWithText(ListTile, 'Standardtresor'),
+          find.widgetWithText(PopupMenuButton<int>, 'Standardtresor'),
         );
       });
       await tester.tap(find.text('Galerie').last);

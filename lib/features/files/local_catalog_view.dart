@@ -124,6 +124,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   (String, String?)? _loadedScope;
   String? _problem;
   var _quickAccessEnabled = false;
+  var _protectionKnown = !Platform.isIOS;
+  Future<StorageScope?>? _cloudGroup;
   StorageScope? _trashScope;
   Timer? _trashSyncTimer;
   bool _syncingTrash = false;
@@ -144,10 +146,15 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     super.initState();
     if (Platform.isIOS) unawaited(_readQuickAccess());
     if (widget.telegram case final workspace?) {
+      if (workspace.liveApproved && workspace.auth.state.onlineReady) {
+        _refreshCloudGroup();
+      }
       _trashConnection = workspace.auth.states
           .map((state) => (online: state.onlineReady, account: state.accountId))
           .distinct()
           .listen((state) {
+            if (!mounted) return;
+            setState(_refreshCloudGroup);
             if (!state.online) _invalidateTrashBinding();
             final bound = _trashScope;
             if (state.account != null && bound?.accountId != state.account) {
@@ -156,7 +163,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             _queueTrashSync();
           });
       _trashBindings = workspace.bindingChanges.listen((id) {
-        if (id != widget.vault.id) return;
+        if (!mounted || id != widget.vault.id) return;
+        setState(_refreshCloudGroup);
         _invalidateTrashBinding();
         _queueTrashSync();
         _reloadGroupVisibility();
@@ -169,6 +177,21 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     super.didUpdateWidget(oldWidget);
     if (Platform.isIOS && widget.active && !oldWidget.active) {
       unawaited(_readQuickAccess());
+    }
+  }
+
+  void _refreshCloudGroup() {
+    final workspace = widget.telegram;
+    _cloudGroup = workspace != null && workspace.auth.state.onlineReady
+        ? _readCloudGroup(workspace)
+        : null;
+  }
+
+  Future<StorageScope?> _readCloudGroup(TelegramWorkspace workspace) async {
+    try {
+      return await workspace.readGroup(vaultId: widget.vault.id);
+    } on Object {
+      return null;
     }
   }
 
@@ -191,7 +214,12 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Future<void> _readQuickAccess() async {
     try {
       final enabled = await _quickAccess.enabled();
-      if (mounted) setState(() => _quickAccessEnabled = enabled);
+      if (mounted) {
+        setState(() {
+          _quickAccessEnabled = enabled;
+          _protectionKnown = true;
+        });
+      }
     } on FileSystemException {
       // The password remains available when the display preference fails.
     }
@@ -987,6 +1015,34 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                     ),
                   ],
                 ),
+              );
+            },
+          ),
+        if (widget.active &&
+            _protectionKnown &&
+            (!_quickAccessEnabled || catalog != null) &&
+            _cloudGroup != null)
+          FutureBuilder<StorageScope?>(
+            future: _cloudGroup,
+            builder: (context, snapshot) {
+              final scope = snapshot.connectionState == ConnectionState.done
+                  ? snapshot.data
+                  : null;
+              final workspace = widget.telegram;
+              final storage = workspace?.storage;
+              if (scope == null ||
+                  storage == null ||
+                  workspace == null ||
+                  !workspace.canReadGroup(scope)) {
+                return const SizedBox.shrink();
+              }
+              return StorageTopicsView(
+                key: ValueKey(scope),
+                storage: storage,
+                group: scope,
+                vault: widget.vault,
+                workspace: workspace,
+                embedded: true,
               );
             },
           ),

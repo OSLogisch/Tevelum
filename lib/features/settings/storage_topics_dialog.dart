@@ -20,7 +20,7 @@ Future<void> showStorageTopics(
   context,
   workspace,
   group,
-  (_) => _StorageTopicsDialog(
+  (_) => StorageTopicsView(
     storage: storage,
     group: group,
     vault: vault,
@@ -29,13 +29,15 @@ Future<void> showStorageTopics(
   ),
 );
 
-class _StorageTopicsDialog extends StatefulWidget {
-  const _StorageTopicsDialog({
+class StorageTopicsView extends StatefulWidget {
+  const StorageTopicsView({
     required this.storage,
     required this.group,
     required this.vault,
     required this.workspace,
-    required this.upload,
+    super.key,
+    this.upload = false,
+    this.embedded = false,
   });
 
   final StorageTransport storage;
@@ -43,12 +45,13 @@ class _StorageTopicsDialog extends StatefulWidget {
   final LocalVault? vault;
   final TelegramWorkspace workspace;
   final bool upload;
+  final bool embedded;
 
   @override
-  State<_StorageTopicsDialog> createState() => _StorageTopicsState();
+  State<StorageTopicsView> createState() => _StorageTopicsState();
 }
 
-class _StorageTopicsState extends State<_StorageTopicsDialog> {
+class _StorageTopicsState extends State<StorageTopicsView> {
   final _topics = <StorageTopicRef, StorageTopic>{};
   StorageTopicCursor? _cursor;
   StorageGroup? _group;
@@ -319,6 +322,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
               ),
             for (final topic in result.candidates)
               ListTile(
+                leading: const Icon(Icons.folder_outlined),
                 title: Text(topic.name),
                 subtitle: Text('Thema #${topic.ref.topicId}'),
                 onTap: () => Navigator.pop(dialog, topic),
@@ -395,132 +399,145 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   @override
   Widget build(BuildContext context) {
     final visibleTopics = _visibleTopics;
+    final folders = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_group case final group? when widget.embedded)
+          Semantics(
+            header: true,
+            child: Text(
+              group.title,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          ),
+        if (_loading) const LinearProgressIndicator(),
+        if (_error case final error?)
+          Semantics(liveRegion: true, child: Text(error)),
+        if (widget.upload && _group?.canSendDocuments == false)
+          const Text('Dieses Konto darf keine Dateien in die Gruppe senden.'),
+        if (!widget.embedded &&
+            !widget.upload &&
+            widget.vault != null &&
+            _group != null) ...[
+          if (_backupTopic case final backup?) ...[
+            OutlinedButton.icon(
+              onPressed: _loading ? null : () => _openBoundBackup(backup),
+              icon: const Icon(Icons.settings_backup_restore_outlined),
+              label: const Text('Ordner-Backups öffnen'),
+            ),
+            TextButton(
+              onPressed: _loading ? null : () => _forgetBackupTopic(backup),
+              child: const Text('Backup-Themenbindung lösen'),
+            ),
+          ] else ...[
+            OutlinedButton.icon(
+              onPressed: _loading ? null : _discoverBackups,
+              icon: const Icon(Icons.search),
+              label: const Text('Vorhandene Backup-Themen suchen'),
+            ),
+            if (_group?.canCreateTopics == true)
+              TextButton(
+                onPressed: _loading ? null : _createBackupTopic,
+                child: const Text('Backup-Thema anlegen'),
+              ),
+          ],
+        ],
+        if (_topics.isNotEmpty)
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  decoration: const InputDecoration(
+                    labelText: 'Geladene Cloud-Ordner suchen',
+                    prefixIcon: Icon(Icons.search),
+                  ),
+                  onChanged: (value) =>
+                      setState(() => _query = value.trim().toLowerCase()),
+                ),
+              ),
+              IconButton(
+                tooltip: _descending ? 'Name A–Z' : 'Name Z–A',
+                icon: const Icon(Icons.sort),
+                onPressed: () => setState(() => _descending = !_descending),
+              ),
+            ],
+          ),
+        if (!_loading && _end && visibleTopics.isEmpty)
+          Text(
+            widget.upload
+                ? 'Keine verfügbaren Upload-Ziele.'
+                : 'Keine Themen gefunden.',
+          ),
+        for (final topic in visibleTopics)
+          ListTile(
+            title: Text(topic.name),
+            onTap:
+                _loading || (widget.upload && _group?.canSendDocuments != true)
+                ? null
+                : () => _openTopic(topic),
+            subtitle: topic.isClosed ? const Text('Geschlossen') : null,
+            trailing:
+                !widget.upload &&
+                    (_group?.canManageTopics == true || topic.isOwned)
+                ? PopupMenuButton<String>(
+                    enabled: !_loading,
+                    tooltip: 'Themenaktionen',
+                    onSelected: (action) {
+                      switch (action) {
+                        case 'rename':
+                          _name(topic);
+                        case 'toggle':
+                          _toggle(topic);
+                        case 'delete':
+                          _delete(topic);
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(
+                        value: 'rename',
+                        child: Text('Umbenennen'),
+                      ),
+                      PopupMenuItem(
+                        value: 'toggle',
+                        child: Text(topic.isClosed ? 'Öffnen' : 'Schließen'),
+                      ),
+                      if (!topic.isGeneral)
+                        const PopupMenuItem(
+                          value: 'delete',
+                          child: Text('Löschen'),
+                        ),
+                    ],
+                  )
+                : null,
+          ),
+        if (!_end)
+          TextButton(
+            onPressed: _loading ? null : () => _run(_page),
+            child: const Text('Weitere Themen laden'),
+          ),
+      ],
+    );
+    final addFolder = _group?.canCreateTopics == true
+        ? TextButton.icon(
+            onPressed: _loading ? null : () => _name(),
+            icon: const Icon(Icons.create_new_folder_outlined),
+            label: const Text('Neues Thema'),
+          )
+        : null;
+    if (widget.embedded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [folders, ?addFolder],
+      );
+    }
     return AlertDialog(
       scrollable: true,
       title: Text(
         widget.upload ? 'Upload-Ziel wählen' : _group?.title ?? 'Themen',
       ),
-      content: SizedBox(
-        width: 480,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_loading) const LinearProgressIndicator(),
-            if (_error case final error?)
-              Semantics(liveRegion: true, child: Text(error)),
-            if (widget.upload && _group?.canSendDocuments == false)
-              const Text(
-                'Dieses Konto darf keine Dateien in die Gruppe senden.',
-              ),
-            if (!widget.upload && widget.vault != null && _group != null) ...[
-              if (_backupTopic case final backup?) ...[
-                OutlinedButton.icon(
-                  onPressed: _loading ? null : () => _openBoundBackup(backup),
-                  icon: const Icon(Icons.settings_backup_restore_outlined),
-                  label: const Text('Ordner-Backups öffnen'),
-                ),
-                TextButton(
-                  onPressed: _loading ? null : () => _forgetBackupTopic(backup),
-                  child: const Text('Backup-Themenbindung lösen'),
-                ),
-              ] else ...[
-                OutlinedButton.icon(
-                  onPressed: _loading ? null : _discoverBackups,
-                  icon: const Icon(Icons.search),
-                  label: const Text('Vorhandene Backup-Themen suchen'),
-                ),
-                if (_group?.canCreateTopics == true)
-                  TextButton(
-                    onPressed: _loading ? null : _createBackupTopic,
-                    child: const Text('Backup-Thema anlegen'),
-                  ),
-              ],
-            ],
-            if (_topics.isNotEmpty)
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      decoration: const InputDecoration(
-                        labelText: 'Geladene Cloud-Ordner suchen',
-                        prefixIcon: Icon(Icons.search),
-                      ),
-                      onChanged: (value) =>
-                          setState(() => _query = value.trim().toLowerCase()),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: _descending ? 'Name A–Z' : 'Name Z–A',
-                    icon: const Icon(Icons.sort),
-                    onPressed: () => setState(() => _descending = !_descending),
-                  ),
-                ],
-              ),
-            if (!_loading && _end && visibleTopics.isEmpty)
-              Text(
-                widget.upload
-                    ? 'Keine verfügbaren Upload-Ziele.'
-                    : 'Keine Themen gefunden.',
-              ),
-            for (final topic in visibleTopics)
-              ListTile(
-                title: Text(topic.name),
-                onTap:
-                    _loading ||
-                        (widget.upload && _group?.canSendDocuments != true)
-                    ? null
-                    : () => _openTopic(topic),
-                subtitle: topic.isClosed ? const Text('Geschlossen') : null,
-                trailing:
-                    !widget.upload &&
-                        (_group?.canManageTopics == true || topic.isOwned)
-                    ? PopupMenuButton<String>(
-                        enabled: !_loading,
-                        tooltip: 'Themenaktionen',
-                        onSelected: (action) {
-                          switch (action) {
-                            case 'rename':
-                              _name(topic);
-                            case 'toggle':
-                              _toggle(topic);
-                            case 'delete':
-                              _delete(topic);
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(
-                            value: 'rename',
-                            child: Text('Umbenennen'),
-                          ),
-                          PopupMenuItem(
-                            value: 'toggle',
-                            child: Text(
-                              topic.isClosed ? 'Öffnen' : 'Schließen',
-                            ),
-                          ),
-                          if (!topic.isGeneral)
-                            const PopupMenuItem(
-                              value: 'delete',
-                              child: Text('Löschen'),
-                            ),
-                        ],
-                      )
-                    : null,
-              ),
-            if (!_end)
-              TextButton(
-                onPressed: _loading ? null : () => _run(_page),
-                child: const Text('Weitere Themen laden'),
-              ),
-          ],
-        ),
-      ),
+      content: SizedBox(width: 480, child: folders),
       actions: [
-        if (_group?.canCreateTopics == true)
-          TextButton(
-            onPressed: _loading ? null : () => _name(),
-            child: const Text('Neues Thema'),
-          ),
+        ?addFolder,
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('Fertig'),
