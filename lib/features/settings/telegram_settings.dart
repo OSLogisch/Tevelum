@@ -9,6 +9,7 @@ import '../../app/tevelum_design.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import '../files/vault_operation_dialog.dart';
 import 'offline_remote_catalog_dialog.dart';
 import 'storage_group_dialog.dart';
 import 'storage_topics_dialog.dart';
@@ -110,6 +111,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   }
 
   Future<void> _selectGroup(TelegramWorkspace workspace) async {
+    if (!await authorizeProtectedVault(context, widget.vault) || !mounted)
+      return;
     final storage = workspace.storage;
     final authorization = workspace.auth.readyAuthorization;
     if (storage == null || authorization == null) return;
@@ -209,6 +212,35 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 liveRegion: true,
                 child: Text(problem, style: TextStyle(color: colors.error)),
               ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.switch_account_outlined),
+              title: Text(
+                workspace.usesSecondaryAccount ? 'Zweitkonto' : 'Hauptkonto',
+              ),
+              subtitle: Text(
+                workspace.usesSecondaryAccount
+                    ? 'Verwendet die Speichergruppe des Hauptkontos.'
+                    : 'Ein Zweitkonto kann dieselbe Speichergruppe nutzen.',
+              ),
+            ),
+            OutlinedButton(
+              onPressed: inputBlocked
+                  ? null
+                  : () => _run(() async {
+                      _apiId.clear();
+                      _apiHash.clear();
+                      _input.clear();
+                      await workspace.switchAccount(
+                        secondary: !workspace.usesSecondaryAccount,
+                      );
+                    }),
+              child: Text(
+                workspace.usesSecondaryAccount
+                    ? 'Zum Hauptkonto wechseln'
+                    : 'Zum Zweitkonto wechseln',
+              ),
+            ),
             if (_working) const LinearProgressIndicator(),
             if (step == TelegramAuthStep.opening ||
                 step == TelegramAuthStep.closing ||
@@ -242,7 +274,23 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 const SizedBox(height: 16),
                 Text('Dateiablage', style: theme.textTheme.titleMedium),
               ],
-              if (state.onlineReady)
+              if (state.onlineReady && workspace.usesSecondaryAccount)
+                OutlinedButton(
+                  onPressed: _working
+                      ? null
+                      : () => _run(() async {
+                          final scope = await workspace.readGroup(
+                            vaultId: widget.vault?.id,
+                          );
+                          if (scope == null) {
+                            throw const StorageTransportException(
+                              StorageTransportProblem.forbidden,
+                            );
+                          }
+                        }),
+                  child: const Text('Gemeinsame Speichergruppe prüfen'),
+                ),
+              if (state.onlineReady && !workspace.usesSecondaryAccount)
                 OutlinedButton(
                   onPressed: _working ? null : () => _selectGroup(workspace),
                   child: Text(
@@ -255,17 +303,27 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 OutlinedButton(
                   onPressed: _working
                       ? null
-                      : () {
+                      : () => _run(() async {
+                          if (!await authorizeProtectedVault(
+                                context,
+                                widget.vault,
+                              ) ||
+                              !mounted)
+                            return;
                           final active = workspace.storage;
-                          if (active != null)
-                            showStorageTopics(
+                          final scope = await workspace.readGroup(
+                            vaultId: widget.vault?.id,
+                          );
+                          if (mounted && active != null && scope != null) {
+                            await showStorageTopics(
                               context,
                               active,
-                              _scope!,
+                              scope,
                               widget.vault,
                               workspace,
                             );
-                        },
+                          }
+                        }),
                   child: const Text('Themen der Speichergruppe'),
                 ),
             ] else if (step == TelegramAuthStep.phone ||
@@ -523,6 +581,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   };
 
   String _setupError(Object error) => switch (error) {
+    StorageTransportException(problem: StorageTransportProblem.forbidden) =>
+      'Beide Konten müssen unterschiedliche Administratoren derselben privaten Speichergruppe sein.',
+    StorageTransportException(problem: StorageTransportProblem.unavailable) =>
+      'Warte, bis der Upload oder der Verbindungswechsel abgeschlossen ist.',
     TelegramProfileException(code: TelegramProfileError.invalidConfiguration) =>
       'Die API-ID muss eine positive Zahl sein. Der API-Hash muss aus 32 Hexadezimalzeichen bestehen.',
     TelegramProfileException(

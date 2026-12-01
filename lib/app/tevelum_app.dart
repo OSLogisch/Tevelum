@@ -9,12 +9,14 @@ import '../adapters/telegram/telegram_auth_controller.dart';
 import '../features/files/change_vault_password_dialog.dart';
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_gallery_view.dart';
+import '../features/files/vault_protection_dialog.dart';
 import '../features/files/vault_setup_dialog.dart';
 import '../features/messaging/telegram_chats.dart';
 import '../features/settings/storage_usage_dialog.dart';
 import '../features/settings/telegram_settings.dart';
 import '../features/settings/telegram_vault_recovery_dialog.dart';
 import '../features/transfers/transfer_list.dart';
+import '../services/idle_vault_catalogs.dart';
 import '../services/local_vault.dart';
 import '../services/telegram_workspace.dart';
 import '../services/vault_library.dart';
@@ -61,7 +63,13 @@ enum _Accent {
   lime('Limette', tevelumLime),
   blue('Blau', Color(0xffa9c7ff)),
   violet('Violett', Color(0xffd9bbff)),
-  amber('Bernstein', Color(0xffffc667));
+  amber('Bernstein', Color(0xffffc667)),
+  mint('Minze', Color(0xff8fe7bb)),
+  cyan('Türkis', Color(0xff80dfe9)),
+  coral('Koralle', Color(0xffffa397)),
+  rose('Rosé', Color(0xfff4afd0)),
+  lavender('Lavendel', Color(0xffbdbbff)),
+  sand('Sand', Color(0xffe7cca4));
 
   const _Accent(this.label, this.color);
 
@@ -185,6 +193,8 @@ class _Workspace extends StatefulWidget {
 
 class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   var _section = _Section.files;
+  final _visitedSections = {_Section.files};
+  final _idleCatalogs = IdleVaultCatalogs();
   List<VaultEntry> _vaults = const [];
   VaultEntry? _selectedVault;
   bool get _hasVault => _selectedVault != null;
@@ -196,6 +206,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _observeIosPresence();
     _configureStorageGroups();
     unawaited(_refreshVault());
@@ -209,7 +220,6 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     }
     _observingPresence = true;
     final binding = WidgetsBinding.instance;
-    binding.addObserver(this);
     if (binding.lifecycleState case final state?) {
       didChangeAppLifecycleState(state);
     }
@@ -217,7 +227,6 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
 
   void _stopObservingPresence(TelegramWorkspace? workspace) {
     if (!_observingPresence) return;
-    WidgetsBinding.instance.removeObserver(this);
     _observingPresence = false;
     workspace?.auth.setAppForeground(false);
   }
@@ -231,6 +240,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     }
     if (oldWidget.vault != widget.vault ||
         oldWidget.telegram != widget.telegram) {
+      _idleCatalogs.clear();
       _configureStorageGroups();
       unawaited(_refreshVault());
     }
@@ -245,13 +255,17 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
       AppLifecycleState.paused ||
       AppLifecycleState.detached => false,
     };
-    if (_observingPresence && foreground != null) {
-      widget.telegram?.auth.setAppForeground(foreground);
+    if (foreground != null) {
+      _idleCatalogs.setForeground(foreground);
+      if (_observingPresence)
+        widget.telegram?.auth.setAppForeground(foreground);
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _idleCatalogs.setForeground(false);
     _stopObservingPresence(widget.telegram);
     super.dispose();
   }
@@ -402,6 +416,16 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     VaultIcon.briefcase => Icons.work_outline,
     VaultIcon.archive => Icons.archive_outlined,
     VaultIcon.photos => Icons.photo_library_outlined,
+    VaultIcon.documents => Icons.description_outlined,
+    VaultIcon.star => Icons.star_outline,
+    VaultIcon.code => Icons.code,
+    VaultIcon.book => Icons.menu_book_outlined,
+    VaultIcon.video => Icons.movie_outlined,
+    VaultIcon.music => Icons.headphones_outlined,
+    VaultIcon.travel => Icons.flight_takeoff_outlined,
+    VaultIcon.home => Icons.home_outlined,
+    VaultIcon.folder => Icons.folder_outlined,
+    VaultIcon.cloud => Icons.cloud_outlined,
   };
 
   static String _vaultIconLabel(VaultIcon icon) => switch (icon) {
@@ -409,52 +433,71 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     VaultIcon.briefcase => 'Arbeit',
     VaultIcon.archive => 'Archiv',
     VaultIcon.photos => 'Fotos',
+    VaultIcon.documents => 'Dokumente',
+    VaultIcon.star => 'Favoriten',
+    VaultIcon.code => 'Code',
+    VaultIcon.book => 'Bücher',
+    VaultIcon.video => 'Videos',
+    VaultIcon.music => 'Musik',
+    VaultIcon.travel => 'Reisen',
+    VaultIcon.home => 'Privat',
+    VaultIcon.folder => 'Ordner',
+    VaultIcon.cloud => 'Cloud',
   };
 
-  Widget _vaultSelector(VaultEntry entry) => ListTile(
-    contentPadding: EdgeInsets.zero,
-    leading: Icon(_vaultIcon(entry.icon)),
-    title: Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-    trailing: PopupMenuButton<int>(
-      tooltip: 'Tresore verwalten',
-      onSelected: (choice) {
-        switch (choice) {
-          case -1:
-            unawaited(_editVault());
-          case -2:
-            unawaited(_setup(VaultSetupMode.create, additional: true));
-          case -3:
-            unawaited(_setup(VaultSetupMode.recover, additional: true));
-          case -4:
-            unawaited(_recoverFromTelegram());
-          default:
-            setState(() => _selectedVault = _vaults[choice]);
-        }
-      },
-      itemBuilder: (context) => [
-        for (final (index, vault) in _vaults.indexed)
-          CheckedPopupMenuItem(
-            value: index,
-            checked: vault.vault.id == entry.vault.id,
-            child: Text(vault.name),
+  Widget _vaultSelector(VaultEntry entry) => PopupMenuButton<int>(
+    tooltip: 'Tresore verwalten',
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          Icon(_vaultIcon(entry.icon), size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              entry.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        const PopupMenuDivider(),
-        const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
-        const PopupMenuItem(
-          value: -2,
-          child: Text('Weiteren Tresor erstellen'),
-        ),
-        const PopupMenuItem(
-          value: -3,
-          child: Text('Weiteren Tresor wiederherstellen'),
-        ),
-        if (widget.telegram?.liveApproved == true)
-          const PopupMenuItem(
-            value: -4,
-            child: Text('Tresor aus Telegram wiederherstellen'),
-          ),
-      ],
+          const Icon(Icons.expand_more, size: 20),
+        ],
+      ),
     ),
+    onSelected: (choice) {
+      switch (choice) {
+        case -1:
+          unawaited(_editVault());
+        case -2:
+          unawaited(_setup(VaultSetupMode.create, additional: true));
+        case -3:
+          unawaited(_setup(VaultSetupMode.recover, additional: true));
+        case -4:
+          unawaited(_recoverFromTelegram());
+        default:
+          setState(() => _selectedVault = _vaults[choice]);
+      }
+    },
+    itemBuilder: (context) => [
+      for (final (index, vault) in _vaults.indexed)
+        CheckedPopupMenuItem(
+          value: index,
+          checked: vault.vault.id == entry.vault.id,
+          child: Text(vault.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+      const PopupMenuDivider(),
+      const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
+      const PopupMenuItem(value: -2, child: Text('Weiteren Tresor erstellen')),
+      const PopupMenuItem(
+        value: -3,
+        child: Text('Weiteren Tresor wiederherstellen'),
+      ),
+      if (widget.telegram?.liveApproved == true)
+        const PopupMenuItem(
+          value: -4,
+          child: Text('Tresor aus Telegram wiederherstellen'),
+        ),
+    ],
   );
 
   void _select(int index) {
@@ -462,7 +505,10 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       unawaited(HapticFeedback.selectionClick());
     }
-    setState(() => _section = _Section.values[index]);
+    setState(() {
+      _section = _Section.values[index];
+      _visitedSections.add(_section);
+    });
   }
 
   void _openTelegramSettings() {
@@ -557,10 +603,11 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                       if (_selectedVault case final entry?) ...[
                         _vaultSelector(entry),
                         LocalCatalogView(
-                          key: ValueKey(entry.vault.id),
+                          key: ValueKey((widget.vault, entry.vault.id)),
                           vault: entry.vault,
                           telegram: widget.telegram,
                           active: _section == _Section.files,
+                          idleCatalogs: _idleCatalogs,
                         ),
                       ] else if (ios)
                         _VaultWelcome(
@@ -681,23 +728,39 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                           child: Text('Sicherheit'),
                         ),
                         TevelumPanel(
-                          child: ListTile(
-                            leading: const Icon(Icons.lock_outline),
-                            title: const Text('Tresorpasswort ändern'),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: () async {
-                              final changed = await showChangeVaultPassword(
-                                context,
-                                vault,
-                              );
-                              if (changed && context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Tresorpasswort geändert.'),
+                          child: Column(
+                            children: [
+                              if (Platform.isIOS)
+                                ListTile(
+                                  leading: const Icon(Icons.fingerprint),
+                                  title: const Text('Face ID / Touch ID'),
+                                  trailing: const Icon(Icons.chevron_right),
+                                  onTap: () => showVaultProtectionSettings(
+                                    context,
+                                    vault,
                                   ),
-                                );
-                              }
-                            },
+                                ),
+                              ListTile(
+                                leading: const Icon(Icons.lock_outline),
+                                title: const Text('Tresorpasswort ändern'),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: () async {
+                                  final changed = await showChangeVaultPassword(
+                                    context,
+                                    vault,
+                                  );
+                                  if (changed && context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Tresorpasswort geändert.',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -722,7 +785,9 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                     excluding: section != _section,
                     child: TickerMode(
                       enabled: section == _section,
-                      child: pane(section),
+                      child: _visitedSections.contains(section)
+                          ? pane(section)
+                          : const SizedBox.shrink(),
                     ),
                   ),
               ],

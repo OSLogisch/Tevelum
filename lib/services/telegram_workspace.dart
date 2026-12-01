@@ -14,6 +14,7 @@ import '../adapters/telegram/telegram_document_outbox.dart';
 import '../adapters/telegram/telegram_profile_store.dart';
 import '../adapters/telegram/telegram_connection_diagnostics.dart';
 import 'storage_transport.dart';
+import 'telegram_upload_jobs.dart';
 
 /// Connects the account settings to one local Telegram profile.
 final class TelegramWorkspace {
@@ -52,12 +53,54 @@ final class TelegramWorkspace {
     );
   }
 
-  DeviceSecretId get _pointer => DeviceSecretId(
+  bool _secondary = false;
+  bool get usesSecondaryAccount => _secondary;
+
+  bool _switching = false;
+  bool _starting = false;
+  final _verifiedSecondaryGroups = <int, Object>{};
+
+  DeviceSecretId _accountSlot(String purpose) => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
-    useTestDc
-        ? '11111111111111111111111111111111'
-        : '00000000000000000000000000000000',
+    '${useTestDc ? 'c2' : 'c1'}${purpose.padLeft(30, '0')}',
   );
+
+  DeviceSecretId get _accountPreference => _accountSlot('1');
+
+  Future<void> switchAccount({required bool secondary}) async {
+    if (!liveApproved || secondary == _secondary) return;
+    if (_switching ||
+        _starting ||
+        _selectingGroup ||
+        TelegramUploadJobs.isRunning) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+    _switching = true;
+    try {
+      await auth.close();
+      _verifiedSecondaryGroups.clear();
+      await _secrets.write(
+        _accountPreference,
+        Uint8List.fromList([secondary ? 1 : 0]),
+        access: DeviceSecretAccess.deviceBound,
+      );
+      _secondary = secondary;
+      await _startSelected(onlyAutoOpen: false);
+    } finally {
+      _switching = false;
+    }
+  }
+
+  DeviceSecretId get _pointer => _secondary
+      ? _accountSlot('2')
+      : DeviceSecretId(
+          DeviceSecretNamespace.telegramProfile,
+          useTestDc
+              ? '11111111111111111111111111111111'
+              : '00000000000000000000000000000000',
+        );
   DeviceSecretId get _groupPointer => DeviceSecretId(
     DeviceSecretNamespace.telegramProfile,
     useTestDc
@@ -70,12 +113,14 @@ final class TelegramWorkspace {
         ? '33333333333333333333333333333333'
         : 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
   );
-  DeviceSecretId get _startupPreference => DeviceSecretId(
-    DeviceSecretNamespace.telegramProfile,
-    useTestDc
-        ? '44444444444444444444444444444444'
-        : 'dddddddddddddddddddddddddddddddd',
-  );
+  DeviceSecretId get _startupPreference => _secondary
+      ? _accountSlot('3')
+      : DeviceSecretId(
+          DeviceSecretNamespace.telegramProfile,
+          useTestDc
+              ? '44444444444444444444444444444444'
+              : 'dddddddddddddddddddddddddddddddd',
+        );
   Future<List<String>> Function()? additionalVaultIds;
   bool _selectingGroup = false;
   static final _vaultShape = RegExp(r'^[0-9a-f]{30}$');
@@ -96,7 +141,8 @@ final class TelegramWorkspace {
   }) async {
     for (final id in [null, ...?await additionalVaultIds?.call()]) {
       if (skip && id == except) continue;
-      if (await readGroup(vaultId: id) == scope) return true;
+      final stored = await _readStoredGroup(id);
+      if (stored?.chatId == scope.chatId) return true;
     }
     return false;
   }
@@ -153,7 +199,9 @@ final class TelegramWorkspace {
     );
   }
 
-  StorageTransport? get storage {
+  StorageTransport? get storage => _storageForActiveAccount();
+
+  TdlibStorageTransport? _storageForActiveAccount({bool verify = false}) {
     final client = _client;
     final accountId = auth.state.accountId;
     final files = auth.readyFilesDirectory;
@@ -175,6 +223,11 @@ final class TelegramWorkspace {
           auth.state.onlineReady &&
           auth.state.accountId == accountId,
       downloadCache: Directory(files),
+      requiresAdministrator: _secondary,
+      allowsChat: !_secondary || verify
+          ? null
+          : (chatId) =>
+                identical(_verifiedSecondaryGroups[chatId], authorization),
     );
   }
 
@@ -197,9 +250,46 @@ final class TelegramWorkspace {
       .distinct();
 
   bool _groupMatchesAccount(StorageScope scope, int? account) =>
-      liveApproved && (account == null || account == scope.accountId);
+      liveApproved &&
+      !_switching &&
+      (account == null || account == scope.accountId) &&
+      (!_secondary ||
+          (account != null &&
+              identical(
+                _verifiedSecondaryGroups[scope.chatId],
+                auth.readyAuthorization,
+              ) &&
+              auth.readyAuthorization != null));
 
   Future<StorageScope?> readGroup({String? vaultId}) async {
+    final stored = await _readStoredGroup(vaultId);
+    if (stored == null) return null;
+    if (!_secondary) return canReadGroup(stored) ? stored : null;
+
+    final accountId = auth.state.accountId;
+    final authorization = auth.readyAuthorization;
+    final transport = _storageForActiveAccount(verify: true);
+    if (accountId == null || authorization == null || transport == null) {
+      return null;
+    }
+    final scope = (accountId: accountId, chatId: stored.chatId);
+    if (!identical(_verifiedSecondaryGroups[scope.chatId], authorization)) {
+      try {
+        if (!await transport.verifyAdministratorPair(scope, stored.accountId) ||
+            !_secondary ||
+            !identical(auth.readyAuthorization, authorization) ||
+            await _readStoredGroup(vaultId) != stored) {
+          return null;
+        }
+        _verifiedSecondaryGroups[scope.chatId] = authorization;
+      } on StorageTransportException {
+        return null;
+      }
+    }
+    return canReadGroup(scope) ? scope : null;
+  }
+
+  Future<StorageScope?> _readStoredGroup(String? vaultId) async {
     if (!liveApproved) return null;
     final value = await _secrets.read(_vaultPointer(vaultId, backup: false));
     if (value == null) return null;
@@ -217,8 +307,7 @@ final class TelegramWorkspace {
           TelegramProfileError.corruptRecord,
         );
       }
-      final scope = (accountId: accountId, chatId: chatId);
-      return canReadGroup(scope) ? scope : null;
+      return (accountId: accountId, chatId: chatId);
     } finally {
       value.fillRange(0, value.length, 0);
     }
@@ -229,7 +318,7 @@ final class TelegramWorkspace {
     required Object authorization,
     String? vaultId,
   }) async {
-    if (_selectingGroup) {
+    if (_selectingGroup || _secondary || _switching) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     _selectingGroup = true;
@@ -293,8 +382,9 @@ final class TelegramWorkspace {
           TelegramProfileError.corruptRecord,
         );
       }
-      return scope == group && canReadGroup(scope)
-          ? (scope: scope, topicId: topicId)
+      final stored = await _readStoredGroup(vaultId);
+      return scope == stored && scope.chatId == group.chatId
+          ? (scope: group, topicId: topicId)
           : null;
     } finally {
       raw.fillRange(0, raw.length, 0);
@@ -311,9 +401,13 @@ final class TelegramWorkspace {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     if (existing == topic) return;
+    final stored = await _readStoredGroup(vaultId);
+    if (stored == null || stored.chatId != topic.scope.chatId) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
     final raw = Uint8List(24);
     ByteData.sublistView(raw)
-      ..setInt64(0, topic.scope.accountId, Endian.little)
+      ..setInt64(0, stored.accountId, Endian.little)
       ..setInt64(8, topic.scope.chatId, Endian.little)
       ..setInt64(16, topic.topicId, Endian.little);
     try {
@@ -456,7 +550,29 @@ final class TelegramWorkspace {
   }
 
   Future<void> start({bool offline = false, bool onlyAutoOpen = false}) async {
-    if (!liveApproved || offline) return;
+    if (!liveApproved || offline || _switching || _starting) return;
+    _starting = true;
+    try {
+      final preference = await _secrets.read(_accountPreference);
+      if (preference != null) {
+        try {
+          if (preference.length != 1 || preference.single > 1) {
+            throw const TelegramProfileException(
+              TelegramProfileError.corruptRecord,
+            );
+          }
+          _secondary = preference.single == 1;
+        } finally {
+          preference.fillRange(0, preference.length, 0);
+        }
+      }
+      await _startSelected(onlyAutoOpen: onlyAutoOpen);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  Future<void> _startSelected({required bool onlyAutoOpen}) async {
     diagnostics.begin();
     try {
       diagnostics.step(TelegramSetupStage.readProfilePointer);
@@ -531,9 +647,11 @@ final class TelegramWorkspace {
     await auth.removeLocalSession(id, forgetConfiguration: forgetConfiguration);
     if (forgetConfiguration) {
       await _secrets.delete(_startupPreference);
-      for (final vaultId in [null, ...?await additionalVaultIds?.call()]) {
-        await _secrets.delete(_vaultPointer(vaultId, backup: true));
-        await _secrets.delete(_vaultPointer(vaultId, backup: false));
+      if (!_secondary) {
+        for (final vaultId in [null, ...?await additionalVaultIds?.call()]) {
+          await _secrets.delete(_vaultPointer(vaultId, backup: true));
+          await _secrets.delete(_vaultPointer(vaultId, backup: false));
+        }
       }
       await _secrets.delete(_pointer);
     }

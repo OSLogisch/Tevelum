@@ -39,6 +39,24 @@ jobs:
         run: python3 -m unittest discover -s test_vectors -v
       - name: Verify Dart and Python recovery interoperability
         run: dart run tool/local_roundtrip.dart
+      - name: Compare catalog and archive performance against the PR base
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'performance-audit')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          baseline="$RUNNER_TEMP/tevelum-performance-baseline"
+          git worktree add --detach "$baseline" "$BASE_SHA"
+          pushd "$baseline"
+          flutter pub get --enforce-lockfile
+          popd
+          for checkout in "$baseline" "$GITHUB_WORKSPACE"; do
+            pushd "$checkout"
+            git rev-parse HEAD
+            /usr/bin/time -v flutter test tool/bench_catalog_test.dart --reporter expanded
+            /usr/bin/time -v dart run tool/bench_file_roundtrip.dart 2147483648
+            popd
+          done
 
   runner-builds:
     name: Flutter runner · ${{ matrix.target }}

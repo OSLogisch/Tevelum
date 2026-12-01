@@ -15,11 +15,13 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/platform/native_telegram_storage.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../app/tevelum_design.dart';
+import '../../services/idle_vault_catalogs.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import '../../services/vault_quick_access.dart';
+import '../settings/storage_topics_dialog.dart';
 import 'change_vault_password_dialog.dart';
 import 'folder_destination_dialog.dart';
 import 'gallery_grid.dart';
@@ -27,7 +29,7 @@ import 'gallery_thumbnail.dart';
 import 'file_visibility_dialog.dart';
 import 'local_file_actions.dart';
 import 'vault_operation_dialog.dart';
-import 'vault_password_dialog.dart';
+import 'vault_protection_dialog.dart';
 import 'virtual_topics.dart';
 
 enum _FileAction { favorite, hide, trash }
@@ -91,11 +93,13 @@ class LocalCatalogView extends StatefulWidget {
     required this.vault,
     this.telegram,
     this.active = true,
+    this.idleCatalogs,
   });
 
   final LocalVault vault;
   final TelegramWorkspace? telegram;
   final bool active;
+  final IdleVaultCatalogs? idleCatalogs;
 
   @override
   State<LocalCatalogView> createState() => _LocalCatalogViewState();
@@ -114,6 +118,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Timer? _searchDebounce;
   var _searchPending = false;
   var _busy = false;
+  var _cloudDialogOpen = false;
   var _pageVersion = 0;
   var _hasMore = false;
   var _sort = _CatalogSort.catalog;
@@ -122,6 +127,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   (String, String?)? _loadedScope;
   String? _problem;
   var _quickAccessEnabled = false;
+  var _protectionKnown = !Platform.isIOS;
+  Future<StorageScope?>? _cloudGroup;
   StorageScope? _trashScope;
   Timer? _trashSyncTimer;
   bool _syncingTrash = false;
@@ -141,11 +148,21 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   void initState() {
     super.initState();
     if (Platform.isIOS) unawaited(_readQuickAccess());
+    if (widget.idleCatalogs != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_resumeIdleCatalog());
+      });
+    }
     if (widget.telegram case final workspace?) {
+      if (workspace.liveApproved && workspace.auth.state.onlineReady) {
+        _refreshCloudGroup();
+      }
       _trashConnection = workspace.auth.states
           .map((state) => (online: state.onlineReady, account: state.accountId))
           .distinct()
           .listen((state) {
+            if (!mounted) return;
+            setState(_refreshCloudGroup);
             if (!state.online) _invalidateTrashBinding();
             final bound = _trashScope;
             if (state.account != null && bound?.accountId != state.account) {
@@ -154,7 +171,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             _queueTrashSync();
           });
       _trashBindings = workspace.bindingChanges.listen((id) {
-        if (id != widget.vault.id) return;
+        if (!mounted || id != widget.vault.id) return;
+        setState(_refreshCloudGroup);
         _invalidateTrashBinding();
         _queueTrashSync();
         _reloadGroupVisibility();
@@ -167,6 +185,21 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     super.didUpdateWidget(oldWidget);
     if (Platform.isIOS && widget.active && !oldWidget.active) {
       unawaited(_readQuickAccess());
+    }
+  }
+
+  void _refreshCloudGroup() {
+    final workspace = widget.telegram;
+    _cloudGroup = workspace != null && workspace.auth.state.onlineReady
+        ? _readCloudGroup(workspace)
+        : null;
+  }
+
+  Future<StorageScope?> _readCloudGroup(TelegramWorkspace workspace) async {
+    try {
+      return await workspace.readGroup(vaultId: widget.vault.id);
+    } on Object {
+      return null;
     }
   }
 
@@ -186,10 +219,28 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     }
   }
 
+  Future<void> _resumeIdleCatalog() async {
+    final idle = widget.idleCatalogs;
+    if (idle == null || !widget.active || _catalog != null || _busy) return;
+    if (Platform.isIOS && !_protectionKnown) await _readQuickAccess();
+    if (!mounted || !widget.active || _busy || _catalog != null) return;
+    if (!_protectionKnown || _quickAccessEnabled) {
+      idle.discard(widget.vault.id);
+      return;
+    }
+    final catalog = idle.take(widget.vault.id);
+    if (catalog != null) await _openCatalog(() async => catalog);
+  }
+
   Future<void> _readQuickAccess() async {
     try {
       final enabled = await _quickAccess.enabled();
-      if (mounted) setState(() => _quickAccessEnabled = enabled);
+      if (mounted) {
+        setState(() {
+          _quickAccessEnabled = enabled;
+          _protectionKnown = true;
+        });
+      }
     } on FileSystemException {
       // The password remains available when the display preference fails.
     }
@@ -205,7 +256,18 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     _search.dispose();
     _searchFocus.dispose();
     final catalog = _catalog;
-    if (catalog != null) unawaited(_closeCatalog(catalog));
+    if (catalog != null) {
+      final idle = widget.idleCatalogs;
+      if (idle != null &&
+          _protectionKnown &&
+          !_quickAccessEnabled &&
+          !_busy &&
+          !_syncingTrash) {
+        idle.keep(widget.vault.id, catalog);
+      } else {
+        unawaited(_closeCatalog(catalog));
+      }
+    }
     super.dispose();
   }
 
@@ -246,19 +308,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _configureQuickAccess() async {
     if (_busy) return;
-    if (_quickAccessEnabled) {
-      await _act(() async {
-        await _quickAccess.disable();
-        if (mounted) setState(() => _quickAccessEnabled = false);
-      });
-      return;
-    }
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
-    await _act(() async {
-      await _quickAccess.enable(password);
-      if (mounted) setState(() => _quickAccessEnabled = true);
-    });
+    final changed = await showVaultProtectionSettings(context, widget.vault);
+    if (changed && mounted) await _readQuickAccess();
   }
 
   Future<void> _act(Future<void> Function() run) async {
@@ -735,6 +786,45 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  Future<void> _openCloudFolders(
+    TelegramWorkspace workspace, {
+    bool upload = false,
+  }) async {
+    if (_cloudDialogOpen) return;
+    _cloudDialogOpen = true;
+    try {
+      if (Platform.isIOS && _catalog == null && await _quickAccess.enabled()) {
+        if (!mounted || !widget.active) return;
+        await _unlock();
+        if (!mounted || !widget.active || _catalog == null) return;
+      }
+      final scope = await workspace.readGroup(vaultId: widget.vault.id);
+      final storage = workspace.storage;
+      if (!mounted || !widget.active) return;
+      if (scope != null && storage != null) {
+        await showStorageTopics(
+          context,
+          storage,
+          scope,
+          widget.vault,
+          workspace,
+          upload: upload,
+        );
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Telegram-Speichergruppe auswählen.')),
+      );
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cloud-Speicher ist nicht verfügbar.')),
+      );
+    } finally {
+      _cloudDialogOpen = false;
+    }
+  }
+
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
       if (Platform.isIOS) await _readQuickAccess();
@@ -924,6 +1014,70 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             child: Semantics(liveRegion: true, child: Text(problem)),
           ),
         if (_busy) const LinearProgressIndicator(),
+        if (widget.telegram case final workspace? when workspace.liveApproved)
+          StreamBuilder(
+            stream: workspace.auth.states,
+            initialData: workspace.auth.state,
+            builder: (context, snapshot) {
+              if (snapshot.data?.onlineReady != true) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (Platform.isIOS ||
+                        Platform.isAndroid ||
+                        Platform.isWindows)
+                      FilledButton.icon(
+                        icon: const Icon(Icons.upload_outlined),
+                        label: const Text('Hochladen'),
+                        onPressed: _busy
+                            ? null
+                            : () => _openCloudFolders(workspace, upload: true),
+                      ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.cloud_outlined),
+                      label: const Text('Cloud-Ordner öffnen'),
+                      onPressed: _busy
+                          ? null
+                          : () => _openCloudFolders(workspace),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        if (widget.active &&
+            _protectionKnown &&
+            (!_quickAccessEnabled || catalog != null) &&
+            _cloudGroup != null)
+          FutureBuilder<StorageScope?>(
+            future: _cloudGroup,
+            builder: (context, snapshot) {
+              final scope = snapshot.connectionState == ConnectionState.done
+                  ? snapshot.data
+                  : null;
+              final workspace = widget.telegram;
+              final storage = workspace?.storage;
+              if (scope == null ||
+                  storage == null ||
+                  workspace == null ||
+                  !workspace.canReadGroup(scope)) {
+                return const SizedBox.shrink();
+              }
+              return StorageTopicsView(
+                key: ValueKey(scope),
+                storage: storage,
+                group: scope,
+                vault: widget.vault,
+                workspace: workspace,
+                embedded: true,
+              );
+            },
+          ),
         if (catalog == null) _vaultLockTile(context, ios),
         if (catalog != null && !ios)
           TextButton(
@@ -932,7 +1086,6 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           ),
         if (ios && catalog == null) const SizedBox(height: 16),
         if (ios && catalog != null) ...[search, const SizedBox(height: 12)],
-        _fileActions(parent),
         if (catalog != null) ...[
           if (ios) const SizedBox(height: 6) else const Divider(),
           if (!ios) search,
@@ -1189,6 +1342,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               ],
             ),
         ],
+        _fileActions(parent),
       ],
     );
     if (catalog == null) return content;

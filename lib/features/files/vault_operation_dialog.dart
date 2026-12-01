@@ -50,6 +50,34 @@ Future<VaultOperationCredential?> showVaultOperationCredential(
   return credential;
 }
 
+Future<bool> authorizeProtectedVault(
+  BuildContext context,
+  LocalVault? vault,
+) async {
+  if (!Platform.isIOS || vault == null) return true;
+  try {
+    if (!await VaultQuickAccess(vault).enabled()) return true;
+    if (!context.mounted) return false;
+    final credential = await showVaultOperationCredential(context, vault);
+    if (credential == null) return false;
+    try {
+      await vault.verifyCredential(credential);
+      return context.mounted;
+    } finally {
+      credential.dispose();
+    }
+  } on Object {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Der Tresor konnte nicht entsperrt werden.'),
+        ),
+      );
+    }
+    return false;
+  }
+}
+
 Future<void> withVaultOperationCredential(
   BuildContext context,
   LocalVault vault,

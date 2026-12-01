@@ -6,7 +6,22 @@ import 'package:tvl_core/tvl_core.dart';
 
 import 'local_vault.dart';
 
-enum VaultIcon { shield, briefcase, archive, photos }
+enum VaultIcon {
+  shield,
+  briefcase,
+  archive,
+  photos,
+  cloud,
+  folder,
+  home,
+  travel,
+  music,
+  video,
+  book,
+  code,
+  star,
+  documents,
+}
 
 typedef VaultEntry = ({LocalVault vault, String name, VaultIcon icon});
 

@@ -44,6 +44,7 @@ Future<void> showTopicFiles(
   LocalVault? vault, {
   required TelegramWorkspace workspace,
   required bool canSend,
+  bool startUpload = false,
   required Stream<bool> connectivity,
   required bool backupBound,
   required bool canBindBackup,
@@ -61,6 +62,7 @@ Future<void> showTopicFiles(
     vault: vault,
     workspace: workspace,
     canSend: canSend,
+    startUpload: startUpload,
     connectivity: connectivity,
     backupBound: backupBound,
     canBindBackup: canBindBackup,
@@ -78,6 +80,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.canSend,
+    required this.startUpload,
     required this.connectivity,
     required this.backupBound,
     required this.canBindBackup,
@@ -92,6 +95,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final LocalVault? vault;
   final TelegramWorkspace workspace;
   final bool canSend;
+  final bool startUpload;
   final Stream<bool> connectivity;
   final bool backupBound;
   final bool canBindBackup;
@@ -148,6 +152,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _busy = false;
   var _finished = false;
   var _uploadInProgress = false;
+  var _fileQuery = '';
+  var _descendingNames = false;
   var _pauseRequested = false;
   var _restoreInProgress = false;
   var _restoreCancelled = false;
@@ -209,7 +215,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       onInvalidated: _receiveChanges,
     );
     _connection = widget.connectivity.listen(_setOnline);
-    _run(_page);
+    if (widget.startUpload && _canUpload) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_upload());
+      });
+    } else {
+      unawaited(_run(_page));
+    }
   }
 
   bool _hasVisibleMessage(int id) =>
@@ -1058,9 +1070,28 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     }
   }
 
+  List<T> _filterNames<T>(Iterable<T> rows, String Function(T) name) {
+    final visible = rows
+        .where((row) => name(row).toLowerCase().contains(_fileQuery))
+        .toList();
+    visible.sort((left, right) {
+      final order = name(
+        left,
+      ).toLowerCase().compareTo(name(right).toLowerCase());
+      return _descendingNames ? -order : order;
+    });
+    return visible;
+  }
+
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
+    final cachedRows = _filterNames(_cached.values, (row) => row.metadata.name);
+    final logicalRows = _filterNames(
+      _logicalFiles.values,
+      (row) =>
+          row.revisions.firstOrNull?.manifest.name ?? row.latestCandidate.name,
+    );
     const extraGiB =
         TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
     return PopScope(
@@ -1237,9 +1268,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
                   ),
                 ),
+              if (_cached.isNotEmpty || _logicalFiles.isNotEmpty)
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.search),
+                          labelText: 'Geladene Dateien suchen',
+                        ),
+                        onChanged: _selecting
+                            ? null
+                            : (value) => setState(
+                                () => _fileQuery = value.trim().toLowerCase(),
+                              ),
+                        enabled: !_selecting,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: _descendingNames ? 'Name A–Z' : 'Name Z–A',
+                      icon: const Icon(Icons.sort),
+                      onPressed: () =>
+                          setState(() => _descendingNames = !_descendingNames),
+                    ),
+                  ],
+                ),
               if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
                 if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in _cached.values) _cachedEntry(row),
+                for (final row in cachedRows) _cachedEntry(row),
               ],
               if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
@@ -1301,7 +1357,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ],
                 ),
               if (_logicalFiles.isNotEmpty && (_online || !_showCache))
-                for (final row in _logicalFiles.values)
+                for (final row in logicalRows)
                   if (row.revisions.isEmpty)
                     ListTile(
                       title: const Text('Verschlüsseltes Manifest'),

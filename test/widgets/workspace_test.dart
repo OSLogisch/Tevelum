@@ -68,7 +68,7 @@ void main() {
     expect(find.text('Urlaubsarchiv'), findsOneWidget);
     expect(
       find.descendant(
-        of: find.widgetWithText(ListTile, 'Urlaubsarchiv'),
+        of: find.widgetWithText(PopupMenuButton<int>, 'Urlaubsarchiv'),
         matching: find.byIcon(Icons.photo_library_outlined),
       ),
       findsOneWidget,
@@ -147,6 +147,15 @@ void main() {
       });
       expect(find.text('Keine Einträge'), findsNothing);
       await unlock();
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Tresore verwalten'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Standardtresor'));
+        await _waitFor(tester, 'Keine Einträge');
+      });
+      expect(find.text('Tresor entsperren'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
     },
@@ -282,7 +291,7 @@ void main() {
         );
         await _waitForFinder(
           tester,
-          find.widgetWithText(ListTile, 'Standardtresor'),
+          find.widgetWithText(PopupMenuButton<int>, 'Standardtresor'),
         );
       });
       await tester.tap(find.text('Galerie').last);

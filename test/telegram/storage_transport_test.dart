@@ -197,6 +197,54 @@ void main() {
     expect(inspected.canManageTopics, isTrue);
   });
 
+  test(
+    'checks both administrator identities in the same private group',
+    () async {
+      wire.responders['getChat'] = (_) => {
+        ..._chat(_scope.chatId, -_scope.chatId),
+        'message_auto_delete_time': 0,
+      };
+      var memberId = 42;
+      var memberRole = 'chatMemberStatusAdministrator';
+      wire.responders['getChatMember'] = (request) {
+        expect(request['chat_id'], _scope.chatId);
+        expect(request['member_id'], {
+          '@type': 'messageSenderUser',
+          'user_id': 42,
+        });
+        return {
+          '@type': 'chatMember',
+          'member_id': {'@type': 'messageSenderUser', 'user_id': memberId},
+          'status': {'@type': memberRole},
+        };
+      };
+      expect(await transport.verifyAdministratorPair(_scope, 42), isTrue);
+      expect(await transport.verifyAdministratorPair(_scope, 7), isFalse);
+      memberId = 99;
+      expect(await transport.verifyAdministratorPair(_scope, 42), isFalse);
+      memberId = 42;
+      memberRole = 'chatMemberStatusMember';
+      expect(await transport.verifyAdministratorPair(_scope, 42), isFalse);
+      wire.responders['getSupergroup'] = (_) =>
+          _group(-_scope.chatId, moderator: false);
+      expect(await transport.verifyAdministratorPair(_scope, 42), isFalse);
+    },
+  );
+
+  test('a restricted session cannot access an unverified group', () async {
+    final restricted = TdlibStorageTransport(
+      client,
+      accountId: _scope.accountId,
+      isAccountReady: () => true,
+      allowsChat: (_) => false,
+    );
+    await expectLater(
+      restricted.listTopics(_scope),
+      throwsA(_problem(StorageTransportProblem.outOfScope)),
+    );
+    expect(wire.calls, isEmpty);
+  });
+
   test('offline and foreign-account requests do not call TDLib', () async {
     ready = false;
     await expectLater(
