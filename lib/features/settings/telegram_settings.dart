@@ -5,6 +5,7 @@ import 'package:qr/qr.dart';
 import '../../adapters/platform/device_secret_store.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../adapters/telegram/telegram_profile_store.dart';
+import '../../app/tevelum_design.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
@@ -137,10 +138,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     if (workspace == null || !workspace.liveApproved) {
       final status = ListTile(
         contentPadding: isIOS ? const EdgeInsets.all(16) : null,
-        leading: Icon(
-          Icons.link_off,
-          color: isIOS ? theme.colorScheme.primary : null,
-        ),
+        leading: const TevelumIconBadge(Icons.link_off),
         title: const Text('Telegram-Verbindung'),
         subtitle: Text(
           workspace == null
@@ -151,7 +149,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               : 'Telegram ist für diesen Build gesperrt.',
         ),
       );
-      return isIOS ? Card(child: status) : status;
+      return TevelumPanel(child: status);
     }
     final auth = workspace.auth;
     return StreamBuilder<TelegramAuthState>(
@@ -187,7 +185,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
             if (isIOS)
               Row(
                 children: [
-                  Icon(Icons.send_rounded, color: colors.primary),
+                  const TevelumIconBadge(Icons.send_rounded),
                   const SizedBox(width: 12),
                   Expanded(child: title),
                 ],
@@ -496,8 +494,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 ),
           ],
         );
-        if (!isIOS) return connection;
-        return Card(
+        return TevelumPanel(
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: InputDecorationTheme(

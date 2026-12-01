@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/cupertino.dart' show CupertinoTabBar;
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,8 +15,9 @@ import '../features/settings/telegram_settings.dart';
 import '../features/settings/telegram_vault_recovery_dialog.dart';
 import '../features/transfers/transfer_list.dart';
 import '../services/local_vault.dart';
-import '../services/vault_library.dart';
 import '../services/telegram_workspace.dart';
+import '../services/vault_library.dart';
+import 'tevelum_design.dart';
 
 const _telegramNotice =
     'Tevelum ist eine unabhängige App. Für die optionale Online-Verbindung '
@@ -25,9 +25,9 @@ const _telegramNotice =
 
 enum _Section {
   files('Files', Icons.folder_outlined),
+  gallery('Galerie', Icons.photo_library_outlined),
   transfers('Transfers', Icons.swap_vert),
-  settings('Settings', Icons.settings_outlined),
-  gallery('Galerie', Icons.photo_library_outlined);
+  settings('Settings', Icons.settings_outlined);
 
   const _Section(this.label, this.icon);
 
@@ -57,16 +57,15 @@ enum _Section {
 }
 
 enum _Accent {
-  lime('Limette', Color(0xff47620b), Color(0xffc3ed69)),
-  blue('Blau', Color(0xff31599b), Color(0xffa9c7ff)),
-  violet('Violett', Color(0xff69439c), Color(0xffd9bbff)),
-  amber('Bernstein', Color(0xff755100), Color(0xffffc667));
+  lime('Limette', tevelumLime),
+  blue('Blau', Color(0xffa9c7ff)),
+  violet('Violett', Color(0xffd9bbff)),
+  amber('Bernstein', Color(0xffffc667));
 
-  const _Accent(this.label, this.light, this.dark);
+  const _Accent(this.label, this.color);
 
   final String label;
-  final Color light;
-  final Color dark;
+  final Color color;
 }
 
 class TevelumApp extends StatefulWidget {
@@ -140,14 +139,14 @@ class _TevelumAppState extends State<TevelumApp> {
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Tevelum',
-    theme: _theme(Brightness.light, _accent),
-    darkTheme: _theme(Brightness.dark, _accent),
+    debugShowCheckedModeBanner: false,
+    theme: buildTevelumTheme(accent: _accent.color),
     home: _Workspace(
       vault: widget.vault,
       telegram: widget.telegram,
       offline: widget.offline,
       appearance: ListTile(
-        leading: const Icon(Icons.palette_outlined),
+        leading: const TevelumIconBadge(Icons.palette_outlined),
         title: const Text('Akzentfarbe'),
         trailing: DropdownButton<_Accent>(
           value: _accent,
@@ -164,75 +163,6 @@ class _TevelumAppState extends State<TevelumApp> {
       ),
     ),
   );
-
-  static ThemeData _theme(Brightness brightness, _Accent accent) {
-    final ios = defaultTargetPlatform == TargetPlatform.iOS;
-    final (
-      background,
-      surface,
-      text,
-      primary,
-      secondary,
-    ) = brightness == Brightness.light
-        ? (
-            const Color(0xfff5f6f2),
-            Colors.white,
-            const Color(0xff22251f),
-            accent.light,
-            const Color(0xff58634b),
-          )
-        : (
-            const Color(0xff191b19),
-            const Color(0xff242724),
-            const Color(0xffeef1e9),
-            accent.dark,
-            const Color(0xffbfc8af),
-          );
-    final base = ThemeData(
-      brightness: brightness,
-      colorScheme:
-          ColorScheme.fromSeed(
-            seedColor: primary,
-            brightness: brightness,
-          ).copyWith(
-            primary: primary,
-            secondary: secondary,
-            surface: surface,
-            onSurface: text,
-          ),
-      scaffoldBackgroundColor: background,
-      cardTheme: ios
-          ? CardThemeData(
-              color: surface,
-              elevation: 0,
-              margin: EdgeInsets.zero,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(20),
-              ),
-            )
-          : null,
-      inputDecorationTheme: ios
-          ? InputDecorationThemeData(
-              filled: true,
-              fillColor: surface,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
-              ),
-            )
-          : null,
-    );
-    return base.copyWith(
-      textTheme: base.textTheme.copyWith(
-        headlineSmall: base.textTheme.headlineSmall?.copyWith(
-          fontSize: 24,
-          fontWeight: FontWeight.w700,
-        ),
-        bodyLarge: base.textTheme.bodyLarge?.copyWith(fontSize: 16),
-        bodyMedium: base.textTheme.bodyMedium?.copyWith(fontSize: 14),
-      ),
-    );
-  }
 }
 
 class _Workspace extends StatefulWidget {
@@ -664,7 +594,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                       ],
                       if (!ios || !_hasVault)
                         ListTile(
-                          leading: Icon(ios ? Icons.link_rounded : Icons.link),
+                          leading: const TevelumIconBadge(Icons.link_rounded),
                           title: const Text('Telegram verbinden'),
                           trailing: ios
                               ? const Icon(
@@ -699,7 +629,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                       const SizedBox(height: 12),
                       ListTile(
                         dense: true,
-                        leading: const Icon(Icons.storage_outlined),
+                        leading: const TevelumIconBadge(Icons.storage_outlined),
                         title: const Text('Speicher'),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: () => showStorageUsage(
@@ -710,10 +640,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                         ),
                       ),
                       widget.appearance,
-                      if (ios)
-                        const Card(child: _AboutTevelum())
-                      else
-                        const _AboutTevelum(),
+                      const Card(child: _AboutTevelum()),
                     ],
                   },
                 ],
@@ -742,61 +669,78 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
 
       final scaffold = Scaffold(
         appBar: ios ? null : AppBar(title: const Text('Tevelum')),
-        body: Row(
-          children: [
-            if (!compact)
-              SafeArea(
-                bottom: false,
-                child: NavigationRail(
-                  backgroundColor: ios ? colorScheme.surface : null,
-                  extended: constraints.maxWidth >= 1000,
-                  labelType: constraints.maxWidth >= 1000
-                      ? NavigationRailLabelType.none
-                      : NavigationRailLabelType.all,
-                  selectedIndex: _section.index,
-                  onDestinationSelected: _select,
-                  destinations: [
-                    for (final section in _Section.values)
-                      NavigationRailDestination(
-                        icon: Icon(ios ? section.iosIcon : section.icon),
-                        selectedIcon: ios ? Icon(section.iosActiveIcon) : null,
-                        label: Text(ios ? section.iosLabel : section.label),
-                      ),
-                  ],
+        body: DecoratedBox(
+          decoration: tevelumAtmosphere,
+          child: Row(
+            children: [
+              if (!compact)
+                SafeArea(
+                  bottom: false,
+                  child: NavigationRail(
+                    backgroundColor: ios ? colorScheme.surface : null,
+                    extended: constraints.maxWidth >= 1000,
+                    labelType: constraints.maxWidth >= 1000
+                        ? NavigationRailLabelType.none
+                        : NavigationRailLabelType.all,
+                    selectedIndex: _section.index,
+                    onDestinationSelected: _select,
+                    destinations: [
+                      for (final section in _Section.values)
+                        NavigationRailDestination(
+                          icon: Icon(ios ? section.iosIcon : section.icon),
+                          selectedIcon: ios
+                              ? Icon(section.iosActiveIcon)
+                              : null,
+                          label: Text(ios ? section.iosLabel : section.label),
+                        ),
+                    ],
+                  ),
                 ),
+              // Width changes in Split View should not dispose the open catalog.
+              Expanded(
+                key: const ValueKey('workspace-content'),
+                child: content,
               ),
-            // Width changes in Split View should not dispose the open catalog.
-            Expanded(key: const ValueKey('workspace-content'), child: content),
-          ],
+            ],
+          ),
         ),
         bottomNavigationBar: !compact
             ? null
-            : ios
-            ? CupertinoTabBar(
-                activeColor: colorScheme.primary,
-                inactiveColor: colorScheme.onSurfaceVariant,
-                backgroundColor: colorScheme.surface,
-                currentIndex: _section.index,
-                onTap: _select,
-                items: [
-                  for (final section in _Section.values)
-                    BottomNavigationBarItem(
-                      icon: Icon(section.iosIcon),
-                      activeIcon: Icon(section.iosActiveIcon),
-                      label: section.iosLabel,
+            : SafeArea(
+                top: false,
+                minimum: const EdgeInsets.fromLTRB(18, 0, 18, 10),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(28),
+                    border: Border.all(color: colorScheme.outlineVariant),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x74000000),
+                        blurRadius: 22,
+                        offset: Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(28),
+                    child: NavigationBar(
+                      height: 64,
+                      selectedIndex: _section.index,
+                      onDestinationSelected: _select,
+                      destinations: [
+                        for (final section in _Section.values)
+                          NavigationDestination(
+                            icon: Icon(ios ? section.iosIcon : section.icon),
+                            selectedIcon: Icon(
+                              section.iosActiveIcon,
+                              color: colorScheme.primary,
+                            ),
+                            label: ios ? section.iosLabel : section.label,
+                          ),
+                      ],
                     ),
-                ],
-              )
-            : NavigationBar(
-                selectedIndex: _section.index,
-                onDestinationSelected: _select,
-                destinations: [
-                  for (final section in _Section.values)
-                    NavigationDestination(
-                      icon: Icon(section.icon),
-                      label: section.label,
-                    ),
-                ],
+                  ),
+                ),
               ),
       );
       if (!ios) return scaffold;
@@ -815,7 +759,7 @@ class _AboutTevelum extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => const AboutListTile(
-    icon: Icon(Icons.info_outline),
+    icon: TevelumIconBadge(Icons.info_outline),
     applicationName: 'Tevelum',
     aboutBoxChildren: [Text(_telegramNotice)],
     child: Text('Über Tevelum'),
@@ -868,62 +812,49 @@ class _VaultWelcome extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Icon(
-                    Icons.shield_rounded,
-                    color: theme.colorScheme.onPrimaryContainer,
-                    size: 28,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 24),
-            Text(
-              'Tevelum',
-              style: theme.textTheme.headlineLarge?.copyWith(
-                fontWeight: FontWeight.w700,
-                letterSpacing: -1.2,
-              ),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Verschlüssele Dateien mit deinem eigenen Schlüssel. '
-              'Dein Tresor funktioniert auch offline.',
-            ),
-            const SizedBox(height: 24),
-            FilledButton(
-              onPressed: create,
-              child: const Text('Lokalen Tresor erstellen'),
-            ),
-            TextButton(
-              onPressed: recover,
-              child: const Text('Tresor wiederherstellen'),
-            ),
-            if (recoverFromTelegram != null)
-              TextButton.icon(
-                onPressed: recoverFromTelegram,
-                icon: const Icon(Icons.cloud_download_outlined),
-                label: const Text('Aus Telegram wiederherstellen'),
-              ),
-            const SizedBox(height: 16),
-            Text(_telegramNotice, style: theme.textTheme.bodySmall),
-          ],
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Tevelum', style: theme.textTheme.headlineLarge),
+        const SizedBox(height: 8),
+        const Text(
+          'Verschlüssele Dateien mit deinem eigenen Schlüssel. '
+          'Dein Tresor funktioniert auch offline.',
         ),
-      ),
+        const VaultEmblem(),
+        TevelumPanel(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const TevelumIconBadge(Icons.add_rounded),
+                title: const Text('Lokalen Tresor erstellen'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: create,
+              ),
+              const Divider(height: 1, indent: 66, endIndent: 14),
+              ListTile(
+                leading: const TevelumIconBadge(Icons.restore_rounded),
+                title: const Text('Tresor wiederherstellen'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: recover,
+              ),
+              if (recoverFromTelegram != null) ...[
+                const Divider(height: 1, indent: 66, endIndent: 14),
+                ListTile(
+                  leading: const TevelumIconBadge(
+                    Icons.cloud_download_outlined,
+                  ),
+                  title: const Text('Aus Telegram wiederherstellen'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: recoverFromTelegram,
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Text(_telegramNotice, style: theme.textTheme.bodySmall),
+      ],
     );
   }
 }

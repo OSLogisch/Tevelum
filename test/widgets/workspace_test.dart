@@ -88,6 +88,15 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await tester.pumpWidget(const TevelumApp());
+      final navigation = tester.widget<NavigationBar>(
+        find.byType(NavigationBar),
+      );
+      expect(
+        navigation.destinations.cast<NavigationDestination>().map(
+          (destination) => destination.label,
+        ),
+        ['Dateien', 'Galerie', 'Transfers', 'Einstellungen'],
+      );
       await tester.tap(find.text('Telegram verbinden'));
       await tester.pumpAndSettle();
       final storage = find.widgetWithText(ListTile, 'Speicher');
@@ -103,7 +112,7 @@ void main() {
   );
 
   testWidgets(
-    'fourth iOS tab previews images from a chosen vault folder',
+    'gallery tab previews images from a chosen vault folder',
     (tester) async {
       const password = 'synthetic passphrase';
       final setup = (await tester.runAsync(() async {
@@ -252,9 +261,9 @@ void main() {
     await tester.tap(find.text('Violett').last);
     await tester.pumpAndSettle();
 
-    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
-    expect(app.theme!.colorScheme.primary, const Color(0xff69439c));
-    expect(app.darkTheme!.colorScheme.primary, const Color(0xffd9bbff));
+    final theme = Theme.of(tester.element(find.text('Akzentfarbe')));
+    expect(theme.brightness, Brightness.dark);
+    expect(theme.colorScheme.primary, const Color(0xffd9bbff));
   });
 
   testWidgets(

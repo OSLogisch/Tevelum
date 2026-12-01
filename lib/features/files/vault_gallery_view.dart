@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
+import '../../app/tevelum_design.dart';
 import '../../services/local_catalog.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
@@ -271,7 +272,7 @@ class _VaultGalleryState extends State<VaultGalleryView> {
             ),
         ] else ...[
           ListTile(
-            leading: const Icon(Icons.folder_outlined),
+            leading: const TevelumIconBadge(Icons.folder_outlined),
             title: const Text('Quellordner'),
             subtitle: Text(_path),
             trailing: const Icon(Icons.chevron_right),
