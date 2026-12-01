@@ -191,6 +191,7 @@ class _Workspace extends StatefulWidget {
 
 class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   var _section = _Section.files;
+  final _visitedSections = {_Section.files};
   List<VaultEntry> _vaults = const [];
   VaultEntry? _selectedVault;
   bool get _hasVault => _selectedVault != null;
@@ -475,11 +476,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
         CheckedPopupMenuItem(
           value: index,
           checked: vault.vault.id == entry.vault.id,
-          child: Text(
-            vault.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+          child: Text(vault.name, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
       const PopupMenuDivider(),
       const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
@@ -501,7 +498,10 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       unawaited(HapticFeedback.selectionClick());
     }
-    setState(() => _section = _Section.values[index]);
+    setState(() {
+      _section = _Section.values[index];
+      _visitedSections.add(_section);
+    });
   }
 
   void _openTelegramSettings() {
@@ -761,7 +761,9 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                     excluding: section != _section,
                     child: TickerMode(
                       enabled: section == _section,
-                      child: pane(section),
+                      child: _visitedSections.contains(section)
+                          ? pane(section)
+                          : const SizedBox.shrink(),
                     ),
                   ),
               ],

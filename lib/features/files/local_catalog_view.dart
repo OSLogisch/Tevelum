@@ -738,11 +738,22 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _openCloudFolders(TelegramWorkspace workspace) async {
     try {
+      if (Platform.isIOS && _catalog == null && await _quickAccess.enabled()) {
+        if (!mounted || !widget.active) return;
+        await _unlock();
+        if (!mounted || !widget.active || _catalog == null) return;
+      }
       final scope = await workspace.readGroup(vaultId: widget.vault.id);
       final storage = workspace.storage;
       if (!mounted || !widget.active) return;
       if (scope != null && storage != null) {
-        await showStorageTopics(context, storage, scope, widget.vault, workspace);
+        await showStorageTopics(
+          context,
+          storage,
+          scope,
+          widget.vault,
+          workspace,
+        );
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
