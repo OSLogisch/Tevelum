@@ -147,6 +147,15 @@ void main() {
       });
       expect(find.text('Keine Einträge'), findsNothing);
       await unlock();
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Tresore verwalten'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Standardtresor'));
+        await _waitFor(tester, 'Keine Einträge');
+      });
+      expect(find.text('Tresor entsperren'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
     },

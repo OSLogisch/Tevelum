@@ -16,6 +16,7 @@ import '../features/settings/storage_usage_dialog.dart';
 import '../features/settings/telegram_settings.dart';
 import '../features/settings/telegram_vault_recovery_dialog.dart';
 import '../features/transfers/transfer_list.dart';
+import '../services/idle_vault_catalogs.dart';
 import '../services/local_vault.dart';
 import '../services/telegram_workspace.dart';
 import '../services/vault_library.dart';
@@ -193,6 +194,7 @@ class _Workspace extends StatefulWidget {
 class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   var _section = _Section.files;
   final _visitedSections = {_Section.files};
+  final _idleCatalogs = IdleVaultCatalogs();
   List<VaultEntry> _vaults = const [];
   VaultEntry? _selectedVault;
   bool get _hasVault => _selectedVault != null;
@@ -204,6 +206,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _observeIosPresence();
     _configureStorageGroups();
     unawaited(_refreshVault());
@@ -217,7 +220,6 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     }
     _observingPresence = true;
     final binding = WidgetsBinding.instance;
-    binding.addObserver(this);
     if (binding.lifecycleState case final state?) {
       didChangeAppLifecycleState(state);
     }
@@ -225,7 +227,6 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
 
   void _stopObservingPresence(TelegramWorkspace? workspace) {
     if (!_observingPresence) return;
-    WidgetsBinding.instance.removeObserver(this);
     _observingPresence = false;
     workspace?.auth.setAppForeground(false);
   }
@@ -239,6 +240,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     }
     if (oldWidget.vault != widget.vault ||
         oldWidget.telegram != widget.telegram) {
+      _idleCatalogs.clear();
       _configureStorageGroups();
       unawaited(_refreshVault());
     }
@@ -253,13 +255,17 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
       AppLifecycleState.paused ||
       AppLifecycleState.detached => false,
     };
-    if (_observingPresence && foreground != null) {
-      widget.telegram?.auth.setAppForeground(foreground);
+    if (foreground != null) {
+      _idleCatalogs.setForeground(foreground);
+      if (_observingPresence)
+        widget.telegram?.auth.setAppForeground(foreground);
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _idleCatalogs.setForeground(false);
     _stopObservingPresence(widget.telegram);
     super.dispose();
   }
@@ -597,10 +603,11 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                       if (_selectedVault case final entry?) ...[
                         _vaultSelector(entry),
                         LocalCatalogView(
-                          key: ValueKey(entry.vault.id),
+                          key: ValueKey((widget.vault, entry.vault.id)),
                           vault: entry.vault,
                           telegram: widget.telegram,
                           active: _section == _Section.files,
+                          idleCatalogs: _idleCatalogs,
                         ),
                       ] else if (ios)
                         _VaultWelcome(

@@ -15,6 +15,7 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/platform/native_telegram_storage.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../app/tevelum_design.dart';
+import '../../services/idle_vault_catalogs.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
@@ -92,11 +93,13 @@ class LocalCatalogView extends StatefulWidget {
     required this.vault,
     this.telegram,
     this.active = true,
+    this.idleCatalogs,
   });
 
   final LocalVault vault;
   final TelegramWorkspace? telegram;
   final bool active;
+  final IdleVaultCatalogs? idleCatalogs;
 
   @override
   State<LocalCatalogView> createState() => _LocalCatalogViewState();
@@ -145,6 +148,11 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   void initState() {
     super.initState();
     if (Platform.isIOS) unawaited(_readQuickAccess());
+    if (widget.idleCatalogs != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_resumeIdleCatalog());
+      });
+    }
     if (widget.telegram case final workspace?) {
       if (workspace.liveApproved && workspace.auth.state.onlineReady) {
         _refreshCloudGroup();
@@ -211,6 +219,19 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     }
   }
 
+  Future<void> _resumeIdleCatalog() async {
+    final idle = widget.idleCatalogs;
+    if (idle == null || !widget.active || _catalog != null || _busy) return;
+    if (Platform.isIOS && !_protectionKnown) await _readQuickAccess();
+    if (!mounted || !widget.active || _busy || _catalog != null) return;
+    if (!_protectionKnown || _quickAccessEnabled) {
+      idle.discard(widget.vault.id);
+      return;
+    }
+    final catalog = idle.take(widget.vault.id);
+    if (catalog != null) await _openCatalog(() async => catalog);
+  }
+
   Future<void> _readQuickAccess() async {
     try {
       final enabled = await _quickAccess.enabled();
@@ -235,7 +256,18 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     _search.dispose();
     _searchFocus.dispose();
     final catalog = _catalog;
-    if (catalog != null) unawaited(_closeCatalog(catalog));
+    if (catalog != null) {
+      final idle = widget.idleCatalogs;
+      if (idle != null &&
+          _protectionKnown &&
+          !_quickAccessEnabled &&
+          !_busy &&
+          !_syncingTrash) {
+        idle.keep(widget.vault.id, catalog);
+      } else {
+        unawaited(_closeCatalog(catalog));
+      }
+    }
     super.dispose();
   }
 
