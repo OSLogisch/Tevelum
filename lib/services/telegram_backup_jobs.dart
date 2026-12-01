@@ -14,6 +14,7 @@ import 'backup_service.dart';
 import 'local_archive_inputs.dart';
 import 'catalog_installation.dart';
 import 'local_vault.dart';
+import 'vault_operation_credential.dart';
 import 'storage_transport.dart';
 import 'vault_library.dart';
 
@@ -34,7 +35,7 @@ typedef _Input = ({
   SendPort events,
   String root,
   String privateBackups,
-  String password,
+  Object credential,
   Uint8List wrapper,
   StorageTopicRef topic,
   _Action action,
@@ -174,30 +175,46 @@ final class TelegramBackupJobs {
         }
       });
 
-  Future<BackupHistory> history({required String password}) =>
-      _run(password, _Action.history);
+  Future<BackupHistory> history({
+    String? password,
+    VaultOperationCredential? credential,
+  }) => _run(
+    VaultOperationCredential.workerInput(password, credential),
+    _Action.history,
+  );
 
-  Future<TelegramBackupOverview> overview({required String password}) =>
-      _run(password, _Action.overview);
+  Future<TelegramBackupOverview> overview({
+    String? password,
+    VaultOperationCredential? credential,
+  }) => _run(
+    VaultOperationCredential.workerInput(password, credential),
+    _Action.overview,
+  );
 
   Future<BackupSaveResult> save({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     Set<String>? acceptedHeads,
-  }) => _run(password, _Action.save, acceptedHeads: acceptedHeads);
+  }) => _run(
+    VaultOperationCredential.workerInput(password, credential),
+    _Action.save,
+    acceptedHeads: acceptedHeads,
+  );
 
   Future<BackupLoadResult> load({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     String? snapshotId,
     int? confirmedDirtyRevision,
   }) => _run(
-    password,
+    VaultOperationCredential.workerInput(password, credential),
     _Action.load,
     snapshotId: snapshotId,
     confirmedDirtyRevision: confirmedDirtyRevision,
   );
 
   Future<T> _run<T>(
-    String password,
+    Object credential,
     _Action action, {
     Set<String>? acceptedHeads,
     String? snapshotId,
@@ -225,7 +242,7 @@ final class TelegramBackupJobs {
           events: events,
           root: root.path,
           privateBackups: _directory.path,
-          password: password,
+          credential: credential,
           wrapper: wrapper,
           topic: _topic,
           action: action,
@@ -245,7 +262,11 @@ final class TelegramBackupJobs {
 
   static Future<Object> _process(_Input input) async {
     final sodium = await LocalVault.openSodium();
-    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    final master = VaultOperationCredential.unwrap(
+      sodium,
+      input.wrapper,
+      input.credential,
+    );
     try {
       final workspace = _vaultId(sodium, master);
       final installation = await catalogInstallationId(
@@ -445,7 +466,7 @@ typedef BackupDiscoveryResult = ({
 typedef _DiscoveryInput = ({
   SendPort events,
   StorageScope scope,
-  String password,
+  Object credential,
   Uint8List wrapper,
 });
 
@@ -470,7 +491,10 @@ final class TelegramBackupDiscovery {
   final StorageScope _scope;
   bool _running = false;
 
-  Future<BackupDiscoveryResult> discover({required String password}) async {
+  Future<BackupDiscoveryResult> discover({
+    String? password,
+    VaultOperationCredential? credential,
+  }) async {
     if (_running) {
       throw const BackupActionException(BackupActionError.operationInProgress);
     }
@@ -486,7 +510,10 @@ final class TelegramBackupDiscovery {
         (events) => (
           events: events,
           scope: _scope,
-          password: password,
+          credential: VaultOperationCredential.workerInput(
+            password,
+            credential,
+          ),
           wrapper: wrapper,
         ),
       );
@@ -500,7 +527,11 @@ final class TelegramBackupDiscovery {
 
   static Future<BackupDiscoveryResult> _scan(_DiscoveryInput input) async {
     final sodium = await LocalVault.openSodium();
-    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    final master = VaultOperationCredential.unwrap(
+      sodium,
+      input.wrapper,
+      input.credential,
+    );
     try {
       final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
       final vault = _vaultId(sodium, master);

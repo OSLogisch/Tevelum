@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/device_secret_store.dart';
 import '../../services/local_vault.dart';
@@ -10,27 +11,43 @@ import 'vault_password_dialog.dart';
 
 Future<VaultOperationCredential?> showVaultOperationCredential(
   BuildContext context,
-  LocalVault vault,
-) async {
+  LocalVault vault, {
+  String title = 'Tresor entsperren',
+}) async {
+  final access = VaultQuickAccess(vault);
+  var enabled = false;
   if (Platform.isIOS) {
     try {
-      final credential = await VaultOperationCredential.device(
-        VaultQuickAccess(vault),
-      );
-      if (!context.mounted) {
-        credential?.dispose();
-        return null;
-      }
-      if (credential != null) return credential;
-    } on DeviceSecretStoreException catch (error) {
-      if (error.code == DeviceSecretStoreError.unlockCancelled) return null;
+      enabled = await access.enabled();
     } on FileSystemException {
-      // The password remains available if the local quick-access flag fails.
+      // Keep password authentication available when the flag cannot be read.
     }
   }
   if (!context.mounted) return null;
-  final password = await showLocalVaultPassword(context);
-  return password == null ? null : VaultOperationCredential.password(password);
+  final credential = await showVaultAuthenticationDialog(
+    context,
+    title: title,
+    password: VaultOperationCredential.password,
+    biometric: enabled
+        ? () async {
+            try {
+              return await VaultOperationCredential.device(access);
+            } on DeviceSecretStoreException {
+              return null;
+            } on FileSystemException {
+              return null;
+            } on TvlException {
+              return null;
+            }
+          }
+        : null,
+    discard: (credential) => credential.dispose(),
+  );
+  if (!context.mounted) {
+    credential?.dispose();
+    return null;
+  }
+  return credential;
 }
 
 Future<void> withVaultOperationCredential(

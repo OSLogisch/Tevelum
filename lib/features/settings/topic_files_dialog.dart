@@ -24,7 +24,6 @@ import '../../services/transfer_activity.dart';
 import '../../services/vault_operation_credential.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/gallery_thumbnail.dart';
-import '../files/vault_password_dialog.dart';
 import '../files/vault_operation_dialog.dart';
 import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
@@ -844,34 +843,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     );
     if (confirmed != true || !mounted) return;
     await _run(() async {
-      final password = await showLocalVaultPassword(context);
-      if (password == null || !mounted) return;
-      final jobs = _restoreWorker(vault);
-      var deleted = 0;
-      for (final revision in revisions) {
-        if (!mounted) return;
-        await jobs.deleteManifest(
-          password: password,
-          revision: revision,
-          confirmed: true,
-          includeFragments: true,
-          isCancelled: () => !mounted,
-        );
-        await _forgetCatalogFile(revision.document.ref);
-        if (!mounted) return;
-        deleted++;
-        final document = revision.document;
-        setState(() {
-          _selected.remove(document.ref);
-          _files.remove(document.ref);
-          _indexedMessages.remove(document.ref.messageId);
-          _logicalFiles.remove(document.name.substring(0, 32));
-          _rechecked.remove(document.ref);
-          _cached.removeWhere((_, cached) => cached.ref == document.ref);
-        });
-      }
-      if (mounted)
-        setState(() => _status = '$deleted Dateien endgültig gelöscht.');
+      await withVaultOperationCredential(context, vault, (credential) async {
+        final jobs = _restoreWorker(vault);
+        var deleted = 0;
+        for (final revision in revisions) {
+          if (!mounted) return;
+          await jobs.deleteManifest(
+            credential: credential,
+            revision: revision,
+            confirmed: true,
+            includeFragments: true,
+            isCancelled: () => !mounted,
+          );
+          await _forgetCatalogFile(revision.document.ref);
+          if (!mounted) return;
+          deleted++;
+          final document = revision.document;
+          setState(() {
+            _selected.remove(document.ref);
+            _files.remove(document.ref);
+            _indexedMessages.remove(document.ref.messageId);
+            _logicalFiles.remove(document.name.substring(0, 32));
+            _rechecked.remove(document.ref);
+            _cached.removeWhere((_, cached) => cached.ref == document.ref);
+          });
+        }
+        if (mounted)
+          setState(() => _status = '$deleted Dateien endgültig gelöscht.');
+      });
     });
   }
 
@@ -931,18 +930,14 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (!mounted || selected == null) return;
     if (!remove && selected == revision.manifest.name) return;
     await _run(() async {
-      final password = remove ? await showLocalVaultPassword(context) : null;
-      final credential = remove || !mounted
-          ? null
-          : await showVaultOperationCredential(context, vault);
+      final credential = await showVaultOperationCredential(context, vault);
       try {
-        if (!mounted || (remove ? password == null : credential == null))
-          return;
+        if (!mounted || credential == null) return;
         final jobs = _restoreWorker(vault);
         final String status;
         if (remove) {
           await jobs.deleteManifest(
-            password: password!,
+            credential: credential,
             revision: revision,
             confirmed: true,
             includeFragments: true,

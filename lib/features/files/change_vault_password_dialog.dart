@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/local_vault.dart';
+import '../../services/vault_quick_access.dart';
 import 'vault_secret_field.dart';
 
 Future<bool> showChangeVaultPassword(
@@ -50,6 +53,23 @@ class _ChangePasswordState extends State<_ChangePasswordDialog> {
     });
     try {
       await widget.vault.changePassword(_current.text, _next.text);
+      if (Platform.isIOS) {
+        try {
+          final quickAccess = VaultQuickAccess(widget.vault);
+          if (await quickAccess.enabled()) await quickAccess.disable();
+        } on Object {
+          // The new wrapper rejects the old device record even if deletion fails.
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Das alte Geräteschutzprofil konnte nicht entfernt werden.',
+                ),
+              ),
+            );
+          }
+        }
+      }
       if (mounted) Navigator.pop(context, true);
     } on TvlException catch (error) {
       if (mounted)

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../adapters/telegram/telegram_auth_controller.dart';
+import '../features/files/change_vault_password_dialog.dart';
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_gallery_view.dart';
 import '../features/files/vault_setup_dialog.dart';
@@ -464,6 +465,22 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     setState(() => _section = _Section.values[index]);
   }
 
+  void _openTelegramSettings() {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: const Text('Telegram')),
+          body: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              TelegramSettings(workspace: widget.telegram, vault: _activeVault),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -479,21 +496,14 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
-                key: PageStorageKey(section),
+                key: PageStorageKey((
+                  section,
+                  section == _Section.files ? _selectedVault?.vault.id : null,
+                )),
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
-                padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                 children: [
-                  if (section == _Section.files &&
-                      workspace != null &&
-                      workspace.liveApproved)
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: _CloudStatus(
-                        auth: workspace.auth,
-                        openSettings: () => _select(_Section.settings.index),
-                      ),
-                    ),
                   if (workspace?.useTestDc == true) ...[
                     const ListTile(
                       leading: Icon(Icons.science_outlined),
@@ -510,17 +520,19 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                             header: true,
                             child: Text(
                               ios ? section.iosLabel : section.label,
-                              style: ios
-                                  ? Theme.of(
-                                      context,
-                                    ).textTheme.headlineLarge?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -1.15,
-                                    )
-                                  : Theme.of(context).textTheme.headlineSmall,
+                              style: Theme.of(context).textTheme.headlineLarge,
                             ),
                           ),
                         ),
+                        if (section == _Section.files)
+                          Flexible(
+                            child: _CloudStatus(
+                              auth: workspace?.liveApproved == true
+                                  ? workspace?.auth
+                                  : null,
+                              openSettings: _openTelegramSettings,
+                            ),
+                          ),
                         if (ios &&
                             section == _Section.files &&
                             workspace != null &&
@@ -548,6 +560,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                           key: ValueKey(entry.vault.id),
                           vault: entry.vault,
                           telegram: widget.telegram,
+                          active: _section == _Section.files,
                         ),
                       ] else if (ios)
                         _VaultWelcome(
@@ -615,31 +628,80 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                       ),
                     ],
                     _Section.settings => [
-                      if (_selectedVault case final entry?)
-                        ListTile(
-                          dense: true,
-                          leading: Icon(_vaultIcon(entry.icon)),
-                          title: Text(entry.name),
+                      if (_selectedVault case final entry?) ...[
+                        TevelumPanel(child: _vaultSelector(entry)),
+                        const SizedBox(height: 12),
+                      ],
+                      TevelumPanel(
+                        child: StreamBuilder<TelegramAuthState>(
+                          stream: workspace?.auth.states,
+                          initialData: workspace?.auth.state,
+                          builder: (context, snapshot) => ListTile(
+                            leading: const TevelumIconBadge(
+                              Icons.send_outlined,
+                            ),
+                            title: const Text('Telegram-Verbindung'),
+                            subtitle: Text(
+                              snapshot.data?.onlineReady == true
+                                  ? 'Verbunden'
+                                  : 'Telegram-Konto und Speicher konfigurieren',
+                            ),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: _openTelegramSettings,
+                          ),
                         ),
-                      TelegramSettings(
-                        workspace: widget.telegram,
-                        key: ValueKey(_activeVault?.id),
-                        vault: _activeVault,
                       ),
                       const SizedBox(height: 12),
-                      ListTile(
-                        dense: true,
-                        leading: const TevelumIconBadge(Icons.storage_outlined),
-                        title: const Text('Speicher'),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => showStorageUsage(
-                          context,
-                          vault: _activeVault,
-                          workspace: widget.telegram,
-                          vaults: _vaults.map((entry) => entry.vault).toList(),
+                      TevelumPanel(
+                        child: Column(
+                          children: [
+                            ListTile(
+                              leading: const TevelumIconBadge(
+                                Icons.storage_outlined,
+                              ),
+                              title: const Text('Speicher'),
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: () => showStorageUsage(
+                                context,
+                                vault: _activeVault,
+                                workspace: widget.telegram,
+                                vaults: _vaults
+                                    .map((entry) => entry.vault)
+                                    .toList(),
+                              ),
+                            ),
+                            const Divider(height: 1, indent: 64, endIndent: 16),
+                            widget.appearance,
+                          ],
                         ),
                       ),
-                      widget.appearance,
+                      if (_selectedVault?.vault case final vault?) ...[
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(12, 18, 12, 8),
+                          child: Text('Sicherheit'),
+                        ),
+                        TevelumPanel(
+                          child: ListTile(
+                            leading: const Icon(Icons.lock_outline),
+                            title: const Text('Tresorpasswort ändern'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () async {
+                              final changed = await showChangeVaultPassword(
+                                context,
+                                vault,
+                              );
+                              if (changed && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Tresorpasswort geändert.'),
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
                       const Card(child: _AboutTevelum()),
                     ],
                   },
@@ -670,7 +732,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
       final scaffold = Scaffold(
         appBar: ios ? null : AppBar(title: const Text('Tevelum')),
         body: DecoratedBox(
-          decoration: tevelumAtmosphere,
+          decoration: tevelumAtmosphere(colorScheme.primary),
           child: Row(
             children: [
               if (!compact)
@@ -708,7 +770,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
             ? null
             : SafeArea(
                 top: false,
-                minimum: const EdgeInsets.fromLTRB(18, 0, 18, 10),
+                minimum: const EdgeInsets.fromLTRB(10, 0, 10, 8),
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(28),
@@ -769,15 +831,15 @@ class _AboutTevelum extends StatelessWidget {
 class _CloudStatus extends StatelessWidget {
   const _CloudStatus({required this.auth, required this.openSettings});
 
-  final TelegramAuthController auth;
+  final TelegramAuthController? auth;
   final VoidCallback openSettings;
 
   @override
   Widget build(BuildContext context) => StreamBuilder<TelegramAuthState>(
-    stream: auth.states,
-    initialData: auth.state,
+    stream: auth?.states,
+    initialData: auth?.state,
     builder: (context, snapshot) {
-      final state = snapshot.data ?? auth.state;
+      final state = snapshot.data;
       final (icon, label) = switch (state) {
         TelegramAuthState(onlineReady: true) => (
           Icons.cloud_done_outlined,
@@ -792,7 +854,10 @@ class _CloudStatus extends StatelessWidget {
       return TextButton.icon(
         onPressed: openSettings,
         icon: Icon(icon, size: 16),
-        label: Text(label),
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+        ),
+        label: Text(label, maxLines: 2),
       );
     },
   );

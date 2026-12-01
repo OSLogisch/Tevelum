@@ -13,7 +13,7 @@ import '../../services/vault_quick_access.dart';
 import 'folder_destination_dialog.dart';
 import 'gallery_grid.dart';
 import 'gallery_thumbnail.dart';
-import 'vault_password_dialog.dart';
+import 'vault_operation_dialog.dart';
 
 class VaultGalleryView extends StatefulWidget {
   const VaultGalleryView({
@@ -104,8 +104,9 @@ class _VaultGalleryState extends State<VaultGalleryView> {
   void didUpdateWidget(covariant VaultGalleryView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_entry == null) _switchVault(_initialChoice);
-    if (widget.active && !oldWidget.active && _catalog != null && !_busy) {
-      unawaited(_run(_load));
+    if (widget.active && !oldWidget.active) {
+      _readQuickAccess();
+      if (_catalog != null && !_busy) unawaited(_run(_load));
     }
   }
 
@@ -142,16 +143,10 @@ class _VaultGalleryState extends State<VaultGalleryView> {
   Future<void> _open({bool device = false}) async {
     final entry = _entry;
     if (entry == null || _busy) return;
-    final password = device ? null : await showLocalVaultPassword(context);
-    if (!mounted || (!device && password == null)) return;
-    await _run(() async {
-      final vault = entry.vault;
-      final catalog = device
-          ? await LocalCatalog.unlockWithDeviceProtection(
-              vault,
-              VaultQuickAccess(vault),
-            )
-          : await LocalCatalog.unlock(vault, password!);
+    final vault = entry.vault;
+    Future<void> open(Future<LocalCatalog> Function() unlock) => _run(() async {
+      if (_vaultChoice != _id(entry)) return;
+      final catalog = await unlock();
       if (!mounted || _vaultChoice != _id(entry)) {
         await _close(catalog);
         return;
@@ -159,6 +154,21 @@ class _VaultGalleryState extends State<VaultGalleryView> {
       setState(() => _catalog = catalog);
       await _load();
     });
+    if (device) {
+      await open(
+        () => LocalCatalog.unlockWithDeviceProtection(
+          vault,
+          VaultQuickAccess(vault),
+        ),
+      );
+    } else {
+      await withVaultOperationCredential(
+        context,
+        vault,
+        (credential) =>
+            open(() => LocalCatalog.unlockWithCredential(vault, credential)),
+      );
+    }
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -267,7 +277,7 @@ class _VaultGalleryState extends State<VaultGalleryView> {
                   : TextButton.icon(
                       onPressed: _busy ? null : () => _open(device: true),
                       icon: const Icon(Icons.fingerprint),
-                      label: const Text('Mit Geräteschutz öffnen'),
+                      label: const Text('Mit Face ID / Touch ID öffnen'),
                     ),
             ),
         ] else ...[

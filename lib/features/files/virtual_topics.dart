@@ -45,6 +45,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   var _localMore = false;
   var _onlineMore = false;
   var _loaded = false;
+  var _expanded = false;
   var _busy = false;
   var _selecting = false;
   String? _message;
@@ -307,96 +308,107 @@ class _VirtualTopicsState extends State<VirtualTopics> {
         ],
       );
     }
-    return ExpansionTile(
-      leading: const TevelumIconBadge(Icons.forum_outlined),
-      title: const Text('Telegram-Themen'),
-      onExpansionChanged: (expanded) {
-        if (expanded && !_loaded) _run(_reload);
-      },
-      children: [
-        if (_busy && !_selecting) const LinearProgressIndicator(),
-        if (_message case final message?)
-          Semantics(liveRegion: true, child: Text(message)),
-        if (!_busy && _message == null && _ids.isEmpty)
-          ListTile(
-            title: Text(
-              scope == null
-                  ? 'Wähle in den Einstellungen eine Telegram-Speichergruppe.'
-                  : 'Keine Themen in dieser Ansicht.',
-            ),
-          ),
-        for (final id in _ids)
-          if (_selecting)
-            CheckboxListTile(
-              value: _selection.contains(id),
-              title: Text(_names[id]?.name ?? 'Thema #$id'),
-              onChanged:
-                  _busy ||
-                      (_selection.length == _selectionLimit &&
-                          !_selection.contains(id))
-                  ? null
-                  : (value) => setState(() {
-                      if (value == true) {
-                        _selection.add(id);
-                      } else {
-                        _selection.remove(id);
-                      }
-                    }),
-            )
-          else
-            ListTile(
+    return TevelumPanel(
+      child: Column(
+        children: [
+          Semantics(
+            expanded: _expanded,
+            child: ListTile(
               leading: const TevelumIconBadge(Icons.forum_outlined),
-              title: Text(_names[id]?.name ?? 'Thema #$id'),
-              onTap: _busy || id == '0' ? null : () => _open(id),
+              title: const Text('Telegram-Themen'),
+              trailing: Icon(_expanded ? Icons.expand_less : Icons.expand_more),
+              onTap: () {
+                setState(() => _expanded = !_expanded);
+                if (_expanded && !_loaded) _run(_reload);
+              },
             ),
-        if (scope != null && _localMore)
-          TextButton(
-            onPressed: _busy ? null : () => _run(() => _loadLocal(scope)),
-            child: const Text('Weitere gespeicherte Verweise'),
           ),
-        if (scope != null && _onlineMore)
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () => _run(() async {
-                    final storage = _storage(scope);
-                    if (storage == null) {
-                      setState(() => _message = 'Telegram ist offline.');
-                    } else {
-                      await _loadOnline(scope, storage);
-                    }
-                  }),
-            child: const Text('Weitere Telegram-Themen'),
-          ),
-        if (_loaded)
-          TextButton(
-            onPressed: _busy || _selecting ? null : () => _run(_reload),
-            child: const Text('Themen aktualisieren'),
-          ),
-        if (_ids.isNotEmpty)
-          Wrap(
-            spacing: 8,
-            children: [
+          if (_expanded) ...[
+            if (_busy && !_selecting) const LinearProgressIndicator(),
+            if (_message case final message?)
+              Semantics(liveRegion: true, child: Text(message)),
+            if (!_busy && _message == null && _ids.isEmpty)
+              ListTile(
+                title: Text(
+                  scope == null
+                      ? 'Wähle in den Einstellungen eine Telegram-Speichergruppe.'
+                      : 'Keine Themen in dieser Ansicht.',
+                ),
+              ),
+            for (final id in _ids)
+              if (_selecting)
+                CheckboxListTile(
+                  value: _selection.contains(id),
+                  title: Text(_names[id]?.name ?? 'Thema #$id'),
+                  onChanged:
+                      _busy ||
+                          (_selection.length == _selectionLimit &&
+                              !_selection.contains(id))
+                      ? null
+                      : (value) => setState(() {
+                          if (value == true) {
+                            _selection.add(id);
+                          } else {
+                            _selection.remove(id);
+                          }
+                        }),
+                )
+              else
+                ListTile(
+                  leading: const TevelumIconBadge(Icons.forum_outlined),
+                  title: Text(_names[id]?.name ?? 'Thema #$id'),
+                  onTap: _busy || id == '0' ? null : () => _open(id),
+                ),
+            if (scope != null && _localMore)
+              TextButton(
+                onPressed: _busy ? null : () => _run(() => _loadLocal(scope)),
+                child: const Text('Weitere gespeicherte Verweise'),
+              ),
+            if (scope != null && _onlineMore)
               TextButton(
                 onPressed: _busy
                     ? null
-                    : () => setState(() {
-                        _selecting = !_selecting;
-                        _selection.clear();
+                    : () => _run(() async {
+                        final storage = _storage(scope);
+                        if (storage == null) {
+                          setState(() => _message = 'Telegram ist offline.');
+                        } else {
+                          await _loadOnline(scope, storage);
+                        }
                       }),
-                child: Text(
-                  _selecting ? 'Auswahl beenden' : 'Themen auswählen',
-                ),
+                child: const Text('Weitere Telegram-Themen'),
               ),
-              if (_selecting)
-                FilledButton.icon(
-                  onPressed: _busy || _selection.isEmpty ? null : _move,
-                  icon: const Icon(Icons.drive_file_move_outlined),
-                  label: Text('Verschieben (${_selection.length})'),
-                ),
-            ],
-          ),
-      ],
+            if (_loaded)
+              TextButton(
+                onPressed: _busy || _selecting ? null : () => _run(_reload),
+                child: const Text('Themen aktualisieren'),
+              ),
+            if (_ids.isNotEmpty)
+              Wrap(
+                spacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() {
+                            _selecting = !_selecting;
+                            _selection.clear();
+                          }),
+                    child: Text(
+                      _selecting ? 'Auswahl beenden' : 'Themen auswählen',
+                    ),
+                  ),
+                  if (_selecting)
+                    FilledButton.icon(
+                      onPressed: _busy || _selection.isEmpty ? null : _move,
+                      icon: const Icon(Icons.drive_file_move_outlined),
+                      label: Text('Verschieben (${_selection.length})'),
+                    ),
+                ],
+              ),
+          ],
+        ],
+      ),
     );
   }
 }

@@ -8,6 +8,7 @@ import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/gallery_cache.dart';
 import 'package:tevelum/app/tevelum_app.dart';
+import 'package:tevelum/app/tevelum_design.dart';
 import 'package:tevelum/features/files/gallery_thumbnail.dart';
 import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
@@ -25,7 +26,11 @@ void main() {
 
     await tester.tap(find.text('Telegram verbinden'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Telegram-Verbindung'));
+    await tester.pumpAndSettle();
     expect(find.text('Kein Telegram-Profil eingerichtet'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('Über Tevelum'));
     await tester.pumpAndSettle();
@@ -70,6 +75,84 @@ void main() {
     );
     expect(find.text('Standardtresor'), findsNothing);
   }, skip: !Platform.isLinux);
+
+  testWidgets(
+    'keeps offline iPhone file sections bounded when switching empty vaults',
+    (tester) async {
+      const password = 'synthetic layout passphrase';
+      final vault = (await tester.runAsync(() async {
+        final root = await Directory.systemTemp.createTemp('tevelum-layout-');
+        addTearDown(() => root.delete(recursive: true));
+        final vault = LocalVault(directory: () async => root);
+        final library = VaultLibrary(vault);
+        final other = library.newVault();
+        await vault.create((await vault.prepare(password)).wrapper);
+        await other.create((await other.prepare(password)).wrapper);
+        await library.rename(other, 'Zweiter Tresor', VaultIcon.shield);
+        return vault;
+      }))!;
+      final telegram = TelegramWorkspace(
+        liveApproved: true,
+        secrets: const _GalleryGroup('unused'),
+      );
+      addTearDown(telegram.auth.dispose);
+      tester.view.physicalSize = const Size(320, 460);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.runAsync(() async {
+        await tester.pumpWidget(
+          TevelumApp(vault: vault, telegram: telegram, offline: true),
+        );
+        await _waitFor(tester, 'Standardtresor');
+      });
+
+      Future<void> unlock() async {
+        final button = find.text('Tresor entsperren');
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), password);
+        await tester.runAsync(() async {
+          await tester.tap(find.text('Entsperren'));
+          await _waitFor(tester, 'Keine Einträge');
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await unlock();
+      final empty = find.text('Keine Einträge');
+      final topics = find.text('Telegram-Themen');
+      final list = find.byType(ListView).first;
+      await tester.ensureVisible(topics);
+      await tester.pumpAndSettle();
+      Finder panelFor(Finder content) =>
+          find.ancestor(of: content, matching: find.byType(TevelumPanel));
+      final emptyPanel = tester.getRect(panelFor(empty));
+      final topicsPanel = tester.getRect(panelFor(topics));
+      expect(topicsPanel.top - emptyPanel.bottom, 12);
+      expect(topicsPanel.height, lessThan(80));
+      expect(
+        find.text('Wähle in den Einstellungen eine Telegram-Speichergruppe.'),
+        findsNothing,
+      );
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pumpAndSettle();
+      expect(find.text('Cloud offline').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Tresore verwalten'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Zweiter Tresor'));
+        await tester.pumpAndSettle();
+      });
+      expect(find.text('Keine Einträge'), findsNothing);
+      await unlock();
+      expect(tester.takeException(), isNull);
+      await tester.runAsync(() => tester.pumpWidget(const SizedBox.shrink()));
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+    skip: !Platform.isLinux,
+  );
 
   testWidgets('uses a rail at wider widths', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1024, 768));
@@ -263,6 +346,8 @@ void main() {
 
     final theme = Theme.of(tester.element(find.text('Akzentfarbe')));
     expect(theme.brightness, Brightness.dark);
+    expect(theme.scaffoldBackgroundColor, Colors.black);
+    expect(theme.textTheme.bodyMedium?.fontFamily, 'Inter');
     expect(theme.colorScheme.primary, const Color(0xffd9bbff));
   });
 

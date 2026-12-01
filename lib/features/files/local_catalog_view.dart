@@ -26,6 +26,7 @@ import 'gallery_grid.dart';
 import 'gallery_thumbnail.dart';
 import 'file_visibility_dialog.dart';
 import 'local_file_actions.dart';
+import 'vault_operation_dialog.dart';
 import 'vault_password_dialog.dart';
 import 'virtual_topics.dart';
 
@@ -85,10 +86,16 @@ enum _CatalogSort {
 }
 
 class LocalCatalogView extends StatefulWidget {
-  const LocalCatalogView({super.key, required this.vault, this.telegram});
+  const LocalCatalogView({
+    super.key,
+    required this.vault,
+    this.telegram,
+    this.active = true,
+  });
 
   final LocalVault vault;
   final TelegramWorkspace? telegram;
+  final bool active;
 
   @override
   State<LocalCatalogView> createState() => _LocalCatalogViewState();
@@ -155,6 +162,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     }
   }
 
+  @override
+  void didUpdateWidget(covariant LocalCatalogView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (Platform.isIOS && widget.active && !oldWidget.active) {
+      unawaited(_readQuickAccess());
+    }
+  }
+
   void _reloadGroupVisibility() {
     if (!mounted || _catalog == null) return;
     _pageVersion++;
@@ -204,9 +219,13 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _unlock() async {
     if (_busy) return;
-    final password = await showLocalVaultPassword(context);
-    if (password == null || !mounted) return;
-    await _openCatalog(() => LocalCatalog.unlock(widget.vault, password));
+    await withVaultOperationCredential(
+      context,
+      widget.vault,
+      (credential) => _openCatalog(
+        () => LocalCatalog.unlockWithCredential(widget.vault, credential),
+      ),
+    );
   }
 
   Future<void> _openWithDeviceProtection() => _openCatalog(
@@ -718,12 +737,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
-      if (_quickAccessEnabled) {
-        await _act(() async {
-          await _quickAccess.disable();
-          if (mounted) setState(() => _quickAccessEnabled = false);
-        });
-      }
+      if (Platform.isIOS) await _readQuickAccess();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -862,6 +876,45 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           .take(_folders.isEmpty ? 0 : _folders.length - 1)
           .map((folder) => folder.name),
     ].join(' / ');
+    final search = TextField(
+      controller: _search,
+      focusNode: _searchFocus,
+      decoration: InputDecoration(
+        prefixIcon: const Icon(Icons.search),
+        labelText: 'Dateien und Ordner suchen',
+        suffixIcon: ios && _search.text.isNotEmpty
+            ? IconButton(
+                tooltip: 'Suche leeren',
+                icon: const Icon(Icons.cancel_rounded),
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() {
+                          _search.clear();
+                          _stopFileSelection();
+                        });
+                        _searchDebounce?.cancel();
+                        unawaited(_act(_load));
+                      },
+              )
+            : null,
+      ),
+      onChanged: (_) {
+        _searchDebounce?.cancel();
+        setState(() {
+          _searchPending = false;
+          _stopFileSelection();
+        });
+        _searchDebounce = Timer(const Duration(milliseconds: 180), () {
+          if (!mounted) return;
+          if (_busy) {
+            _searchPending = true;
+          } else {
+            unawaited(_act(_load));
+          }
+        });
+      },
+    );
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -878,48 +931,11 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             child: const Text('Tresorpasswort ändern'),
           ),
         if (ios && catalog == null) const SizedBox(height: 16),
-        _fileActions(ios, parent),
+        if (ios && catalog != null) ...[search, const SizedBox(height: 12)],
+        _fileActions(parent),
         if (catalog != null) ...[
-          if (ios) const SizedBox(height: 20) else const Divider(),
-          TextField(
-            controller: _search,
-            focusNode: _searchFocus,
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
-              labelText: 'Dateien und Ordner suchen',
-              suffixIcon: ios && _search.text.isNotEmpty
-                  ? IconButton(
-                      tooltip: 'Suche leeren',
-                      icon: const Icon(Icons.cancel_rounded),
-                      onPressed: _busy
-                          ? null
-                          : () {
-                              setState(() {
-                                _search.clear();
-                                _stopFileSelection();
-                              });
-                              _searchDebounce?.cancel();
-                              unawaited(_act(_load));
-                            },
-                    )
-                  : null,
-            ),
-            onChanged: (_) {
-              _searchDebounce?.cancel();
-              setState(() {
-                _searchPending = false;
-                _stopFileSelection();
-              });
-              _searchDebounce = Timer(const Duration(milliseconds: 180), () {
-                if (!mounted) return;
-                if (_busy) {
-                  _searchPending = true;
-                } else {
-                  unawaited(_act(_load));
-                }
-              });
-            },
-          ),
+          if (ios) const SizedBox(height: 6) else const Divider(),
+          if (!ios) search,
           const SizedBox(height: 8),
           Row(
             children: [
@@ -1043,7 +1059,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
           if (_rows.isEmpty && !_busy)
             if (ios)
-              Card(
+              TevelumPanel(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(
@@ -1060,6 +1076,15 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                         _search.text.trim().isEmpty
                             ? 'Keine Einträge'
                             : 'Keine Suchergebnisse',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _search.text.trim().isEmpty
+                            ? 'Verschlüssele eine Datei oder importiere vorhandene Dateien.'
+                            : 'Versuche es mit einem anderen Suchbegriff.',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodyMedium,
                       ),
                     ],
                   ),
@@ -1136,7 +1161,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               child: const Text('Weitere Einträge'),
             ),
           if (_search.text.trim().isEmpty &&
-              widget.telegram?.liveApproved == true)
+              widget.telegram?.liveApproved == true) ...[
+            const SizedBox(height: 12),
             VirtualTopics(
               key: ValueKey(parent),
               catalog: catalog,
@@ -1145,6 +1171,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               parent: parent,
               onCatalogChanged: () => _act(_load),
             ),
+          ],
           if (parent == null)
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -1210,13 +1237,17 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
             const SizedBox(height: 8),
             FilledButton.icon(
-              icon: const Icon(Icons.lock_open_rounded),
+              icon: Icon(
+                _quickAccessEnabled
+                    ? Icons.fingerprint
+                    : Icons.lock_open_rounded,
+              ),
               onPressed: _busy
                   ? null
                   : (_quickAccessEnabled ? _openWithDeviceProtection : _unlock),
               label: Text(
                 _quickAccessEnabled
-                    ? 'Mit Geräteschutz öffnen'
+                    ? 'Mit Face ID / Touch ID öffnen'
                     : 'Tresor entsperren',
               ),
             ),
@@ -1267,24 +1298,13 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     ],
   );
 
-  Widget _fileActions(bool ios, String? parent) {
-    final actions = LocalFileActions(
-      key: const ValueKey('local-archive-actions'),
-      vault: widget.vault,
-      onEncrypted: _catalog == null
-          ? null
-          : (manifest, thumbnail) => _register(manifest, parent, thumbnail),
-    );
-    return ios
-        ? Card(
-            key: actions.key,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: actions,
-            ),
-          )
-        : actions;
-  }
+  Widget _fileActions(String? parent) => LocalFileActions(
+    key: const ValueKey('local-archive-actions'),
+    vault: widget.vault,
+    onEncrypted: _catalog == null
+        ? null
+        : (manifest, thumbnail) => _register(manifest, parent, thumbnail),
+  );
 
   static String _fileSize(BuildContext context, int bytes) {
     final format = MaterialLocalizations.of(context).formatDecimal;

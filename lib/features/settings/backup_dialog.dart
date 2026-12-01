@@ -8,6 +8,8 @@ import '../../services/storage_transport.dart';
 import '../../services/telegram_backup_jobs.dart';
 import '../../services/telegram_vault_recovery.dart';
 import '../files/vault_password_dialog.dart';
+import '../files/vault_operation_dialog.dart';
+import '../../services/vault_operation_credential.dart';
 import '../../services/telegram_workspace.dart';
 import 'telegram_group_dialog.dart';
 
@@ -64,11 +66,23 @@ class _BackupDialogState extends State<_BackupDialog> {
   late var _bound = widget.alreadyBound;
 
   Future<void> _run(
-    Future<void> Function(TelegramBackupJobs, String) work,
+    Future<void> Function(TelegramBackupJobs, VaultOperationCredential) work,
   ) async {
     if (_running || !_accepted) return;
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
+    final credential = await showVaultOperationCredential(
+      context,
+      widget.vault,
+    );
+    if (credential == null) return;
+    try {
+      if (mounted) await _runJob((jobs) => work(jobs, credential));
+    } finally {
+      credential.dispose();
+    }
+  }
+
+  Future<void> _runJob(Future<void> Function(TelegramBackupJobs) work) async {
+    if (_running || !_accepted) return;
     setState(() {
       _running = true;
       _status = null;
@@ -85,7 +99,7 @@ class _BackupDialogState extends State<_BackupDialog> {
         topic: widget.topic.ref,
         privateBackupDirectory: directory,
       );
-      await work(jobs, password);
+      await work(jobs);
     } on BackupActionException catch (error) {
       if (mounted) {
         setState(
@@ -108,8 +122,11 @@ class _BackupDialogState extends State<_BackupDialog> {
     }
   }
 
-  Future<void> _reload(TelegramBackupJobs jobs, String password) async {
-    final overview = await jobs.overview(password: password);
+  Future<void> _reload(
+    TelegramBackupJobs jobs,
+    VaultOperationCredential credential,
+  ) async {
+    final overview = await jobs.overview(credential: credential);
     if (mounted)
       setState(() {
         _history = overview.history;
@@ -118,10 +135,13 @@ class _BackupDialogState extends State<_BackupDialog> {
       });
   }
 
-  Future<void> _save(TelegramBackupJobs jobs, String password) async {
+  Future<void> _save(
+    TelegramBackupJobs jobs,
+    VaultOperationCredential credential,
+  ) async {
     BackupSaveResult result;
     try {
-      result = await jobs.save(password: password);
+      result = await jobs.save(credential: credential);
     } on BackupActionException catch (error) {
       final heads = error.history?.graph.heads;
       if (error.code != BackupActionError.remoteConflict ||
@@ -139,7 +159,7 @@ class _BackupDialogState extends State<_BackupDialog> {
         return;
       }
       result = await jobs.save(
-        password: password,
+        credential: credential,
         acceptedHeads: heads.map((snapshot) => snapshot.id).toSet(),
       );
     }
@@ -150,7 +170,7 @@ class _BackupDialogState extends State<_BackupDialog> {
             : 'Sicherung gespeichert. Neuere lokale Änderungen bleiben ungesichert.',
       );
     try {
-      await _reload(jobs, password);
+      await _reload(jobs, credential);
     } on Object {
       if (mounted) {
         setState(
@@ -170,7 +190,9 @@ class _BackupDialogState extends State<_BackupDialog> {
       return;
     }
     if (!mounted) return;
-    await _run((_, password) async {
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
+    await _runJob((_) async {
       final recovery = TelegramVaultRecovery(widget.storage, widget.topic.ref);
       final directory = await nativeBackupDirectory();
       Future<void> publish({String? previous}) => recovery.publish(
@@ -199,7 +221,7 @@ class _BackupDialogState extends State<_BackupDialog> {
     });
   }
 
-  Future<void> _load(BackupSnapshot snapshot) => _run((jobs, password) async {
+  Future<void> _load(BackupSnapshot snapshot) => _run((jobs, credential) async {
     if (!await _confirm(
       'Ordnerstand wiederherstellen',
       'Vor dem Austausch wird der aktuelle lokale Ordnerstand verschlüsselt gesichert.',
@@ -207,7 +229,7 @@ class _BackupDialogState extends State<_BackupDialog> {
       return;
     }
     try {
-      await jobs.load(password: password, snapshotId: snapshot.id);
+      await jobs.load(credential: credential, snapshotId: snapshot.id);
     } on BackupActionException catch (error) {
       final revision = error.revision;
       if (error.code != BackupActionError.dirtyTree ||
@@ -221,7 +243,7 @@ class _BackupDialogState extends State<_BackupDialog> {
         return;
       }
       await jobs.load(
-        password: password,
+        credential: credential,
         snapshotId: snapshot.id,
         confirmedDirtyRevision: revision,
       );
