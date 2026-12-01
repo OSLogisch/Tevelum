@@ -52,6 +52,19 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
   String? _error;
   var _loading = false;
   var _end = false;
+  var _query = '';
+  var _descending = false;
+
+  List<StorageTopic> get _visibleTopics {
+    final topics = _topics.values
+        .where((topic) => topic.name.toLowerCase().contains(_query))
+        .toList();
+    topics.sort((left, right) {
+      final order = left.name.toLowerCase().compareTo(right.name.toLowerCase());
+      return _descending ? -order : order;
+    });
+    return topics;
+  }
 
   @override
   void initState() {
@@ -394,9 +407,29 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
                 ),
             ],
           ],
+          if (_topics.isNotEmpty)
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      labelText: 'Geladene Cloud-Ordner suchen',
+                      prefixIcon: Icon(Icons.search),
+                    ),
+                    onChanged: (value) =>
+                        setState(() => _query = value.trim().toLowerCase()),
+                  ),
+                ),
+                IconButton(
+                  tooltip: _descending ? 'Name A–Z' : 'Name Z–A',
+                  icon: const Icon(Icons.sort),
+                  onPressed: () => setState(() => _descending = !_descending),
+                ),
+              ],
+            ),
           if (!_loading && _topics.isEmpty && _end)
             const Text('Keine Themen gefunden.'),
-          for (final topic in _topics.values)
+          for (final topic in _visibleTopics)
             ListTile(
               title: Text(topic.name),
               onTap: _loading ? null : () => _openTopic(topic),
