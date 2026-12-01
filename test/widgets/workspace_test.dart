@@ -8,6 +8,7 @@ import 'package:tevelum/adapters/platform/device_secret_store.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/gallery_cache.dart';
 import 'package:tevelum/app/tevelum_app.dart';
+import 'package:tevelum/app/tevelum_design.dart';
 import 'package:tevelum/features/files/gallery_thumbnail.dart';
 import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
@@ -125,10 +126,12 @@ void main() {
       final list = find.byType(ListView).first;
       await tester.ensureVisible(topics);
       await tester.pumpAndSettle();
-      expect(
-        tester.getTopLeft(topics).dy - tester.getBottomLeft(empty).dy,
-        lessThan(130),
-      );
+      Finder panelFor(Finder content) =>
+          find.ancestor(of: content, matching: find.byType(TevelumPanel));
+      final emptyPanel = tester.getRect(panelFor(empty));
+      final topicsPanel = tester.getRect(panelFor(topics));
+      expect(topicsPanel.top - emptyPanel.bottom, 12);
+      expect(topicsPanel.height, lessThan(80));
       expect(
         find.text('Wähle in den Einstellungen eine Telegram-Speichergruppe.'),
         findsNothing,
@@ -138,8 +141,10 @@ void main() {
       expect(find.text('Cloud offline').hitTestable(), findsOneWidget);
       await tester.tap(find.byTooltip('Tresore verwalten'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Zweiter Tresor'));
-      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Zweiter Tresor'));
+        await tester.pumpAndSettle();
+      });
       expect(find.text('Keine Einträge'), findsNothing);
       await unlock();
       expect(tester.takeException(), isNull);
