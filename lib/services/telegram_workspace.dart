@@ -223,6 +223,7 @@ final class TelegramWorkspace {
           auth.state.onlineReady &&
           auth.state.accountId == accountId,
       downloadCache: Directory(files),
+      requiresAdministrator: _secondary,
       allowsChat: !_secondary || verify
           ? null
           : (chatId) =>

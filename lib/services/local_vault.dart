@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sodium/sodium_sumo.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import 'vault_operation_credential.dart';
+
 final class VaultSetup {
   const VaultSetup(this.wrapper, this.recoveryCode);
 
@@ -63,11 +65,15 @@ final class LocalVault {
     return wrapper;
   });
 
-  Future<void> verifyPassword(String password) async {
+  Future<void> verifyCredential(VaultOperationCredential credential) async {
     final wrapper = await readWrapper();
+    final input = VaultOperationCredential.workerInput(null, credential);
     await Isolate.run(() async {
-      final vault = TvlVaultCrypto(await openSodium());
-      vault.unwrap(wrapper, password).dispose();
+      VaultOperationCredential.unwrap(
+        await openSodium(),
+        wrapper,
+        input,
+      ).dispose();
     });
   }
 

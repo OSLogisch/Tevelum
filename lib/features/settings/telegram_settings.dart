@@ -9,6 +9,7 @@ import '../../app/tevelum_design.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import '../files/vault_operation_dialog.dart';
 import 'offline_remote_catalog_dialog.dart';
 import 'storage_group_dialog.dart';
 import 'storage_topics_dialog.dart';
@@ -110,6 +111,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   }
 
   Future<void> _selectGroup(TelegramWorkspace workspace) async {
+    if (!await authorizeProtectedVault(context, widget.vault) || !mounted)
+      return;
     final storage = workspace.storage;
     final authorization = workspace.auth.readyAuthorization;
     if (storage == null || authorization == null) return;
@@ -300,17 +303,27 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 OutlinedButton(
                   onPressed: _working
                       ? null
-                      : () {
+                      : () => _run(() async {
+                          if (!await authorizeProtectedVault(
+                                context,
+                                widget.vault,
+                              ) ||
+                              !mounted)
+                            return;
                           final active = workspace.storage;
-                          if (active != null)
-                            showStorageTopics(
+                          final scope = await workspace.readGroup(
+                            vaultId: widget.vault?.id,
+                          );
+                          if (mounted && active != null && scope != null) {
+                            await showStorageTopics(
                               context,
                               active,
-                              _scope!,
+                              scope,
                               widget.vault,
                               workspace,
                             );
-                        },
+                          }
+                        }),
                   child: const Text('Themen der Speichergruppe'),
                 ),
             ] else if (step == TelegramAuthStep.phone ||

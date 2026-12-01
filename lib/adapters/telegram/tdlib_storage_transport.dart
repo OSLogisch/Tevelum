@@ -20,10 +20,12 @@ final class TdlibStorageTransport
     required this.accountId,
     required bool Function() isAccountReady,
     bool Function(int chatId)? allowsChat,
+    bool requiresAdministrator = false,
     this.downloadCache,
     this.confirmationTimeout = const Duration(hours: 2),
   }) : _isAccountReady = isAccountReady,
-       _allowsChat = allowsChat;
+       _allowsChat = allowsChat,
+       _requiresAdministrator = requiresAdministrator;
 
   static const _pageSize = 50;
   static const _maxTdlibSize = 0x1fffffffffffff;
@@ -37,6 +39,7 @@ final class TdlibStorageTransport
   final int accountId;
   final bool Function() _isAccountReady;
   final bool Function(int chatId)? _allowsChat;
+  final bool _requiresAdministrator;
 
   bool get isReady => _isAccountReady();
   final Duration confirmationTimeout;
@@ -227,7 +230,9 @@ final class TdlibStorageTransport
     final member = kind == 'chatMemberStatusMember';
     final restricted =
         kind == 'chatMemberStatusRestricted' && status?['is_member'] == true;
-    if (!(creator || admin || member || restricted)) {
+    if (_requiresAdministrator
+        ? !(creator || admin)
+        : !(creator || admin || member || restricted)) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     final rights = _map(status?['rights']);
