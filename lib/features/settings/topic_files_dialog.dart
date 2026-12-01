@@ -44,6 +44,7 @@ Future<void> showTopicFiles(
   LocalVault? vault, {
   required TelegramWorkspace workspace,
   required bool canSend,
+  bool startUpload = false,
   required Stream<bool> connectivity,
   required bool backupBound,
   required bool canBindBackup,
@@ -61,6 +62,7 @@ Future<void> showTopicFiles(
     vault: vault,
     workspace: workspace,
     canSend: canSend,
+    startUpload: startUpload,
     connectivity: connectivity,
     backupBound: backupBound,
     canBindBackup: canBindBackup,
@@ -78,6 +80,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.canSend,
+    required this.startUpload,
     required this.connectivity,
     required this.backupBound,
     required this.canBindBackup,
@@ -92,6 +95,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final LocalVault? vault;
   final TelegramWorkspace workspace;
   final bool canSend;
+  final bool startUpload;
   final Stream<bool> connectivity;
   final bool backupBound;
   final bool canBindBackup;
@@ -209,7 +213,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       onInvalidated: _receiveChanges,
     );
     _connection = widget.connectivity.listen(_setOnline);
-    _run(_page);
+    if (widget.startUpload && _canUpload) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_upload());
+      });
+    } else {
+      unawaited(_run(_page));
+    }
   }
 
   bool _hasVisibleMessage(int id) =>

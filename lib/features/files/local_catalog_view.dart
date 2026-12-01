@@ -115,6 +115,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   Timer? _searchDebounce;
   var _searchPending = false;
   var _busy = false;
+  var _cloudDialogOpen = false;
   var _pageVersion = 0;
   var _hasMore = false;
   var _sort = _CatalogSort.catalog;
@@ -736,7 +737,12 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
-  Future<void> _openCloudFolders(TelegramWorkspace workspace) async {
+  Future<void> _openCloudFolders(
+    TelegramWorkspace workspace, {
+    bool upload = false,
+  }) async {
+    if (_cloudDialogOpen) return;
+    _cloudDialogOpen = true;
     try {
       if (Platform.isIOS && _catalog == null && await _quickAccess.enabled()) {
         if (!mounted || !widget.active) return;
@@ -753,6 +759,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           scope,
           widget.vault,
           workspace,
+          upload: upload,
         );
         return;
       }
@@ -764,6 +771,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Cloud-Speicher ist nicht verfügbar.')),
       );
+    } finally {
+      _cloudDialogOpen = false;
     }
   }
 
@@ -966,10 +975,28 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               }
               return Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: FilledButton.icon(
-                  icon: const Icon(Icons.cloud_outlined),
-                  label: const Text('Cloud-Ordner öffnen'),
-                  onPressed: _busy ? null : () => _openCloudFolders(workspace),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (Platform.isIOS ||
+                        Platform.isAndroid ||
+                        Platform.isWindows)
+                      FilledButton.icon(
+                        icon: const Icon(Icons.upload_outlined),
+                        label: const Text('Hochladen'),
+                        onPressed: _busy
+                            ? null
+                            : () => _openCloudFolders(workspace, upload: true),
+                      ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.cloud_outlined),
+                      label: const Text('Cloud-Ordner öffnen'),
+                      onPressed: _busy
+                          ? null
+                          : () => _openCloudFolders(workspace),
+                    ),
+                  ],
                 ),
               );
             },
