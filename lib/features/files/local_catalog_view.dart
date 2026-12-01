@@ -20,6 +20,7 @@ import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import '../../services/vault_quick_access.dart';
+import '../settings/storage_topics_dialog.dart';
 import 'change_vault_password_dialog.dart';
 import 'folder_destination_dialog.dart';
 import 'gallery_grid.dart';
@@ -735,6 +736,26 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  Future<void> _openCloudFolders(TelegramWorkspace workspace) async {
+    try {
+      final scope = await workspace.readGroup(vaultId: widget.vault.id);
+      final storage = workspace.storage;
+      if (!mounted || !widget.active) return;
+      if (scope != null && storage != null) {
+        await showStorageTopics(context, storage, scope, widget.vault, workspace);
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Telegram-Speichergruppe auswählen.')),
+      );
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cloud-Speicher ist nicht verfügbar.')),
+      );
+    }
+  }
+
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
       if (Platform.isIOS) await _readQuickAccess();
@@ -924,6 +945,24 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             child: Semantics(liveRegion: true, child: Text(problem)),
           ),
         if (_busy) const LinearProgressIndicator(),
+        if (widget.telegram case final workspace? when workspace.liveApproved)
+          StreamBuilder(
+            stream: workspace.auth.states,
+            initialData: workspace.auth.state,
+            builder: (context, snapshot) {
+              if (snapshot.data?.onlineReady != true) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: FilledButton.icon(
+                  icon: const Icon(Icons.cloud_outlined),
+                  label: const Text('Cloud-Ordner öffnen'),
+                  onPressed: _busy ? null : () => _openCloudFolders(workspace),
+                ),
+              );
+            },
+          ),
         if (catalog == null) _vaultLockTile(context, ios),
         if (catalog != null && !ios)
           TextButton(

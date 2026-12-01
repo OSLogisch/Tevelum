@@ -68,7 +68,7 @@ void main() {
     expect(find.text('Urlaubsarchiv'), findsOneWidget);
     expect(
       find.descendant(
-        of: find.widgetWithText(ListTile, 'Urlaubsarchiv'),
+        of: find.widgetWithText(PopupMenuButton<int>, 'Urlaubsarchiv'),
         matching: find.byIcon(Icons.photo_library_outlined),
       ),
       findsOneWidget,

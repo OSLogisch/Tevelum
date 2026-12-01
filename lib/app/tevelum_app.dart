@@ -483,10 +483,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
         ),
       const PopupMenuDivider(),
       const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
-      const PopupMenuItem(
-        value: -2,
-        child: Text('Weiteren Tresor erstellen'),
-      ),
+      const PopupMenuItem(value: -2, child: Text('Weiteren Tresor erstellen')),
       const PopupMenuItem(
         value: -3,
         child: Text('Weiteren Tresor wiederherstellen'),
