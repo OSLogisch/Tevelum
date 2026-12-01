@@ -180,7 +180,8 @@ final class CatalogRepository {
           )
           .single;
       final folders = _db.select(
-        'SELECT id, parent, sort_order, name FROM folders '
+        'SELECT id, parent, sort_order, name, '
+        '${_preferencesProjection(CatalogItemKind.folder)} FROM folders '
         'WHERE workspace = ? ORDER BY sort_order, id',
         [workspace],
       );
@@ -190,11 +191,36 @@ final class CatalogRepository {
         'ORDER BY sort_order, id',
         [workspace, accountId, chat],
       );
+      final files = _db.select(
+        'SELECT files.id, parent, sort_order, metadata, source.topic, source.message, '
+        '${_preferencesProjection(CatalogItemKind.file)} FROM files '
+        'JOIN telegram_file_sources source ON source.workspace = files.workspace '
+        'AND source.id = files.id '
+        'WHERE files.workspace = ? AND source.account = ? AND source.chat = ? '
+        'ORDER BY files.id',
+        [workspace, accountId, int.parse(chat)],
+      );
       return BackupTreeRevision(
         revision: state['tree_revision'] as int,
         savedRevision: state['saved_revision'] as int?,
         remoteBaselineId: state['remote_id'] as String?,
         trash: _readTrash(accountId, chat),
+        files: files.map((row) {
+          final file = _decode(CatalogItemKind.file, row);
+          return BackupFile(
+            id: file.id,
+            topic: row['topic'] as int,
+            message: row['message'] as int,
+            name: file.name,
+            parent: file.parent,
+            order: file.order,
+            favorite: file.favorite,
+            mime: file.mime,
+            size: file.size,
+            uploaded: file.uploaded,
+            modified: file.modified,
+          );
+        }).toList(),
         folders: folders.map((row) {
           final folder = _decode(CatalogItemKind.folder, row);
           return BackupFolder(
@@ -202,6 +228,11 @@ final class CatalogRepository {
             parent: folder.parent,
             name: folder.name,
             order: folder.order,
+            preferences: (
+              favorite: folder.favorite,
+              icon: folder.folderIcon?.name,
+              gallery: folder.gallery,
+            ),
           );
         }).toList(),
         topics: topics
@@ -215,6 +246,14 @@ final class CatalogRepository {
             .toList(),
       );
     }, write: false);
+  }
+
+  List<BackupTrashEntry> readTrash({
+    required int accountId,
+    required String chat,
+  }) {
+    _validateScope(accountId, chat);
+    return _readTrash(accountId, chat);
   }
 
   List<BackupTrashEntry> _readTrash(int accountId, String chat) => _db
@@ -437,6 +476,21 @@ final class CatalogRepository {
       ]);
       for (final folder in snapshot.folders) {
         _insertFolder(folder.id, folder.name, folder.parent, folder.order);
+        final settings = folder.preferences;
+        if (settings == null) continue;
+        _writePreference(
+          CatalogItemKind.folder,
+          folder.id,
+          'favorite',
+          settings.favorite ? 'true' : null,
+        );
+        _writePreference(
+          CatalogItemKind.folder,
+          folder.id,
+          'icon',
+          settings.icon,
+        );
+        _writeFolderGallery(folder.id, settings.gallery);
       }
       _db.execute(
         'DELETE FROM topics WHERE workspace = ? AND account_id = ? AND chat = ?',
@@ -468,6 +522,32 @@ final class CatalogRepository {
           'AND parent IS NOT NULL AND parent NOT IN '
           '(SELECT id FROM folders WHERE workspace = ?)',
           [workspace, workspace],
+        );
+      }
+      for (final file in snapshot.files) {
+        _putFile(
+          id: file.id,
+          name: file.name,
+          mime: file.mime,
+          size: file.size,
+          uploaded: file.uploaded,
+          modified: file.modified,
+          parent: file.parent,
+          order: file.order,
+          telegramSource: (
+            topic: (
+              scope: (accountId: accountId, chatId: int.parse(chat)),
+              topicId: file.topic,
+            ),
+            messageId: file.message,
+          ),
+          restorePlacement: true,
+        );
+        _writePreference(
+          CatalogItemKind.file,
+          file.id,
+          'favorite',
+          file.favorite ? 'true' : null,
         );
       }
       _db.execute(
@@ -856,6 +936,7 @@ final class CatalogRepository {
     int order = 0,
     Uint8List? thumbnail,
     StorageDocumentRef? telegramSource,
+    bool restorePlacement = false,
   }) {
     if (thumbnail != null &&
         (thumbnail.isEmpty || thumbnail.length > maxThumbnailBytes)) {
@@ -899,7 +980,7 @@ final class CatalogRepository {
     ).isNotEmpty;
     final preserveLocal =
         telegramSource != null && exists && current?.remoteOnly != true;
-    final updatePlacement = telegramSource == null
+    final updatePlacement = telegramSource == null || restorePlacement
         ? 'parent = excluded.parent, sort_order = excluded.sort_order,'
         : '';
     _db.execute(
@@ -932,6 +1013,7 @@ final class CatalogRepository {
           exists ? 0 : 1,
         ],
       );
+      if (!restorePlacement) _bumpRevision();
     } else if (telegramSource == null && current?.remoteOnly == true) {
       _db.execute(
         'UPDATE telegram_file_sources SET remote_only = 0 '
@@ -1004,6 +1086,7 @@ final class CatalogRepository {
   void moveFiles(List<String> ids, {String? parent}) {
     _write(() {
       if (parent != null) _requireFolder(parent);
+      var includesRemote = false;
       for (final id in ids.toSet()) {
         _validateId(id);
         _db.execute(
@@ -1013,7 +1096,9 @@ final class CatalogRepository {
         if (_db.updatedRows == 0) {
           throw const CatalogException(CatalogError.conflict);
         }
+        includesRemote = includesRemote || _telegramFileSource(id) != null;
       }
+      if (includesRemote) _bumpRevision();
     });
   }
 
@@ -1023,12 +1108,14 @@ final class CatalogRepository {
   }
 
   void _deleteFile(String id) {
+    final remote = _telegramFileSource(id) != null;
     _db.execute('DELETE FROM files WHERE workspace = ? AND id = ?', [
       workspace,
       id,
     ]);
     _deleteTerms(CatalogItemKind.file, id);
     _deletePreferences(CatalogItemKind.file, id);
+    if (remote) _bumpRevision();
   }
 
   _TelegramFileSource? _telegramFileSource(String id) {
@@ -1081,6 +1168,7 @@ final class CatalogRepository {
         'DELETE FROM telegram_file_sources WHERE workspace = ? AND id = ?',
         [workspace, id],
       );
+      _bumpRevision();
     }
   });
 
@@ -1107,26 +1195,31 @@ final class CatalogRepository {
     _validateId(id);
     _write(() {
       _requireFolder(id);
-      _db.execute(
-        enabled
-            ? 'INSERT OR IGNORE INTO folder_gallery (workspace, id) VALUES (?, ?)'
-            : 'DELETE FROM folder_gallery WHERE workspace = ? AND id = ?',
-        [workspace, id],
-      );
+      _writeFolderGallery(id, enabled);
+      if (_db.updatedRows != 0) _bumpRevision();
     });
   }
 
+  void _writeFolderGallery(String id, bool enabled) {
+    _db.execute(
+      enabled
+          ? 'INSERT OR IGNORE INTO folder_gallery (workspace, id) VALUES (?, ?)'
+          : 'DELETE FROM folder_gallery WHERE workspace = ? AND id = ?',
+      [workspace, id],
+    );
+  }
+
   void setFavorite(CatalogItemKind kind, String id, bool favorite) =>
-      _setPreference(kind, id, 'favorite', favorite.toString());
+      _setPreference(kind, id, 'favorite', favorite ? 'true' : null);
 
   void setFolderIcon(String id, CatalogFolderIcon? icon) =>
-      _setPreference(CatalogItemKind.folder, id, 'icon', icon?.name ?? '');
+      _setPreference(CatalogItemKind.folder, id, 'icon', icon?.name);
 
   void _setPreference(
     CatalogItemKind kind,
     String id,
     String field,
-    String value,
+    String? value,
   ) {
     _validateId(id);
     _write(() {
@@ -1135,19 +1228,35 @@ final class CatalogRepository {
         [workspace, id],
       );
       if (rows.isEmpty) throw const CatalogException(CatalogError.conflict);
-      final data = _encrypt(
-        'item_preferences',
-        '${kind.name}:$field',
-        id,
-        value,
-      );
-      _db.execute(
-        'INSERT INTO item_preferences (workspace, kind, id, field, data) '
-        'VALUES (?, ?, ?, ?, ?) '
-        'ON CONFLICT(workspace, kind, id, field) DO UPDATE SET data = excluded.data',
-        [workspace, kind.index, id, field, data],
-      );
+      _writePreference(kind, id, field, value);
+      if (_db.updatedRows != 0 &&
+          (kind == CatalogItemKind.folder || _telegramFileSource(id) != null)) {
+        _bumpRevision();
+      }
     });
+  }
+
+  void _writePreference(
+    CatalogItemKind kind,
+    String id,
+    String field,
+    String? value,
+  ) {
+    if (value == null) {
+      _db.execute(
+        'DELETE FROM item_preferences WHERE workspace = ? '
+        'AND kind = ? AND id = ? AND field = ?',
+        [workspace, kind.index, id, field],
+      );
+      return;
+    }
+    final data = _encrypt('item_preferences', '${kind.name}:$field', id, value);
+    _db.execute(
+      'INSERT INTO item_preferences (workspace, kind, id, field, data) '
+      'VALUES (?, ?, ?, ?, ?) '
+      'ON CONFLICT(workspace, kind, id, field) DO UPDATE SET data = excluded.data',
+      [workspace, kind.index, id, field, data],
+    );
   }
 
   void _deletePreferences(CatalogItemKind kind, String id) {

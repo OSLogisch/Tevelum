@@ -28,6 +28,9 @@ class _Catalog implements BackupCatalog {
   List<BackupTrashEntry> trash = [];
 
   @override
+  Future<List<BackupTrashEntry>> readTrash() async => List.of(trash);
+
+  @override
   Future<BackupTreeRevision> readTree() async => BackupTreeRevision(
     revision: revision,
     savedRevision: saved,

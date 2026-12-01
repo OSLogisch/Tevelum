@@ -20,6 +20,10 @@ final class SqliteBackupCatalog implements BackupCatalog {
       repository.readBackupTree(accountId: accountId, chat: chat);
 
   @override
+  Future<List<BackupTrashEntry>> readTrash() async =>
+      repository.readTrash(accountId: accountId, chat: chat);
+
+  @override
   Future<bool> markSavedIfCurrent(
     int revision,
     BackupSnapshot snapshot,

@@ -188,6 +188,16 @@ final class TelegramVaultRecovery {
     try {
       final stagedVault = LocalVault(directory: () async => stage);
       await stagedVault.create(material.wrapper);
+      if (material.snapshot.vaultDisplay case final display?) {
+        final icon = VaultIcon.values
+            .where((option) => option.name == display.icon)
+            .firstOrNull;
+        await library.rename(
+          stagedVault,
+          display.name,
+          icon ?? VaultIcon.shield,
+        );
+      }
       final path = stage.path;
       final snapshot = material.snapshot;
       final accountId = topic.scope.accountId;

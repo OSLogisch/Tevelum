@@ -13,9 +13,11 @@ final class BackupTreeRevision {
     required this.remoteBaselineId,
     required List<BackupFolder> folders,
     required List<BackupTopic> topics,
+    List<BackupFile> files = const [],
     List<BackupTrashEntry> trash = const [],
   }) : folders = List.unmodifiable(folders),
        topics = List.unmodifiable(topics),
+       files = List.unmodifiable(files),
        trash = List.unmodifiable(trash);
 
   final int revision;
@@ -23,6 +25,7 @@ final class BackupTreeRevision {
   final String? remoteBaselineId;
   final List<BackupFolder> folders;
   final List<BackupTopic> topics;
+  final List<BackupFile> files;
   final List<BackupTrashEntry> trash;
 
   bool get dirty => savedRevision != revision;
@@ -31,6 +34,8 @@ final class BackupTreeRevision {
 abstract interface class BackupCatalog {
   /// Reads the organization, revision and saved state in one transaction.
   Future<BackupTreeRevision> readTree();
+
+  Future<List<BackupTrashEntry>> readTrash();
 
   /// Records the verified remote ID and marks [revision] clean only if it is
   /// still the active revision. Atomically compares and updates catalog state.
@@ -130,6 +135,7 @@ final class BackupService {
     required this.vault,
     required this.chat,
     required this.device,
+    this.vaultDisplay,
     DateTime Function()? now,
   }) : _catalog = catalog,
        _transport = transport,
@@ -151,6 +157,7 @@ final class BackupService {
   final String vault;
   final String chat;
   final String device;
+  final ({String name, String icon})? vaultDisplay;
   bool _mutating = false;
 
   /// Checks a single envelope without opening a catalog or exposing plaintext.
@@ -258,14 +265,14 @@ final class BackupService {
       ))
         entry.fileId: entry,
     };
-    final tree = await _catalog.readTree();
-    final merged = BackupTrashEntry.merge([...remote.values, ...tree.trash]);
+    final local = await _catalog.readTrash();
+    final merged = BackupTrashEntry.merge([...remote.values, ...local]);
     final pending = merged.where((entry) {
       final existing = remote[entry.fileId];
       return existing == null || !existing.sameState(entry);
     }).toList();
     if (pending.isNotEmpty) {
-      final update = _snapshot(tree, 1, const [], trashDelta: pending);
+      final update = _snapshot(null, 1, const [], trashDelta: pending);
       await _publish(update);
     }
     return _catalog.mergeTrash(remote.values.toList());
@@ -373,7 +380,7 @@ final class BackupService {
   }
 
   BackupSnapshot _snapshot(
-    BackupTreeRevision tree,
+    BackupTreeRevision? tree,
     int generation,
     List<BackupSnapshot> parents, {
     List<BackupTrashEntry>? trashDelta,
@@ -394,13 +401,15 @@ final class BackupService {
       created: time,
       generation: generation,
       parents: parents.map((snapshot) => snapshot.id).toList(),
-      folders: trashDelta == null ? tree.folders : const [],
-      topics: trashDelta == null ? tree.topics : const [],
+      folders: tree?.folders ?? const [],
+      topics: tree?.topics ?? const [],
+      files: tree?.files ?? const [],
+      vaultDisplay: tree == null ? null : vaultDisplay,
       trashOnly: trashDelta != null,
       trash:
           trashDelta ??
           BackupTrashEntry.merge([
-            ...tree.trash,
+            ...tree!.trash,
             for (final parent in parents) ...parent.trash,
           ]),
     );

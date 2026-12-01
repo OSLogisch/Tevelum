@@ -10,6 +10,7 @@ import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/gallery_cache.dart';
 import 'package:tevelum/services/backup_snapshot.dart';
 import 'package:tevelum/services/local_vault.dart';
+import 'package:tvl_core/tvl_core.dart';
 
 void _openSqliteForLinux() => open.overrideFor(
   OperatingSystem.linux,
@@ -312,6 +313,71 @@ void main() {
       repository.listChildren(CatalogItemKind.file).single.favorite,
       isTrue,
     );
+  });
+
+  test('recovers folder preferences and Telegram file placement', () {
+    const accountId = 7;
+    const chat = '-42';
+    final folder = _id(2);
+    final fileId = _id(5);
+    const source = (
+      topic: (scope: (accountId: accountId, chatId: -42), topicId: 17),
+      messageId: 40,
+    );
+    repository.createFolder(id: folder, name: 'Reisen');
+    repository.setFavorite(CatalogItemKind.folder, folder, true);
+    repository.setFolderIcon(folder, CatalogFolderIcon.travel);
+    repository.setFolderGallery(folder, true);
+    expect(repository.revision, 4);
+    repository.putFile(id: fileId, name: 'Reise.png', telegramSource: source);
+    repository.moveFiles([fileId], parent: folder);
+    repository.setFavorite(CatalogItemKind.file, fileId, true);
+    final tree = repository.readBackupTree(accountId: accountId, chat: chat);
+    final snapshot = BackupSnapshot(
+      id: _id(3),
+      vault: _id(1),
+      chat: chat,
+      device: _id(4),
+      created: DateTime.utc(2026),
+      generation: 1,
+      parents: const [],
+      folders: tree.folders,
+      topics: tree.topics,
+      files: tree.files,
+    );
+    final decoded = BackupSnapshot.decode(
+      snapshot.encode(),
+      TvlHeader(
+        kind: TvlKind.backup,
+        objectId: Uint8List(16)..[15] = 3,
+        fragmentNumber: 0,
+        streamHeader: Uint8List(24),
+      ),
+      expectedVault: _id(1),
+      expectedChat: chat,
+    );
+    repository.deleteFile(fileId);
+    repository.deleteFolder(folder);
+    expect(
+      repository.restoreBackupIfCurrent(
+        repository.revision,
+        decoded,
+        accountId: accountId,
+        chat: chat,
+      ),
+      isTrue,
+    );
+    final restored = repository.listChildren(CatalogItemKind.folder).single;
+    expect(restored.folderIcon, CatalogFolderIcon.travel);
+    expect(restored.favorite, isTrue);
+    expect(restored.gallery, isTrue);
+    final file = repository
+        .search('Reise.png', trashScope: source.topic.scope)
+        .single;
+    expect(file.telegramSource, source);
+    expect(file.parent, folder);
+    expect(file.favorite, isTrue);
+    expect(tree.revision, 7);
   });
 
   test('tracks local tree revisions and rolls back invalid moves', () {

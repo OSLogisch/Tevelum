@@ -62,19 +62,29 @@ final class VaultLibrary {
   ];
 
   Future<VaultEntry> _entry(LocalVault vault) async {
-    final file = File('${(await vault.directory()).path}/vault-display.json');
+    final display = await readDisplay(await vault.directory());
     final fallback = vault.id == null
         ? 'Standardtresor'
         : 'Tresor ${vault.id!.substring(0, 6)}';
+    return (
+      vault: vault,
+      name: display?.name ?? fallback,
+      icon: display?.icon ?? VaultIcon.shield,
+    );
+  }
+
+  static Future<({String name, VaultIcon icon})?> readDisplay(
+    Directory directory,
+  ) async {
+    final file = File('${directory.path}/vault-display.json');
     try {
       if (await file.length() <= 1024) {
         final decoded = jsonDecode(await file.readAsString());
-        if (decoded case {
-          'name': final String name,
-          'icon': final String icon,
-        }) {
+        if (decoded case {'name': final String name, 'icon': final String icon}
+            when name.trim().isNotEmpty &&
+                name.runes.length <= 60 &&
+                isTvlScalarText(name)) {
           return (
-            vault: vault,
             name: name,
             icon:
                 VaultIcon.values
@@ -89,12 +99,15 @@ final class VaultLibrary {
     } on FormatException {
       // The encrypted vault is still accessible if display settings are corrupt.
     }
-    return (vault: vault, name: fallback, icon: VaultIcon.shield);
+    return null;
   }
 
   Future<void> rename(LocalVault vault, String name, VaultIcon icon) async {
     name = name.trim();
-    if (name.isEmpty || name.runes.length > 60 || !await vault.exists()) {
+    if (name.isEmpty ||
+        name.runes.length > 60 ||
+        !isTvlScalarText(name) ||
+        !await vault.exists()) {
       throw const TvlException(
         TvlErrorCode.conflict,
         'Invalid vault display settings',

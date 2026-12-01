@@ -15,6 +15,7 @@ import 'local_archive_inputs.dart';
 import 'catalog_installation.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
+import 'vault_library.dart';
 
 enum _Action { history, overview, save, load }
 
@@ -267,6 +268,7 @@ final class TelegramBackupJobs {
       );
       try {
         final chat = '${input.topic.scope.chatId}';
+        final display = await VaultLibrary.readDisplay(Directory(input.root));
         final catalog = SqliteBackupCatalog(
           repository,
           accountId: input.topic.scope.accountId,
@@ -286,6 +288,9 @@ final class TelegramBackupJobs {
           vault: workspace,
           chat: chat,
           device: LocalArchiveInputs.hex(installation),
+          vaultDisplay: display == null
+              ? null
+              : (name: display.name, icon: display.icon.name),
         );
         return switch (input.action) {
           _Action.history => await service.history(),

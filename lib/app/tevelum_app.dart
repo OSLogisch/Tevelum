@@ -387,7 +387,11 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     final vault = await showTelegramVaultRecovery(context, workspace, library);
     if (vault == null || !mounted) return;
     await _refreshVault(vault);
-    if (mounted && _selectedVault?.vault.id == vault.id) await _editVault();
+    if (await VaultLibrary.readDisplay(await vault.directory()) == null &&
+        mounted &&
+        _selectedVault?.vault.id == vault.id) {
+      await _editVault();
+    }
   }
 
   Future<void> _editVault() async {

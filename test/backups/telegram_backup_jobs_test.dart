@@ -156,6 +156,7 @@ void main() {
       const rotatedPassword = 'second synthetic password';
       final vault = LocalVault(directory: () async => root);
       await vault.create((await vault.prepare(originalPassword)).wrapper);
+      await VaultLibrary(vault).rename(vault, 'Archiv', VaultIcon.archive);
       final storage = _Storage(root);
       final private = await Directory('${root.path}/backups').create();
       final jobs = TelegramBackupJobs(
@@ -209,6 +210,7 @@ void main() {
       )).single;
       await edits.renameFolder(originalFolder.id, 'Aktuelle Dokumente');
       await edits.close();
+      await VaultLibrary(vault).rename(vault, 'Forschung', VaultIcon.briefcase);
       final newest = (await jobs.save(password: rotatedPassword)).snapshot;
       expect(newest.parents, [saved.snapshot.id]);
 
@@ -288,6 +290,9 @@ void main() {
         material,
         password: rotatedPassword,
       );
+      final display = (await library.entries()).single;
+      expect(display.name, 'Forschung');
+      expect(display.icon, VaultIcon.briefcase);
       final restored = await LocalCatalog.unlock(installed, rotatedPassword);
       try {
         expect(
