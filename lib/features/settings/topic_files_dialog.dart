@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
+import '../../app/tevelum_design.dart';
 import '../../adapters/platform/windows_disk_space.dart';
 import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
@@ -1340,7 +1341,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         )
                       else
                         ListTile(
-                          leading: const Icon(Icons.insert_drive_file_outlined),
+                          leading: const TevelumIconBadge(
+                            Icons.description_outlined,
+                          ),
                           title: Text(revision.manifest.name),
                           subtitle: Text(
                             _recheckAll ||
@@ -1420,7 +1423,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if (_logicalFiles.isEmpty)
                 for (final document in _files.values)
                   ListTile(
-                    leading: const Icon(Icons.insert_drive_file_outlined),
+                    leading: const TevelumIconBadge(Icons.description_outlined),
                     title: const Text('Verschlüsselte Datei'),
                     onTap: _busy || !_online || !_canRestore
                         ? null

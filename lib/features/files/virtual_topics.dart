@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../adapters/sqlite/catalog_repository.dart';
+import '../../app/tevelum_design.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
@@ -307,7 +308,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       );
     }
     return ExpansionTile(
-      leading: const Icon(Icons.forum_outlined),
+      leading: const TevelumIconBadge(Icons.forum_outlined),
       title: const Text('Telegram-Themen'),
       onExpansionChanged: (expanded) {
         if (expanded && !_loaded) _run(_reload);
@@ -344,7 +345,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
             )
           else
             ListTile(
-              leading: const Icon(Icons.forum_outlined),
+              leading: const TevelumIconBadge(Icons.forum_outlined),
               title: Text(_names[id]?.name ?? 'Thema #$id'),
               onTap: _busy || id == '0' ? null : () => _open(id),
             ),
