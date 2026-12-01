@@ -39,6 +39,13 @@ void main() {
     try {
       final matches = await second.search('quart');
       expect(matches.single.name, 'Quartalsbericht');
+      expect(
+        (await second.folderPath(
+          matches.single.id,
+        )).map((folder) => folder.name),
+        ['Berichte', 'Quartalsbericht'],
+      );
+      expect(await second.folderPath(null), isEmpty);
       await second.renameFolder(matches.single.id, 'Finanzen');
       expect((await second.search('fin')).single.name, 'Finanzen');
     } finally {

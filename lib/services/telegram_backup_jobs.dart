@@ -12,7 +12,7 @@ import '../adapters/telegram/tdlib_backup_transport.dart';
 import 'backup_local_copies.dart';
 import 'backup_service.dart';
 import 'local_archive_inputs.dart';
-import 'local_catalog.dart';
+import 'catalog_installation.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
 
@@ -42,6 +42,13 @@ typedef _Input = ({
   int? confirmedDirtyRevision,
 });
 
+typedef _RecoveryHistoryInput = ({
+  SendPort events,
+  StorageTopicRef topic,
+  Uint8List wrapper,
+  String password,
+});
+
 typedef TelegramBackupOverview = ({
   BackupHistory history,
   bool dirty,
@@ -64,6 +71,107 @@ final class TelegramBackupJobs {
   final StorageTopicRef _topic;
   final Directory _directory;
   bool _running = false;
+
+  /// Relays scoped Telegram calls from an already unlocked catalog worker.
+  static Future<bool> relayTrashSync(
+    StorageTransport storage,
+    StorageTopicRef topic,
+    Future<bool> Function(SendPort events) run, {
+    bool Function()? isActive,
+  }) async {
+    final events = ReceivePort();
+    final requests = events
+        .asyncMap((event) async {
+          if (event is! _Request) return;
+          if (event.action != _Remote.release && isActive?.call() == false) {
+            event.reply.send(_outOfScope);
+            return;
+          }
+          await _serveBackupRequest(storage, topic.scope, topic, event);
+        })
+        .listen((_) {});
+    try {
+      return await run(events.sendPort);
+    } finally {
+      events.close();
+      await requests.cancel();
+    }
+  }
+
+  static Future<bool> syncUnlockedTrash({
+    required SendPort events,
+    required StorageTopicRef topic,
+    required Directory privateBackups,
+    required CatalogRepository repository,
+    required Sodium sodium,
+    required SecureKey master,
+    required String device,
+  }) async {
+    if (await FileSystemEntity.type(privateBackups.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      throw _unavailable;
+    }
+    final outgoing = await _subdirectory(privateBackups, 'outgoing');
+    final precaution = await _subdirectory(privateBackups, 'precautions');
+    final chat = topic.scope.chatId.toString();
+    return BackupService(
+      catalog: SqliteBackupCatalog(
+        repository,
+        accountId: topic.scope.accountId,
+        chat: chat,
+      ),
+      transport: TdlibBackupTransport(
+        _WorkerStorage(events, topic),
+        topic,
+        outgoing,
+      ),
+      localCopies: FileBackupLocalCopies(precaution),
+      sodium: sodium,
+      codec: TvlCodec(sodium, LocalVault.sodiumLibrary()),
+      masterKey: master,
+      vault: repository.workspace,
+      chat: chat,
+      device: device,
+    ).syncTrash();
+  }
+
+  /// Verifies remote history before a recovered vault exists on this device.
+  static Future<BackupHistory> recoveryHistory({
+    required StorageTransport storage,
+    required StorageTopicRef topic,
+    required Uint8List wrapper,
+    required String password,
+  }) => _runBackupWorker<BackupHistory, _RecoveryHistoryInput>(
+    storage,
+    topic.scope,
+    _executeRecoveryHistory,
+    (events) =>
+        (events: events, topic: topic, wrapper: wrapper, password: password),
+    boundTopic: topic,
+  );
+
+  static Future<void> _executeRecoveryHistory(_RecoveryHistoryInput input) =>
+      _completeBackupWorker(input.events, () async {
+        final sodium = await LocalVault.openSodium();
+        final key = TvlVaultCrypto(
+          sodium,
+        ).unwrap(input.wrapper, input.password);
+        try {
+          return await BackupService.readHistory(
+            transport: TdlibBackupTransport.readOnly(
+              _WorkerStorage(input.events, input.topic),
+              input.topic,
+            ),
+            codec: TvlCodec(sodium, LocalVault.sodiumLibrary()),
+            sodium: sodium,
+            masterKey: key,
+            vault: _vaultId(sodium, key),
+            chat: input.topic.scope.chatId.toString(),
+          );
+        } finally {
+          key.dispose();
+        }
+      });
 
   Future<BackupHistory> history({required String password}) =>
       _run(password, _Action.history);
@@ -139,7 +247,7 @@ final class TelegramBackupJobs {
     final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
     try {
       final workspace = _vaultId(sodium, master);
-      final installation = await LocalCatalog.installationId(
+      final installation = await catalogInstallationId(
         Directory(input.root),
         sodium.randombytes.buf(16),
       );

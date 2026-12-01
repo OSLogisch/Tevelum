@@ -20,13 +20,20 @@ final class SqliteBackupCatalog implements BackupCatalog {
       repository.readBackupTree(accountId: accountId, chat: chat);
 
   @override
-  Future<bool> markSavedIfCurrent(int revision, String snapshotId) async =>
-      repository.markBackupSavedIfCurrent(
-        revision,
-        snapshotId,
-        accountId: accountId,
-        chat: chat,
-      );
+  Future<bool> markSavedIfCurrent(
+    int revision,
+    BackupSnapshot snapshot,
+  ) async => repository.markBackupSavedIfCurrent(
+    revision,
+    snapshot.id,
+    trash: snapshot.trash,
+    accountId: accountId,
+    chat: chat,
+  );
+
+  @override
+  Future<bool> mergeTrash(List<BackupTrashEntry> entries) async =>
+      repository.mergeTrash(accountId: accountId, chat: chat, entries: entries);
 
   @override
   Future<bool> restoreIfCurrent(int revision, BackupSnapshot snapshot) async =>

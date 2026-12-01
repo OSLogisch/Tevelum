@@ -10,6 +10,7 @@ import '../adapters/sqlite/remote_catalog.dart';
 import 'local_archive_inputs.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
+import 'vault_operation_credential.dart';
 
 typedef _Request = ({
   int? topicId,
@@ -36,6 +37,22 @@ final class OfflineRemoteCatalog {
     LocalVault vault,
     String password,
     StorageScope scope,
+  ) => _unlock(vault, password, scope);
+
+  static Future<OfflineRemoteCatalog> unlockUsing(
+    LocalVault vault,
+    VaultOperationCredential credential,
+    StorageScope scope,
+  ) => _unlock(
+    vault,
+    VaultOperationCredential.workerInput(null, credential),
+    scope,
+  );
+
+  static Future<OfflineRemoteCatalog> _unlock(
+    LocalVault vault,
+    Object credential,
+    StorageScope scope,
   ) async {
     final root = await vault.directory();
     final wrapper = await vault.readWrapper();
@@ -45,7 +62,7 @@ final class OfflineRemoteCatalog {
     try {
       worker = await Isolate.spawn(
         _serve,
-        (root.path, wrapper, password, scope, receive.sendPort),
+        (root.path, wrapper, credential, scope, receive.sendPort),
         onError: receive.sendPort,
         onExit: receive.sendPort,
       );
@@ -98,13 +115,17 @@ final class OfflineRemoteCatalog {
   }
 
   static Future<void> _serve(
-    (String, Uint8List, String, StorageScope, SendPort) input,
+    (String, Uint8List, Object, StorageScope, SendPort) input,
   ) async {
-    final (root, wrapper, password, scope, reply) = input;
+    final (root, wrapper, credential, scope, reply) = input;
     final requests = ReceivePort();
     try {
       final sodium = await LocalVault.openSodium();
-      final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+      final master = VaultOperationCredential.unwrap(
+        sodium,
+        wrapper,
+        credential,
+      );
       try {
         final digest = sodium.crypto.genericHash(
           message: TvlKeyDomains.vault(),

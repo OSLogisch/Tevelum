@@ -1,18 +1,23 @@
 import 'dart:async';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
 import '../../services/local_vault.dart';
+import '../../services/vault_operation_credential.dart';
 import '../../services/provider_archive.dart';
 import '../../services/provider_archive_jobs.dart';
 import '../../services/transfer_activity.dart';
-import 'vault_password_dialog.dart';
+import 'gallery_thumbnail.dart';
+import 'vault_operation_dialog.dart';
 
 typedef _PendingExport = ({
   ProviderArchiveArtifacts artifacts,
-  Future<void> Function(TvlManifest)? record,
+  RecordCatalogArchive? record,
+  Uint8List? thumbnail,
 });
 
 /// Mobile providers receive only a completed, verified local result after an
@@ -21,7 +26,7 @@ class MobileFileActions extends StatefulWidget {
   const MobileFileActions({super.key, required this.vault, this.onEncrypted});
 
   final LocalVault vault;
-  final Future<void> Function(TvlManifest)? onEncrypted;
+  final RecordCatalogArchive? onEncrypted;
 
   @override
   State<MobileFileActions> createState() => _MobileFileActionsState();
@@ -36,13 +41,14 @@ class _MobileFileActionsState extends State<MobileFileActions> {
   @override
   void dispose() {
     final pending = _pending;
-    if (!_busy && pending != null) unawaited(_delete(pending.artifacts));
+    if (!_busy && pending != null) unawaited(_deletePending(pending));
     super.dispose();
   }
 
   Future<void> _prepare(bool restore) => _run(() async {
     final onEncrypted = widget.onEncrypted;
     final leases = await _picker.pick(multiple: restore);
+    VaultOperationCredential? credential;
     try {
       if (!mounted || leases.isEmpty) return;
       final manifests = leases.where(
@@ -52,33 +58,56 @@ class _MobileFileActionsState extends State<MobileFileActions> {
         setState(() => _notice = 'Wähle ein TVL-Manifest und seine Fragmente.');
         return;
       }
-      final password = await showLocalVaultPassword(context);
-      if (!mounted || password == null) return;
+      credential = await showVaultOperationCredential(context, widget.vault);
+      if (!mounted || credential == null) return;
       final jobs = ProviderArchiveJobs(widget.vault);
       final result = restore
           ? await jobs.restore(
-              password: password,
+              credential: credential,
               manifest: manifests.single,
               fragments: leases
                   .where((file) => file != manifests.single)
                   .toList(),
             )
           : await jobs.encrypt(
-              password: password,
+              credential: credential,
               source: leases.single,
               fragmentBytes: TvlArchive.defaultFragmentBytes,
             );
+      final thumbnail = !restore && onEncrypted != null && mounted
+          ? await buildGalleryThumbnail(result.manifest, (bytes) async {
+              final source = leases.single;
+              await source.rewind();
+              var offset = 0;
+              while (offset < bytes.length) {
+                final chunk = await source.read(
+                  min(TvlRecords.maxPlaintextBytes, bytes.length - offset),
+                );
+                if (chunk.isEmpty) break;
+                bytes.setRange(offset, offset + chunk.length, chunk);
+                offset += chunk.length;
+                chunk.fillRange(0, chunk.length, 0);
+              }
+              return offset;
+            })
+          : null;
       if (!mounted) {
+        thumbnail?.fillRange(0, thumbnail.length, 0);
         await _delete(result);
         return;
       }
       setState(() {
-        _pending = (artifacts: result, record: restore ? null : onEncrypted);
+        _pending = (
+          artifacts: result,
+          record: restore ? null : onEncrypted,
+          thumbnail: thumbnail,
+        );
         _notice = restore
             ? 'Datei verifiziert. Wähle einen Zielordner für den Export.'
             : 'TVL-Dokumente vorbereitet. Wähle einen Zielordner für den Export.';
       });
     } finally {
+      credential?.dispose();
       for (final lease in leases) {
         try {
           await lease.close();
@@ -107,7 +136,10 @@ class _MobileFileActionsState extends State<MobileFileActions> {
         });
       }
       try {
-        await pending.record?.call(pending.artifacts.manifest);
+        await pending.record?.call(
+          pending.artifacts.manifest,
+          pending.thumbnail,
+        );
       } on Object {
         if (mounted) {
           setState(
@@ -117,12 +149,12 @@ class _MobileFileActionsState extends State<MobileFileActions> {
         }
       }
     } finally {
-      if (exported || !mounted) await _delete(pending.artifacts);
+      if (exported || !mounted) await _deletePending(pending);
     }
   });
 
   Future<void> _discard(_PendingExport pending) => _run(() async {
-    await _delete(pending.artifacts);
+    await _deletePending(pending);
     if (mounted) setState(() => _pending = null);
   });
 
@@ -157,6 +189,12 @@ class _MobileFileActionsState extends State<MobileFileActions> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  static Future<void> _deletePending(_PendingExport pending) async {
+    final thumbnail = pending.thumbnail;
+    thumbnail?.fillRange(0, thumbnail.length, 0);
+    await _delete(pending.artifacts);
   }
 
   static Future<void> _delete(ProviderArchiveArtifacts result) async {

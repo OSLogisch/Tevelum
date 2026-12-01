@@ -202,6 +202,11 @@ abstract interface class StorageTransport {
   });
 }
 
+/// Checks current rights and document identity before multi-message deletion.
+abstract interface class StorageDeletionPreflight {
+  Future<void> checkDeletionAllowed(StorageDocumentRef ref);
+}
+
 /// Resolves an already selected forum topic by its stable identifier.
 abstract interface class StorageTopicLookup {
   Future<StorageTopic> inspectTopic(StorageTopicRef ref);

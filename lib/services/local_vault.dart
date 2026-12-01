@@ -17,7 +17,9 @@ final class VaultSetup {
 /// Owns one password wrapper in application-private storage. The master key
 /// exists only in the worker that opens or creates it.
 final class LocalVault {
-  const LocalVault({this.directory = getApplicationSupportDirectory});
+  const LocalVault({this.directory = getApplicationSupportDirectory, this.id});
+
+  final String? id;
 
   final Future<Directory> Function() directory;
   static final _writing = <String>{};

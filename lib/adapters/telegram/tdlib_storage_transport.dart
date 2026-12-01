@@ -4,12 +4,17 @@ import 'dart:io';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/storage_transport.dart';
+import '../../services/vault_recovery_capsule.dart';
 import 'tdlib_client.dart';
 
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
 final class TdlibStorageTransport
-    implements StorageTransport, StorageTopicLookup, BoundedStorageDownloads {
+    implements
+        StorageTransport,
+        StorageTopicLookup,
+        BoundedStorageDownloads,
+        StorageDeletionPreflight {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -23,7 +28,7 @@ final class TdlibStorageTransport
   static final _clientDownloads =
       Expando<Map<StorageDocumentRef, _DownloadLease>>();
   static final _validName = RegExp(
-    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb])$',
+    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb]|\.tvk)$',
   );
 
   final TdlibClient _client;
@@ -807,6 +812,19 @@ final class TdlibStorageTransport
     required bool confirmed,
   }) => _mapped(() async {
     _permit(confirmed);
+    await _checkDeletionAllowed(ref);
+    await _request('deleteMessages', {
+      'chat_id': ref.topic.scope.chatId,
+      'message_ids': [ref.messageId],
+      'revoke': true,
+    }, expects: 'ok');
+  });
+
+  @override
+  Future<void> checkDeletionAllowed(StorageDocumentRef ref) =>
+      _mapped(() => _checkDeletionAllowed(ref));
+
+  Future<void> _checkDeletionAllowed(StorageDocumentRef ref) async {
     await _loadGroup(ref.topic.scope);
     await _loadDocument(ref, false);
     final properties = await _request('getMessageProperties', {
@@ -814,12 +832,7 @@ final class TdlibStorageTransport
       'message_id': ref.messageId,
     }, expects: 'messageProperties');
     _permit(properties['can_be_deleted_for_all_users'] == true);
-    await _request('deleteMessages', {
-      'chat_id': ref.topic.scope.chatId,
-      'message_ids': [ref.messageId],
-      'revoke': true,
-    }, expects: 'ok');
-  });
+  }
 
   @override
   Stream<StorageChange> changes(StorageScope scope) async* {
@@ -958,6 +971,17 @@ final class TdlibStorageTransport
         );
       }
       final name = file.uri.pathSegments.last;
+      if (VaultRecoveryCapsule.isFilename(name)) {
+        if (size != VaultRecoveryCapsule.byteLength) {
+          throw const StorageTransportException(
+            StorageTransportProblem.invalidDocument,
+          );
+        }
+        VaultRecoveryCapsule.decode(
+          await input.read(VaultRecoveryCapsule.byteLength),
+        );
+        return (name: name, size: size);
+      }
       final header = TvlHeader.decode(await input.read(TvlHeader.length));
       if (header.fileName != name) {
         throw const StorageTransportException(

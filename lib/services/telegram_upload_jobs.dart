@@ -14,6 +14,7 @@ import 'local_archive_inputs.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
 import 'transfer_activity.dart';
+import 'vault_operation_credential.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
 
@@ -25,7 +26,7 @@ typedef _Progress = ({int confirmed, int total});
 typedef _WorkerInput = ({
   SendPort events,
   String root,
-  String password,
+  Object credential,
   Uint8List wrapper,
   StorageTopicRef topic,
   String? fileId,
@@ -54,13 +55,15 @@ final class TelegramUploadJobs {
   }
 
   Future<TelegramUploadResult> start({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required String source,
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
   }) async => (await _run(
     password: password,
+    credential: credential,
     topic: topic,
     source: source,
     fragmentBytes: effectiveFragmentBytes,
@@ -68,13 +71,15 @@ final class TelegramUploadJobs {
   ))!;
 
   Future<TelegramUploadResult> startDocument({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required DocumentSource document,
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
   }) async => (await _run(
     password: password,
+    credential: credential,
     topic: topic,
     document: document,
     fragmentBytes: effectiveFragmentBytes,
@@ -82,30 +87,35 @@ final class TelegramUploadJobs {
   ))!;
 
   Future<TelegramUploadResult> resume({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     required String fileId,
     DocumentSource? document,
   }) async => (await _run(
     password: password,
+    credential: credential,
     topic: topic,
     fileId: fileId,
     document: document,
   ))!;
 
   Future<TelegramUploadResult?> resumePending({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     DocumentSource? document,
   }) => _run(
     password: password,
+    credential: credential,
     topic: topic,
     resumePending: true,
     document: document,
   );
 
   Future<TelegramUploadResult?> _run({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     String? source,
     DocumentSource? document,
@@ -139,7 +149,7 @@ final class TelegramUploadJobs {
       final _WorkerInput input = (
         events: events.sendPort,
         root: directory.path,
-        password: password,
+        credential: VaultOperationCredential.workerInput(password, credential),
         wrapper: await _vault.readWrapper(),
         topic: topic,
         fileId: fileId,
@@ -260,7 +270,11 @@ final class TelegramUploadJobs {
     final sodium = await LocalVault.openSodium();
     final library = LocalVault.sodiumLibrary();
     final zstd = LocalVault.zstdLibrary();
-    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    final master = VaultOperationCredential.unwrap(
+      sodium,
+      input.wrapper,
+      input.credential,
+    );
     try {
       final workspace = LocalArchiveInputs.hex(
         Uint8List.fromList(

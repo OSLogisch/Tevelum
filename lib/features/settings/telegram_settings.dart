@@ -41,7 +41,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   Future<void> _refreshProfile() async {
     try {
       final autoOpen = await widget.workspace?.autoOpen();
-      final group = await widget.workspace?.readGroup();
+      final group = await widget.workspace?.readGroup(
+        vaultId: widget.vault?.id,
+      );
       if (mounted) {
         setState(() {
           _configured = autoOpen != null;
@@ -118,7 +120,11 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     );
     if (scope != null && mounted) {
       await _run(
-        () => workspace.selectGroup(scope, authorization: authorization),
+        () => workspace.selectGroup(
+          scope,
+          authorization: authorization,
+          vaultId: widget.vault?.id,
+        ),
       );
     }
   }

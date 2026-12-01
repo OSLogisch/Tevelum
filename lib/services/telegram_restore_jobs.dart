@@ -11,7 +11,7 @@ import '../adapters/platform/native_telegram_storage.dart';
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/remote_catalog.dart';
 import 'local_archive_inputs.dart';
-import 'local_catalog.dart';
+import 'catalog_installation.dart';
 import 'local_vault.dart';
 import 'provider_archive.dart';
 import 'remote_manifest_index.dart';
@@ -20,6 +20,9 @@ import 'telegram_manifest_mutations.dart';
 import 'telegram_restore.dart';
 import 'telegram_restore_export_stage.dart';
 import 'transfer_activity.dart';
+import 'vault_operation_credential.dart';
+
+export 'telegram_restore.dart' show TelegramRestorePaused;
 
 enum _Operation {
   inspect,
@@ -30,9 +33,14 @@ enum _Operation {
   checkCacheWrite,
   replaceManifest,
   deleteManifest,
+  preflightDeletion,
 }
 
-typedef _ManifestMutation = ({RemoteManifestRevision revision, String? name});
+typedef _ManifestMutation = ({
+  RemoteManifestRevision revision,
+  String? name,
+  bool archive,
+});
 typedef _RestoreProgress = ({int verified, int total});
 typedef TelegramCatalogRebuildStep = ({bool completed, int scannedPages});
 
@@ -54,7 +62,7 @@ typedef _WorkerInput = ({
   String rootPath,
   String? exportPath,
   Uint8List wrapper,
-  String password,
+  Object credential,
   StorageDocumentRef? manifest,
   bool deepScan,
   _ManifestMutation? mutation,
@@ -114,37 +122,47 @@ final class TelegramRestoreJobs {
   ///
   /// After success, the caller owns the returned private staging directory.
   Future<VerifiedTelegramRestore> restore({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageDocumentRef manifestRef,
     bool deepScan = false,
     bool Function()? isCancelled,
+    bool Function()? isPauseRequested,
+    int? resumeTransferId,
   }) => _run(
     password: password,
+    credential: credential,
     topic: manifestRef.topic,
     manifestRef: manifestRef,
     deepScan: deepScan,
     isCancelled: isCancelled,
+    isPauseRequested: isPauseRequested,
+    resumeTransferId: resumeTransferId,
   );
 
   Future<StoragePage<RemoteManifestFile, int>> inspectPage({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     int? cursor,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
+    credential: credential,
     topic: topic,
     pageCursor: cursor,
     isCancelled: isCancelled,
   );
 
   Future<StoragePage<CachedRemoteManifest, RemoteCatalogCursor>> cachedPage({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     RemoteCatalogCursor? after,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
+    credential: credential,
     topic: topic,
     readCache: true,
     cacheCursor: after,
@@ -153,11 +171,13 @@ final class TelegramRestoreJobs {
 
   /// Checks one cached reference directly against its current Telegram message.
   Future<RemoteManifestFile> recheckCachedManifest({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required CachedRemoteManifest cached,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
+    credential: credential,
     topic: cached.ref.topic,
     recheck: cached,
     isCancelled: isCancelled,
@@ -165,12 +185,14 @@ final class TelegramRestoreJobs {
 
   /// Rebuilds a bounded batch without clearing previously authenticated data.
   Future<TelegramCatalogRebuildStep> rebuildCatalog({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     bool restart = false,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
+    credential: credential,
     topic: topic,
     restartRebuild: restart,
     isCancelled: isCancelled,
@@ -179,23 +201,26 @@ final class TelegramRestoreJobs {
   /// Renames the exact document represented by the selected authenticated row.
   /// Cancellation is accepted only before the owner isolate dispatches the edit.
   Future<RemoteManifestFile> renameManifest({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required RemoteManifestRevision revision,
     required String name,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
+    credential: credential,
     topic: revision.document.ref.topic,
-    mutation: (revision: revision, name: name),
+    mutation: (revision: revision, name: name, archive: false),
     isCancelled: isCancelled,
   );
 
   /// Deletes the selected verified manifest after explicit confirmation.
-  /// All referenced fragment messages are retained.
+  /// Pass [includeFragments] for complete deletion of pinned Telegram parts.
   Future<TelegramManifestDeletion> deleteManifest({
     required String password,
     required RemoteManifestRevision revision,
     required bool confirmed,
+    bool includeFragments = false,
     bool Function()? isCancelled,
   }) async {
     if (!confirmed) {
@@ -204,13 +229,14 @@ final class TelegramRestoreJobs {
     return _run(
       password: password,
       topic: revision.document.ref.topic,
-      mutation: (revision: revision, name: null),
+      mutation: (revision: revision, name: null, archive: includeFragments),
       isCancelled: isCancelled,
     );
   }
 
   Future<T> _run<T>({
-    required String password,
+    String? password,
+    VaultOperationCredential? credential,
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     bool deepScan = false,
@@ -221,6 +247,8 @@ final class TelegramRestoreJobs {
     bool readCache = false,
     RemoteCatalogCursor? cacheCursor,
     bool Function()? isCancelled,
+    bool Function()? isPauseRequested,
+    int? resumeTransferId,
   }) async {
     if (_running) {
       throw const TvlException(TvlErrorCode.conflict, 'Restore active');
@@ -230,7 +258,10 @@ final class TelegramRestoreJobs {
     final activity = TransferActivity.instance;
     final transfer = manifestRef == null
         ? null
-        : activity.begin(TransferKind.telegramRestore);
+        : activity.begin(
+            TransferKind.telegramRestore,
+            resumeId: resumeTransferId,
+          );
     final events = ReceivePort();
     final leases = <StorageDocumentRef>{};
     var mutationDispatched = false;
@@ -252,7 +283,7 @@ final class TelegramRestoreJobs {
         rootPath: root.path,
         exportPath: exportStage?.directory.path,
         wrapper: wrapper,
-        password: password,
+        credential: VaultOperationCredential.workerInput(password, credential),
         manifest: manifestRef,
         deepScan: deepScan,
         mutation: mutation,
@@ -281,6 +312,7 @@ final class TelegramRestoreJobs {
               topic,
               leases,
               cancelled,
+              isPauseRequested?.call() == true,
               mutation,
               () => mutationDispatched = true,
             );
@@ -334,6 +366,9 @@ final class TelegramRestoreJobs {
     } on TelegramRestoreCancelled {
       if (transfer != null) activity.report(transfer, TransferPhase.cancelled);
       rethrow;
+    } on TelegramRestorePaused {
+      if (transfer != null) activity.report(transfer, TransferPhase.paused);
+      throw TelegramRestorePaused(transferId: transfer);
     } catch (error) {
       if (transfer != null) {
         final phase = switch (error) {
@@ -371,12 +406,14 @@ final class TelegramRestoreJobs {
     StorageTopicRef boundTopic,
     Set<StorageDocumentRef> leases,
     bool Function() isCancelled,
+    bool pauseRequested,
     _ManifestMutation? mutation,
     void Function() startMutation,
   ) async {
     try {
       if (request.operation != _Operation.release) {
         _checkCancellation(isCancelled);
+        if (pauseRequested) throw const TelegramRestorePaused();
       }
       final ref = request.ref;
       if ((ref != null && (ref.topic != boundTopic || ref.messageId <= 0)) ||
@@ -443,21 +480,32 @@ final class TelegramRestoreJobs {
           startMutation();
           result = await _storage.replaceManifest(ref!, staged);
         case _Operation.deleteManifest:
+        case _Operation.preflightDeletion:
           if (mutation == null ||
               mutation.name != null ||
-              ref != mutation.revision.document.ref) {
+              ref == null ||
+              (!mutation.archive && ref != mutation.revision.document.ref)) {
             throw const StorageTransportException(
               StorageTransportProblem.outOfScope,
             );
           }
-          startMutation();
-          await _storage.deleteDocument(ref!, confirmed: true);
+          final storage = _storage;
+          if (request.operation == _Operation.deleteManifest) {
+            startMutation();
+            await storage.deleteDocument(ref, confirmed: true);
+          } else if (storage is StorageDeletionPreflight) {
+            await (storage as StorageDeletionPreflight).checkDeletionAllowed(
+              ref,
+            );
+          }
           result = null;
       }
       request.reply.send(result);
     } on StorageTransportException catch (error) {
       request.reply.send(error);
     } on TelegramRestoreCancelled catch (error) {
+      request.reply.send(error);
+    } on TelegramRestorePaused catch (error) {
       request.reply.send(error);
     } on TvlException catch (error) {
       request.reply.send(error);
@@ -469,9 +517,11 @@ final class TelegramRestoreJobs {
   static Future<void> _execute(_WorkerInput input) async {
     try {
       final sodium = await LocalVault.openSodium();
-      final master = TvlVaultCrypto(
+      final master = VaultOperationCredential.unwrap(
         sodium,
-      ).unwrap(input.wrapper, input.password);
+        input.wrapper,
+        input.credential,
+      );
       final wire = _RestoreWire(input.events);
       final Object result;
       try {
@@ -567,7 +617,7 @@ final class TelegramRestoreJobs {
             result = page;
           } else {
             final root = Directory(input.rootPath);
-            final installation = await LocalCatalog.installationId(
+            final installation = await catalogInstallationId(
               root,
               sodium.randombytes.buf(16),
             );
@@ -621,6 +671,8 @@ final class TelegramRestoreJobs {
     } on ProviderSpaceException catch (error) {
       Isolate.exit(input.events, error);
     } on TelegramRestoreCancelled catch (error) {
+      Isolate.exit(input.events, error);
+    } on TelegramRestorePaused catch (error) {
       Isolate.exit(input.events, error);
     } on Object {
       Isolate.exit(input.events, _workerFailure);
@@ -733,7 +785,10 @@ final class TelegramRestoreJobs {
             current.fingerprint,
           ),
         ]);
-        final deletion = await service.deleteManifest(
+        final delete = mutation.archive
+            ? service.deleteArchive
+            : service.deleteManifest;
+        final deletion = await delete(
           current,
           confirmed: true,
           masterKey: master,
@@ -767,7 +822,7 @@ final class TelegramRestoreJobs {
     SecureKey master,
   ) async {
     final root = Directory(input.rootPath);
-    final installationId = await LocalCatalog.installationId(
+    final installationId = await catalogInstallationId(
       root,
       sodium.randombytes.buf(16),
     );
@@ -800,7 +855,11 @@ final class TelegramRestoreJobs {
   );
 }
 
-final class _RestoreWire implements StorageTransport, BoundedStorageDownloads {
+final class _RestoreWire
+    implements
+        StorageTransport,
+        BoundedStorageDownloads,
+        StorageDeletionPreflight {
   const _RestoreWire(this._events);
 
   final SendPort _events;
@@ -905,6 +964,10 @@ final class _RestoreWire implements StorageTransport, BoundedStorageDownloads {
       throw TelegramManifestEditNotDispatched(error);
     }
   }
+
+  @override
+  Future<void> checkDeletionAllowed(StorageDocumentRef ref) =>
+      _call<void>(_Operation.preflightDeletion, ref: ref);
 
   @override
   Future<void> deleteDocument(

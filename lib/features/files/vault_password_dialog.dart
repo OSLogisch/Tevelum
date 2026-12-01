@@ -2,14 +2,18 @@ import 'package:flutter/material.dart';
 
 import 'vault_secret_field.dart';
 
-Future<String?> showLocalVaultPassword(BuildContext context) =>
-    showDialog<String>(
-      context: context,
-      builder: (_) => const _PasswordDialog(),
-    );
+Future<String?> showLocalVaultPassword(
+  BuildContext context, {
+  String title = 'Tresor entsperren',
+}) => showDialog<String>(
+  context: context,
+  builder: (_) => _PasswordDialog(title),
+);
 
 class _PasswordDialog extends StatefulWidget {
-  const _PasswordDialog();
+  const _PasswordDialog(this.title);
+
+  final String title;
 
   @override
   State<_PasswordDialog> createState() => _PasswordDialogState();
@@ -26,7 +30,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Tresor entsperren'),
+    title: Text(widget.title),
     scrollable: true,
     content: VaultSecretField(
       controller: _password,

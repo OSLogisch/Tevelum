@@ -14,6 +14,7 @@ BackupSnapshot _snapshot(
   List<int> parents = const [],
   List<BackupFolder> folders = const [],
   List<BackupTopic> topics = const [],
+  List<BackupTrashEntry> trash = const [],
   String chat = _chat,
 }) => BackupSnapshot(
   id: _id(number),
@@ -25,6 +26,7 @@ BackupSnapshot _snapshot(
   parents: parents.map(_id).toList(),
   folders: folders,
   topics: topics,
+  trash: trash,
 );
 
 BackupFolder _folder(int value, [int? parent]) => BackupFolder(
@@ -55,6 +57,38 @@ BackupGraph _graph(List<BackupSnapshot> snapshots) =>
     BackupGraph(snapshots, vault: _id(100), chat: _chat);
 
 void main() {
+  test('round-trips trash fields and merges revisions', () {
+    BackupTrashEntry entry(int revision, bool trashed, int operation) =>
+        BackupTrashEntry(
+          fileId: _id(9),
+          originalFolder: _id(8),
+          deletedAt: DateTime.utc(2026, 12, 1),
+          revision: revision,
+          operationId: _id(operation),
+          trashed: trashed,
+        );
+    final deletion = entry(1, true, 1);
+    final restore = entry(2, false, 3);
+    final concurrentDelete = entry(2, true, 2);
+    final encoded = _snapshot(1, trash: [deletion]).encode();
+    final decoded = _decode(encoded);
+    expect(decoded.trash.single.toJson(), deletion.toJson());
+    expect(decoded.encode(), encoded);
+    expect(BackupTrashEntry.merge([restore, deletion]).single, same(restore));
+    expect(
+      BackupTrashEntry.merge([restore, concurrentDelete]).single,
+      same(concurrentDelete),
+    );
+    expect(
+      BackupTrashEntry.merge([concurrentDelete, restore]).single,
+      same(concurrentDelete),
+    );
+    expect(
+      () => _snapshot(1, trash: [deletion, restore]),
+      _error(TvlErrorCode.invalidFormat),
+    );
+  });
+
   test(
     'round-trips independent snapshot and preserves orphan topic reference',
     () {

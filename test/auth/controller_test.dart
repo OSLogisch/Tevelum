@@ -507,6 +507,82 @@ void main() {
     variant: const TargetPlatformVariant({TargetPlatform.iOS}),
   );
 
+  test(
+    'keeps separate Telegram storage and backup bindings per vault',
+    () async {
+      const vaultId = '012345678901234567890123456789';
+      final wire = _Wire();
+      final workspace = TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () => TdlibClient(() => wire),
+      )..additionalVaultIds = () async => [vaultId];
+      addTearDown(workspace.auth.dispose);
+      await workspace.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: false,
+      );
+      final ready = workspace.auth.states.firstWhere(
+        (state) => state.onlineReady,
+      );
+      wire.connection('Ready');
+      wire.replies['getMe'] = {'@type': 'user', 'id': 42};
+      wire.auth('Ready');
+      await ready.timeout(const Duration(seconds: 2));
+      final authorization = workspace.auth.readyAuthorization!;
+
+      Future<void> select(int chat, {String? vault}) {
+        wire.replies['getChat'] = {
+          '@type': 'chat',
+          'id': chat,
+          'title': 'Storage group',
+          'message_auto_delete_time': 0,
+          'type': {
+            '@type': 'chatTypeSupergroup',
+            'supergroup_id': -chat,
+            'is_channel': false,
+          },
+        };
+        wire.replies['getSupergroup'] = {
+          '@type': 'supergroup',
+          'id': -chat,
+          'is_channel': false,
+          'is_forum': true,
+          'is_direct_messages_group': false,
+          'has_location': false,
+          'status': {'@type': 'chatMemberStatusCreator', 'is_member': true},
+        };
+        wire.replies['getSupergroupFullInfo'] = {'@type': 'supergroupFullInfo'};
+        return workspace.selectGroup(
+          (accountId: 42, chatId: chat),
+          authorization: authorization,
+          vaultId: vault,
+        );
+      }
+
+      await select(-12);
+      await expectLater(
+        select(-12, vault: vaultId),
+        throwsA(isA<StorageTransportException>()),
+      );
+      await select(-13, vault: vaultId);
+      const first = (scope: (accountId: 42, chatId: -12), topicId: 7);
+      const second = (scope: (accountId: 42, chatId: -13), topicId: 8);
+      await workspace.bindBackupTopic(first);
+      await workspace.bindBackupTopic(second, vaultId: vaultId);
+      expect(await workspace.readGroup(), first.scope);
+      expect(await workspace.readGroup(vaultId: vaultId), second.scope);
+      expect(await workspace.readBackupTopic(), first);
+      expect(await workspace.readBackupTopic(vaultId: vaultId), second);
+      await workspace.forgetBackupTopic(second, vaultId: vaultId);
+      expect(await workspace.readBackupTopic(vaultId: vaultId), isNull);
+      expect(await workspace.readBackupTopic(), first);
+      expect(workspace.auth.readyAuthorization, same(authorization));
+    },
+  );
+
   testWidgets('group views close access after their authorization changes', (
     tester,
   ) async {

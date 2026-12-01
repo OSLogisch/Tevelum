@@ -65,6 +65,13 @@ void main() {
       expect(await picker.export(['/tmp/staged.tvlm']), isFalse);
       expect(calls.last.method, 'exportFiles');
       expect(calls.last.arguments['paths'], ['/tmp/staged.tvlm']);
+      expect(calls.last.arguments.containsKey('restoredBatch'), isFalse);
+      const batch = [
+        '/tmp/tvl-stage-telegram-a/test.bin',
+        '/tmp/tvl-stage-telegram-b/test.bin',
+      ];
+      expect(await picker.export(batch, restoredBatch: true), isFalse);
+      expect(calls.last.arguments, {'paths': batch, 'restoredBatch': true});
     },
   );
 }

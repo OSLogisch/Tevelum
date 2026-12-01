@@ -10,14 +10,16 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/platform/windows_archive_files.dart';
 import '../../services/local_archive_jobs.dart';
 import '../../services/local_vault.dart';
+import '../../services/vault_operation_credential.dart';
+import 'gallery_thumbnail.dart';
 import 'mobile_file_actions.dart';
-import 'vault_password_dialog.dart';
+import 'vault_operation_dialog.dart';
 
 class LocalFileActions extends StatefulWidget {
   const LocalFileActions({super.key, required this.vault, this.onEncrypted});
 
   final LocalVault vault;
-  final Future<void> Function(TvlManifest)? onEncrypted;
+  final RecordCatalogArchive? onEncrypted;
 
   @override
   State<LocalFileActions> createState() => _LocalFileActionsState();
@@ -132,6 +134,7 @@ class _LocalFileActionsState extends State<LocalFileActions> {
   }) async {
     if (_working) return;
     final onEncrypted = widget.onEncrypted;
+    VaultOperationCredential? credential;
     setState(() {
       _status = null;
       _working = true;
@@ -163,13 +166,13 @@ class _LocalFileActionsState extends State<LocalFileActions> {
         confirmButtonText: 'Ziel auswählen',
       );
       if (destination == null || !mounted) return;
-      final password = await showLocalVaultPassword(context);
-      if (password == null || !mounted) return;
+      credential = await showVaultOperationCredential(context, widget.vault);
+      if (credential == null || !mounted) return;
       final wrapper = await widget.vault.readWrapper();
       if (restore) {
         final manifest = manifests.single;
         await _jobs.recover(
-          password: password,
+          credential: credential,
           wrapper: wrapper,
           manifest: manifest.path,
           fragments: sources
@@ -180,13 +183,19 @@ class _LocalFileActionsState extends State<LocalFileActions> {
         );
       } else {
         final manifest = await _jobs.encrypt(
-          password: password,
+          credential: credential,
           wrapper: wrapper,
           source: sources.single.path,
           destination: destination,
         );
+        final thumbnail = onEncrypted == null
+            ? null
+            : await galleryThumbnailFromFile(
+                manifest,
+                File(sources.single.path),
+              );
         try {
-          await onEncrypted?.call(manifest);
+          await onEncrypted?.call(manifest, thumbnail);
         } on Object {
           if (mounted) {
             setState(
@@ -195,6 +204,8 @@ class _LocalFileActionsState extends State<LocalFileActions> {
             );
           }
           return;
+        } finally {
+          thumbnail?.fillRange(0, thumbnail.length, 0);
         }
       }
       if (mounted) {
@@ -223,6 +234,7 @@ class _LocalFileActionsState extends State<LocalFileActions> {
       if (mounted)
         setState(() => _status = 'Die Dateioperation ist fehlgeschlagen.');
     } finally {
+      credential?.dispose();
       if (mounted) setState(() => _working = false);
     }
   }

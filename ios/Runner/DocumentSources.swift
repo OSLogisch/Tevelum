@@ -1,5 +1,6 @@
 import Darwin
 import Flutter
+import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -20,9 +21,22 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     case "pickSources":
       let multiple = arguments["multiple"] as? Bool ?? false
       DispatchQueue.main.async { self.pick(multiple: multiple, result: result) }
+    case "photoPickerAvailable":
+      if #available(iOS 14.0, *) { result(true) } else { result(false) }
+    case "pickPhoto":
+      DispatchQueue.main.async {
+        if #available(iOS 14.0, *) {
+          self.pickPhoto(result: result)
+        } else {
+          result(FlutterError(code: "unavailable", message: nil, details: nil))
+        }
+      }
     case "exportFiles":
       let paths = arguments["paths"] as? [String] ?? []
-      DispatchQueue.main.async { self.export(paths: paths, result: result) }
+      let restoredBatch = arguments["restoredBatch"] as? Bool == true
+      DispatchQueue.main.async {
+        self.export(paths: paths, restoredBatch: restoredBatch, result: result)
+      }
     case "cacheAvailableBytes":
       dispatch(result) {
         let cache = try FileManager.default.url(
@@ -69,14 +83,77 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     present(picker, request: request)
   }
 
-  private func export(paths: [String], result: @escaping FlutterResult) {
+  @available(iOS 14.0, *)
+  private func pickPhoto(result: @escaping FlutterResult) {
+    guard let request = beginPicker(result) else { return }
+    guard let presenter = foregroundPresenter() else {
+      finish(request, value: FlutterError(code: "unavailable", message: nil, details: nil))
+      return
+    }
+    var configuration = PHPickerConfiguration()
+    configuration.filter = .images
+    configuration.selectionLimit = 1
+    configuration.preferredAssetRepresentationMode = .current
+    let picker = PHPickerViewController(configuration: configuration)
+    request.controller = picker
+    picker.delegate = self
+    presenter.present(picker, animated: true)
+  }
+
+  @available(iOS 14.0, *)
+  fileprivate func finishPhotoSelection(
+    _ picker: PHPickerViewController, results: [PHPickerResult]
+  ) {
+    guard let request = pickerRequest, request.controller === picker else { return }
+    picker.dismiss(animated: true) {
+      guard let provider = results.first?.itemProvider else {
+        self.finish(request, value: [String]())
+        return
+      }
+      guard let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) })
+        .first(where: { $0.conforms(to: .image) })
+      else {
+        self.finish(request, value: self.ioFailure())
+        return
+      }
+      let suggestedName = provider.suggestedName
+      provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+        // The URL is only valid during the callback. An open descriptor
+        // keeps the selected representation readable without copying it.
+        let leased = Result {
+          guard error == nil, let url else { throw DocumentSourceFailure.ioFailure }
+          let proposed = (suggestedName ?? "Foto") as NSString
+          let component = proposed.lastPathComponent
+          let base = component.isEmpty ? "Foto" : component
+          let fileExtension = type.preferredFilenameExtension
+            ?? (url.pathExtension.isEmpty ? "image" : url.pathExtension)
+          let fileName = (base as NSString).pathExtension.isEmpty
+            ? "\(base).\(fileExtension)" : base
+          return try DocumentReadLease(photoURL: url, name: fileName)
+        }
+        self.dispatch({ self.finish(request, value: $0) }) {
+          guard self.sources.count < Self.maxSources else {
+            throw DocumentSourceFailure.limitExceeded
+          }
+          let lease = try leased.get()
+          let token = UUID().uuidString
+          self.sources[token] = lease
+          return [["token": token, "name": lease.name, "size": lease.size] as [String: Any]]
+        }
+      }
+    }
+  }
+
+  private func export(
+    paths: [String], restoredBatch: Bool, result: @escaping FlutterResult
+  ) {
     guard !paths.isEmpty, paths.count <= Self.maxSources else {
       result(FlutterError(code: "limitExceeded", message: nil, details: nil))
       return
     }
     guard let request = beginPicker(result, exportCount: paths.count) else { return }
     worker.async {
-      let staged = Result { try Self.exportURLs(paths) }
+      let staged = Result { try Self.exportURLs(paths, restoredBatch: restoredBatch) }
       DispatchQueue.main.async {
         switch staged {
         case .failure:
@@ -122,8 +199,8 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   }
 
   /// Rebuild paths from the allowed private roots. Every file must be a
-  /// regular file directly inside the same TVL stage.
-  private static func exportURLs(_ paths: [String]) throws -> [URL] {
+  /// regular file directly inside a permitted TVL stage.
+  private static func exportURLs(_ paths: [String], restoredBatch: Bool) throws -> [URL] {
     let manager = FileManager.default
     let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask).first
     let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -144,14 +221,19 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
       let stage = String(parts[parts.count - 2])
       let parentPath = parts.dropLast(2).joined(separator: "/")
       guard let root = roots.first(where: { parentPath == $0.path || parentPath == $0.url.path }),
-            stage.hasPrefix("tvl-stage-"), stage.count > "tvl-stage-".count,
-            seen.insert(file).inserted
+            stage.hasPrefix(restoredBatch ? "tvl-stage-telegram-" : "tvl-stage-"),
+            stage.count > "tvl-stage-".count
       else { throw DocumentSourceFailure.ioFailure }
 
       let stageURL = root.url.appendingPathComponent(stage, isDirectory: true)
-      if let openedStage {
-        guard stageURL == openedStage else { throw DocumentSourceFailure.ioFailure }
-      } else {
+      let identity = restoredBatch ? stageURL.appendingPathComponent(file).path : file
+      guard seen.insert(identity).inserted else { throw DocumentSourceFailure.ioFailure }
+      if stageURL != openedStage {
+        guard openedStage == nil || restoredBatch else { throw DocumentSourceFailure.ioFailure }
+        if stageFD >= 0 {
+          Darwin.close(stageFD)
+          stageFD = -1
+        }
         stageFD = try root.openStage(stage)
         openedStage = stageURL
       }
@@ -272,10 +354,17 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   }
 }
 
+@available(iOS 14.0, *)
+extension DocumentSources: PHPickerViewControllerDelegate {
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    finishPhotoSelection(picker, results: results)
+  }
+}
+
 private final class DocumentPickerRequest {
   let result: FlutterResult
   let exportCount: Int?
-  weak var controller: UIDocumentPickerViewController?
+  weak var controller: UIViewController?
 
   init(result: @escaping FlutterResult, exportCount: Int?) {
     self.result = result
@@ -291,7 +380,8 @@ private final class DocumentReadLease {
   let name: String
   var size: Int64 { identity.size }
 
-  private let url: URL
+  private let url: URL?
+  private let retainedFile: FileHandle?
   private let identity: DocumentFileIdentity
   private var offset: Int64 = 0
 
@@ -301,7 +391,22 @@ private final class DocumentReadLease {
     }
     self.identity = try Self.withCoordinatedFile(url) { _, identity in identity }
     self.url = url
+    self.retainedFile = nil
     self.name = url.lastPathComponent
+  }
+
+  init(photoURL: URL, name: String) throws {
+    guard photoURL.isFileURL, !name.isEmpty else { throw DocumentSourceFailure.ioFailure }
+    let fd = photoURL.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return Int32(-1) }
+      return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+    }
+    guard fd >= 0 else { throw DocumentSourceFailure.ioFailure }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    self.identity = try DocumentFileIdentity(fd: fd)
+    self.retainedFile = handle
+    self.url = nil
+    self.name = name
   }
 
   func rewind() {
@@ -309,8 +414,8 @@ private final class DocumentReadLease {
   }
 
   func read(maxBytes: Int) throws -> Data {
-    let data = try Self.withCoordinatedFile(url) { fd, current in
-      guard current == self.identity else { throw DocumentSourceFailure.ioFailure }
+    let data = try withFile { fd, current in
+      guard self.matches(current) else { throw DocumentSourceFailure.ioFailure }
       let count = Int(min(Int64(maxBytes), self.size - self.offset))
       guard count > 0 else { return Data() }
       var data = Data(count: count)
@@ -326,13 +431,30 @@ private final class DocumentReadLease {
           completed += read
         }
       }
-      guard try DocumentFileIdentity(fd: fd) == self.identity else {
+      guard try self.matches(DocumentFileIdentity(fd: fd)) else {
         throw DocumentSourceFailure.ioFailure
       }
       return data
     }
     offset += Int64(data.count)
     return data
+  }
+
+  private func matches(_ current: DocumentFileIdentity) -> Bool {
+    if retainedFile == nil { return current == identity }
+    // Removing the provider's temporary directory entry updates ctime even
+    // though the held descriptor still refers to the same content.
+    return current.device == identity.device && current.inode == identity.inode
+      && current.size == identity.size && current.modifiedSeconds == identity.modifiedSeconds
+      && current.modifiedNanos == identity.modifiedNanos
+  }
+
+  private func withFile<T>(
+    _ operation: @escaping (Int32, DocumentFileIdentity) throws -> T
+  ) throws -> T {
+    if let url { return try Self.withCoordinatedFile(url, operation: operation) }
+    guard let fd = retainedFile?.fileDescriptor else { throw DocumentSourceFailure.ioFailure }
+    return try operation(fd, DocumentFileIdentity(fd: fd))
   }
 
   private static func withCoordinatedFile<T>(

@@ -17,7 +17,7 @@ final class TelegramRestoreExportStage {
 
   static Future<TelegramRestoreExportStage> create(Directory cache) async {
     final root = Directory(await cache.resolveSymbolicLinks());
-    await _reclaim(root);
+    await clearAbandoned(root);
     final directory = await root.createTemp('$_prefix$pid-');
     final marker = File('${directory.path}$_suffix');
     RandomAccessFile? lock;
@@ -56,7 +56,10 @@ final class TelegramRestoreExportStage {
     }
   }
 
-  static Future<void> _reclaim(Directory root) async {
+  static Future<void> clearAbandoned(
+    Directory root, {
+    int? limit = _scanLimit,
+  }) async {
     var inspected = 0;
     try {
       await for (final entry in root.list(followLinks: false)) {
@@ -67,7 +70,7 @@ final class TelegramRestoreExportStage {
         // marker this process might own, even from a different isolate.
         if (int.tryParse(match[1]!) == pid) continue;
         await _reclaimStage(entry);
-        if (++inspected == _scanLimit) break;
+        if (limit != null && ++inspected == limit) break;
       }
     } on FileSystemException {
       // Cleanup is opportunistic, including after a device is unlocked.

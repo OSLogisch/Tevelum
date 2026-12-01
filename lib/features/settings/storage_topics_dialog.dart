@@ -89,7 +89,9 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
 
   Future<void> _reset() async {
     final group = await widget.storage.inspectGroup(widget.group);
-    final backup = await widget.workspace.readBackupTopic();
+    final backup = await widget.workspace.readBackupTopic(
+      vaultId: widget.vault?.id,
+    );
     if (!mounted) return;
     setState(() {
       _group = group;
@@ -187,7 +189,9 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
 
   Future<void> _openTopic(StorageTopic topic) async {
     try {
-      final backup = await widget.workspace.readBackupTopic();
+      final backup = await widget.workspace.readBackupTopic(
+        vaultId: widget.vault?.id,
+      );
       if (!mounted) return;
       await showTopicFiles(
         context,
@@ -199,10 +203,13 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
         connectivity: widget.workspace.connectivityFor(widget.storage),
         backupBound: backup == topic.ref,
         canBindBackup: backup == null && topic.name == '_backend',
-        bindBackup: widget.workspace.bindBackupTopic,
+        bindBackup: (ref) =>
+            widget.workspace.bindBackupTopic(ref, vaultId: widget.vault?.id),
       );
       if (!mounted) return;
-      final updated = await widget.workspace.readBackupTopic();
+      final updated = await widget.workspace.readBackupTopic(
+        vaultId: widget.vault?.id,
+      );
       if (mounted) setState(() => _backupTopic = updated);
     } on Object {
       if (mounted)
@@ -232,7 +239,8 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       vault,
       workspace: widget.workspace,
       alreadyBound: true,
-      bind: () => widget.workspace.bindBackupTopic(ref),
+      bind: () =>
+          widget.workspace.bindBackupTopic(ref, vaultId: widget.vault?.id),
     );
   });
 
@@ -286,7 +294,10 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       ),
     );
     if (chosen == null || !mounted) return;
-    await widget.workspace.bindBackupTopic(chosen.ref);
+    await widget.workspace.bindBackupTopic(
+      chosen.ref,
+      vaultId: widget.vault?.id,
+    );
     if (mounted) setState(() => _backupTopic = chosen.ref);
   });
 
@@ -296,12 +307,16 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       'Ein neues Thema namens „_backend“ wird in dieser Speichergruppe angelegt und für künftige Ordner-Backups verwendet.',
     );
     if (!confirmed || !mounted) return;
-    if (await widget.workspace.readBackupTopic() != null) {
+    if (await widget.workspace.readBackupTopic(vaultId: widget.vault?.id) !=
+        null) {
       await _reset();
       return;
     }
     final topic = await widget.storage.createTopic(widget.group, '_backend');
-    await widget.workspace.bindBackupTopic(topic.ref);
+    await widget.workspace.bindBackupTopic(
+      topic.ref,
+      vaultId: widget.vault?.id,
+    );
     await _reset();
   });
 
@@ -311,7 +326,7 @@ class _StorageTopicsState extends State<_StorageTopicsDialog> {
       'Dieses Gerät gibt die Verknüpfung zum bisherigen Backup-Thema frei. Danach kannst du ein vorhandenes Thema auswählen oder ein neues anlegen.',
     );
     if (!confirmed || !mounted) return;
-    await widget.workspace.forgetBackupTopic(ref);
+    await widget.workspace.forgetBackupTopic(ref, vaultId: widget.vault?.id);
     if (mounted) setState(() => _backupTopic = null);
   });
 

@@ -1,21 +1,58 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show HardwareKeyboard, KeyDownEvent, KeyEvent, LogicalKeyboardKey;
+    show
+        HapticFeedback,
+        HardwareKeyboard,
+        KeyDownEvent,
+        KeyEvent,
+        LogicalKeyboardKey;
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../adapters/platform/native_telegram_storage.dart';
 import '../../adapters/sqlite/catalog_repository.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
+import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import '../../services/vault_quick_access.dart';
 import 'change_vault_password_dialog.dart';
 import 'folder_destination_dialog.dart';
+import 'gallery_grid.dart';
+import 'gallery_thumbnail.dart';
+import 'file_visibility_dialog.dart';
 import 'local_file_actions.dart';
 import 'vault_password_dialog.dart';
 import 'virtual_topics.dart';
 
-enum _FolderAction { rename, move, delete }
+enum _FileAction { favorite, hide, trash }
+
+enum _FolderAction {
+  rename('Umbenennen', Icons.drive_file_rename_outline),
+  move('Verschieben', Icons.drive_file_move_outline),
+  iconChoice('Ordnersymbol ändern', Icons.folder_special_outlined),
+  gallery('Galerie', Icons.photo_library_outlined),
+  favorite('Favorit', Icons.star_outline),
+  delete('Löschen', Icons.delete_outline);
+
+  const _FolderAction(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+}
+
+extension on CatalogFolderIcon {
+  (String, IconData) get presentation => switch (this) {
+    CatalogFolderIcon.work => ('Arbeit', Icons.work_outline),
+    CatalogFolderIcon.travel => ('Reisen', Icons.flight_outlined),
+    CatalogFolderIcon.photos => ('Fotos', Icons.photo_library_outlined),
+    CatalogFolderIcon.music => ('Musik', Icons.library_music_outlined),
+    CatalogFolderIcon.archive => ('Archiv', Icons.archive_outlined),
+  };
+}
 
 enum _CatalogSort {
   catalog('Katalogreihenfolge'),
@@ -64,6 +101,8 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   final _rows = <CatalogItem>[];
+  final _selectedFiles = <String>{};
+  bool _selectingFiles = false;
   Timer? _searchDebounce;
   var _searchPending = false;
   var _busy = false;
@@ -74,13 +113,79 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   var _visibleRows = _pageSize;
   (String, String?)? _loadedScope;
   String? _problem;
+  var _quickAccessEnabled = false;
+  StorageScope? _trashScope;
+  Timer? _trashSyncTimer;
+  bool _syncingTrash = false;
+  bool _trashSyncPending = false;
+  int _trashBindingGeneration = 0;
+  StorageTopicRef? _watchedBackup;
+  StreamSubscription<({bool online, int? account})>? _trashConnection;
+  StreamSubscription<String?>? _trashBindings;
+  StreamSubscription<StorageChange>? _trashDocuments;
+
+  VaultQuickAccess get _quickAccess => VaultQuickAccess(widget.vault);
 
   String? get _parent => _folders.lastOrNull?.id;
   (String, String?) get _scope => (_search.text.trim(), _parent);
 
   @override
+  void initState() {
+    super.initState();
+    if (Platform.isIOS) unawaited(_readQuickAccess());
+    if (widget.telegram case final workspace?) {
+      _trashConnection = workspace.auth.states
+          .map((state) => (online: state.onlineReady, account: state.accountId))
+          .distinct()
+          .listen((state) {
+            if (!state.online) _invalidateTrashBinding();
+            final bound = _trashScope;
+            if (state.account != null && bound?.accountId != state.account) {
+              _reloadGroupVisibility();
+            }
+            _queueTrashSync();
+          });
+      _trashBindings = workspace.bindingChanges.listen((id) {
+        if (id != widget.vault.id) return;
+        _invalidateTrashBinding();
+        _queueTrashSync();
+        _reloadGroupVisibility();
+      });
+    }
+  }
+
+  void _reloadGroupVisibility() {
+    if (!mounted || _catalog == null) return;
+    _pageVersion++;
+    setState(() {
+      _trashScope = null;
+      _rows.clear();
+      _loadedScope = null;
+      _stopFileSelection();
+    });
+    if (_busy) {
+      _searchPending = true;
+    } else {
+      unawaited(_act(_load));
+    }
+  }
+
+  Future<void> _readQuickAccess() async {
+    try {
+      final enabled = await _quickAccess.enabled();
+      if (mounted) setState(() => _quickAccessEnabled = enabled);
+    } on FileSystemException {
+      // The password remains available when the display preference fails.
+    }
+  }
+
+  @override
   void dispose() {
     _searchDebounce?.cancel();
+    _trashSyncTimer?.cancel();
+    _invalidateTrashBinding();
+    unawaited(_trashConnection?.cancel());
+    unawaited(_trashBindings?.cancel());
     _search.dispose();
     _searchFocus.dispose();
     final catalog = _catalog;
@@ -100,14 +205,39 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     if (_busy) return;
     final password = await showLocalVaultPassword(context);
     if (password == null || !mounted) return;
+    await _openCatalog(() => LocalCatalog.unlock(widget.vault, password));
+  }
+
+  Future<void> _openWithDeviceProtection() => _openCatalog(
+    () => LocalCatalog.unlockWithDeviceProtection(widget.vault, _quickAccess),
+  );
+
+  Future<void> _openCatalog(Future<LocalCatalog> Function() open) =>
+      _act(() async {
+        final catalog = await open();
+        if (!mounted) {
+          await _closeCatalog(catalog);
+          return;
+        }
+        setState(() => _catalog = catalog);
+        await _load();
+        _queueTrashSync();
+      });
+
+  Future<void> _configureQuickAccess() async {
+    if (_busy) return;
+    if (_quickAccessEnabled) {
+      await _act(() async {
+        await _quickAccess.disable();
+        if (mounted) setState(() => _quickAccessEnabled = false);
+      });
+      return;
+    }
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null) return;
     await _act(() async {
-      final catalog = await LocalCatalog.unlock(widget.vault, password);
-      if (!mounted) {
-        await _closeCatalog(catalog);
-        return;
-      }
-      setState(() => _catalog = catalog);
-      await _load();
+      await _quickAccess.enable(password);
+      if (mounted) setState(() => _quickAccessEnabled = true);
     });
   }
 
@@ -165,11 +295,23 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final (text, parent) = scope;
     bool isCurrent() => mounted && version == _pageVersion && scope == _scope;
 
+    StorageScope? trashScope = _trashScope;
+    try {
+      trashScope = await widget.telegram?.readGroup(vaultId: widget.vault.id);
+    } on Object {
+      // A temporarily inaccessible binding must leave local files usable.
+    }
+    if (!isCurrent()) return;
+    if (next && trashScope != _trashScope) {
+      await _load();
+      return;
+    }
     final page = await _readPage(
       catalog,
       text,
       parent,
       next ? _rows : const [],
+      trashScope,
     );
     if (!isCurrent()) return;
     var rows = page;
@@ -178,7 +320,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       final matches = [...page];
       var batch = page;
       while (batch.length >= _pageSize) {
-        batch = await _readPage(catalog, text, parent, matches);
+        batch = await _readPage(catalog, text, parent, matches, trashScope);
         if (!isCurrent()) return;
         if (matches.length + batch.length > _sortLimit) {
           overflow = true;
@@ -195,6 +337,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       }
       _rows.addAll(rows);
       _loadedScope = scope;
+      _trashScope = trashScope;
       _sortOverflow = overflow;
       _hasMore = page.length >= _pageSize;
     });
@@ -205,12 +348,14 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     String text,
     String? parent,
     List<CatalogItem> previous,
+    StorageScope? trashScope,
   ) async {
     if (text.isNotEmpty) {
       final last = previous.lastOrNull;
       return catalog.search(
         text,
         after: last == null ? null : (kind: last.kind, id: last.id),
+        trashScope: trashScope,
       );
     }
     // Folders sort before files. Continue each list using its own cursor.
@@ -233,6 +378,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
         ? await catalog.children(
             CatalogItemKind.file,
             parent: parent,
+            trashScope: trashScope,
             after: lastFile == null
                 ? null
                 : (order: lastFile.order, id: lastFile.id),
@@ -254,25 +400,42 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
 
   void _navigate([CatalogItem? child]) {
     if (_busy) return;
+    if (Theme.of(context).platform == TargetPlatform.iOS) {
+      unawaited(HapticFeedback.selectionClick());
+    }
     _searchDebounce?.cancel();
-    setState(() {
-      if (child != null && _search.text.trim().isNotEmpty) _folders.clear();
-      _search.clear();
-      if (child != null) {
-        if (!_folders.any((folder) => folder.id == child.id)) {
-          _folders.add(child);
-        }
-      } else if (_folders.isNotEmpty) {
-        _folders.removeLast();
-      }
-    });
-    unawaited(_act(_load));
+    unawaited(
+      _act(() async {
+        final path = child != null && _search.text.trim().isNotEmpty
+            ? await _catalog?.folderPath(child.id)
+            : null;
+        if (!mounted) return;
+        setState(() {
+          _search.clear();
+          _stopFileSelection();
+          if (path != null) {
+            _folders
+              ..clear()
+              ..addAll(path);
+          } else if (child != null) {
+            _folders.add(child);
+          } else if (_folders.isNotEmpty) {
+            _folders.removeLast();
+          }
+        });
+        await _load();
+      }),
+    );
   }
 
-  Future<void> _register(TvlManifest manifest, String? parent) async {
+  Future<void> _register(
+    TvlManifest manifest,
+    String? parent,
+    Uint8List? thumbnail,
+  ) async {
     final catalog = _catalog;
     if (catalog == null) return;
-    await catalog.putFile(manifest, parent: parent);
+    await catalog.putFile(manifest, parent: parent, thumbnail: thumbnail);
     await _load();
   }
 
@@ -313,6 +476,172 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  void _stopFileSelection() {
+    _selectingFiles = false;
+    _selectedFiles.clear();
+  }
+
+  Future<void> _moveSelectedFiles() async {
+    final catalog = _catalog;
+    if (_busy || catalog == null || _selectedFiles.isEmpty) return;
+    final target = await showCatalogFolderDestination(context, catalog);
+    if (target == null || !mounted) return;
+    await _act(() async {
+      await catalog.moveFiles(_selectedFiles.toList(), parent: target.parent);
+      if (!mounted) return;
+      setState(_stopFileSelection);
+      await _load();
+    });
+  }
+
+  Future<void> _hideFiles(List<String> ids) => _act(() async {
+    await _catalog?.setFilesHidden(ids, true);
+    if (!mounted) return;
+    setState(_stopFileSelection);
+    await _load();
+  });
+
+  Future<void> _showHiddenFiles() async {
+    final catalog = _catalog;
+    if (_busy || catalog == null) return;
+    final id = await showFileVisibilityDialog(
+      context,
+      load: (after) async => [
+        for (final file in await catalog.hiddenFiles(
+          after: after,
+          scope: _trashScope,
+        ))
+          (id: file.id, name: file.name, deletedAt: null),
+      ],
+    );
+    if (id == null || !mounted) return;
+    await _act(() async {
+      await catalog.setFilesHidden([id], false);
+      await _load();
+    });
+  }
+
+  void _invalidateTrashBinding() {
+    _trashBindingGeneration++;
+    _watchedBackup = null;
+    unawaited(_trashDocuments?.cancel());
+    _trashDocuments = null;
+  }
+
+  void _queueTrashSync([Duration delay = const Duration(milliseconds: 750)]) {
+    if (!mounted ||
+        _catalog == null ||
+        widget.telegram?.auth.state.onlineReady != true)
+      return;
+    if (_syncingTrash) {
+      _trashSyncPending = true;
+      return;
+    }
+    _trashSyncTimer?.cancel();
+    _trashSyncTimer = Timer(delay, () => unawaited(_syncTrash()));
+  }
+
+  Future<void> _syncTrash() async {
+    final catalog = _catalog;
+    final workspace = widget.telegram;
+    final storage = workspace?.storage;
+    if (_syncingTrash ||
+        catalog == null ||
+        workspace == null ||
+        storage == null ||
+        !mounted)
+      return;
+    _syncingTrash = true;
+    final generation = _trashBindingGeneration;
+    bool valid() =>
+        mounted &&
+        generation == _trashBindingGeneration &&
+        workspace.auth.state.onlineReady;
+    bool retry = false;
+    try {
+      final topic = await workspace.readBackupTopic(vaultId: widget.vault.id);
+      if (!valid() || topic == null) return;
+      if (_watchedBackup != topic) {
+        await _trashDocuments?.cancel();
+        if (!valid()) return;
+        _watchedBackup = topic;
+        _trashDocuments = storage
+            .changes(topic.scope)
+            .listen(
+              (event) {
+                if (event.topicId == topic.topicId &&
+                    event.kind == StorageChangeKind.document)
+                  _queueTrashSync();
+              },
+              onError: (Object _) {
+                if (valid()) {
+                  _watchedBackup = null;
+                  _queueTrashSync(const Duration(seconds: 30));
+                }
+              },
+            );
+      }
+      final directory = await nativeBackupDirectory();
+      if (!valid()) return;
+      final changed = await catalog.syncTrash(
+        storage,
+        topic,
+        directory,
+        isActive: valid,
+      );
+      if (changed && valid()) {
+        if (_busy) {
+          _searchPending = true;
+        } else {
+          await _act(_load);
+        }
+      }
+    } on Object {
+      retry = valid();
+    } finally {
+      _syncingTrash = false;
+      if (_trashSyncPending) {
+        _trashSyncPending = false;
+        _queueTrashSync();
+      } else if (retry) {
+        _queueTrashSync(const Duration(seconds: 30));
+      }
+    }
+  }
+
+  Future<void> _setTrashed(
+    StorageScope scope,
+    List<String> ids, {
+    required bool trashed,
+  }) => _act(() async {
+    final current = await widget.telegram?.readGroup(vaultId: widget.vault.id);
+    if (current != scope) {
+      await _load();
+      return;
+    }
+    await _catalog?.setFilesTrashed(scope, ids, trashed);
+    _queueTrashSync();
+    if (!mounted) return;
+    setState(_stopFileSelection);
+    await _load();
+  });
+
+  Future<void> _showTrash() async {
+    final catalog = _catalog;
+    final scope = _trashScope;
+    if (_busy || catalog == null || scope == null) return;
+    final id = await showFileVisibilityDialog(
+      context,
+      trash: true,
+      load: (after) async => [
+        for (final file in await catalog.trashedFiles(scope, after: after))
+          (id: file.id, name: file.name, deletedAt: file.deletedAt),
+      ],
+    );
+    if (id == null || !mounted) return;
+    await _setTrashed(scope, [id], trashed: false);
+  }
+
   Future<void> _delete(CatalogItem item) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -343,60 +672,158 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     unawaited(switch (action) {
       _FolderAction.rename => _edit(item),
       _FolderAction.move => _move(item),
+      _FolderAction.iconChoice => _chooseFolderIcon(item),
+      _FolderAction.favorite => _toggleFavorite(item),
+      _FolderAction.gallery => _toggleGallery(item),
       _FolderAction.delete => _delete(item),
+    });
+  }
+
+  Future<void> _toggleGallery(CatalogItem item) => _act(() async {
+    await _catalog?.setFolderGallery(item.id, !item.gallery);
+    await _load();
+  });
+
+  Future<void> _toggleFavorite(CatalogItem item) => _act(() async {
+    await _catalog?.setFavorite(item, !item.favorite);
+    await _load();
+  });
+
+  Future<void> _chooseFolderIcon(CatalogItem item) async {
+    final selection = await showDialog<({CatalogFolderIcon? icon})>(
+      context: context,
+      builder: (dialog) => SimpleDialog(
+        title: const Text('Ordnersymbol ändern'),
+        children: [
+          for (final icon in <CatalogFolderIcon?>[
+            null,
+            ...CatalogFolderIcon.values,
+          ])
+            ListTile(
+              leading: Icon(icon?.presentation.$2 ?? Icons.folder_outlined),
+              title: Text(icon?.presentation.$1 ?? 'Standard'),
+              selected: icon == item.folderIcon,
+              onTap: () => Navigator.pop(dialog, (icon: icon)),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || selection == null) return;
+    await _act(() async {
+      await _catalog?.setFolderIcon(item.id, selection.icon);
+      await _load();
     });
   }
 
   Future<void> _changePassword() async {
     if (await showChangeVaultPassword(context, widget.vault) && mounted) {
+      if (_quickAccessEnabled) {
+        await _act(() async {
+          await _quickAccess.disable();
+          if (mounted) setState(() => _quickAccessEnabled = false);
+        });
+      }
+      if (!mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Tresorpasswort geändert.')));
     }
   }
 
-  Future<void> _showDetails(CatalogItem item) => showDialog<void>(
-    context: context,
-    builder: (dialog) {
-      final labelStyle = Theme.of(dialog).textTheme.labelLarge;
-      final localizations = MaterialLocalizations.of(dialog);
-      final mime = item.mime?.trim();
-      final size = item.size;
-      final uploaded = item.uploaded;
-      final modified = item.modified;
-      final details = [
-        ('Dateiname', item.name),
-        if (mime != null && mime.isNotEmpty) ('MIME-Typ', mime),
-        if (size != null)
-          ('Dateigröße', '${localizations.formatDecimal(size)} Bytes'),
-        if (uploaded != null)
-          ('Hochgeladen', localizations.formatMediumDate(uploaded.toLocal())),
-        if (modified != null)
-          ('Geändert', localizations.formatMediumDate(modified.toLocal())),
-      ];
-      return AlertDialog(
-        scrollable: true,
-        title: const Text('Dateidetails'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (final (index, (label, value)) in details.indexed) ...[
-              if (index > 0) const SizedBox(height: 16),
-              Text(label, style: labelStyle),
-              Text(value),
+  Future<void> _showDetails(CatalogItem item) async {
+    final catalog = _catalog;
+    if (_busy || catalog == null) return;
+    List<CatalogItem>? path = const [];
+    if (item.parent != null) {
+      path = null;
+      await _act(() async {
+        path = await catalog.folderPath(item.parent);
+      });
+    }
+    final folders = path;
+    if (!mounted || folders == null) return;
+    final location = [
+      'Lokale Dateien',
+      ...folders.map((folder) => folder.name),
+    ].join(' / ');
+    final trashScope = _trashScope;
+    final action = await showDialog<_FileAction>(
+      context: context,
+      builder: (dialog) {
+        final labelStyle = Theme.of(dialog).textTheme.labelLarge;
+        final localizations = MaterialLocalizations.of(dialog);
+        final mime = item.mime?.trim();
+        final size = item.size;
+        final uploaded = item.uploaded;
+        final modified = item.modified;
+        final source = item.telegramSource;
+        final details = [
+          ('Dateiname', item.name),
+          ('Speicherort', location),
+          if (source != null) ('Telegram', 'Thema #${source.topic.topicId}'),
+          if (mime != null && mime.isNotEmpty) ('MIME-Typ', mime),
+          if (size != null)
+            ('Dateigröße', '${localizations.formatDecimal(size)} Bytes'),
+          if (uploaded != null)
+            ('Hochgeladen', localizations.formatMediumDate(uploaded.toLocal())),
+          if (modified != null)
+            ('Geändert', localizations.formatMediumDate(modified.toLocal())),
+        ];
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('Dateidetails'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final (index, (label, value)) in details.indexed) ...[
+                if (index > 0) const SizedBox(height: 16),
+                Text(label, style: labelStyle),
+                Text(value),
+              ],
             ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog),
-            child: const Text('Schließen'),
           ),
-        ],
-      );
-    },
-  );
+          actions: [
+            TextButton.icon(
+              onPressed: () => Navigator.pop(dialog, _FileAction.favorite),
+              icon: Icon(item.favorite ? Icons.star : Icons.star_outline),
+              label: Text(
+                item.favorite ? 'Favorit entfernen' : 'Als Favorit markieren',
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => Navigator.pop(dialog, _FileAction.hide),
+              icon: const Icon(Icons.visibility_off_outlined),
+              label: const Text('Lokal ausblenden'),
+            ),
+            if (trashScope != null)
+              TextButton.icon(
+                onPressed: () => Navigator.pop(dialog, _FileAction.trash),
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('In den Papierkorb'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Schließen'),
+            ),
+          ],
+        );
+      },
+    );
+    if (!mounted) return;
+    switch (action) {
+      case _FileAction.favorite:
+        await _toggleFavorite(item);
+      case _FileAction.hide:
+        await _hideFiles([item.id]);
+      case _FileAction.trash:
+        if (trashScope case final scope?) {
+          await _setTrashed(scope, [item.id], trashed: true);
+        }
+      case null:
+        break;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -404,8 +831,30 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
     final ios = theme.platform == TargetPlatform.iOS;
     final catalog = _catalog;
     final parent = _parent;
-    final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
     final folder = _folders.lastOrNull;
+    final sorted = _sort != _CatalogSort.catalog && !_sortOverflow;
+    final visible = sorted ? _rows.take(_visibleRows) : _rows;
+    final images =
+        folder?.gallery == true &&
+            !_selectingFiles &&
+            _search.text.trim().isEmpty
+        ? visible
+              .where(
+                (item) =>
+                    item.kind == CatalogItemKind.file &&
+                    isGalleryImage(item.name, item.mime),
+              )
+              .toList()
+        : const <CatalogItem>[];
+    final imageIds = images.map((item) => item.id).toSet();
+    final listRows = visible
+        .where(
+          (item) =>
+              item.kind == CatalogItemKind.folder ||
+              !imageIds.contains(item.id),
+        )
+        .toList();
+
     final breadcrumbs = [
       'Lokale Dateien',
       ..._folders
@@ -444,7 +893,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                       onPressed: _busy
                           ? null
                           : () {
-                              _search.clear();
+                              setState(() {
+                                _search.clear();
+                                _stopFileSelection();
+                              });
                               _searchDebounce?.cancel();
                               unawaited(_act(_load));
                             },
@@ -453,7 +905,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
             onChanged: (_) {
               _searchDebounce?.cancel();
-              setState(() => _searchPending = false);
+              setState(() {
+                _searchPending = false;
+                _stopFileSelection();
+              });
               _searchDebounce = Timer(const Duration(milliseconds: 180), () {
                 if (!mounted) return;
                 if (_busy) {
@@ -522,9 +977,59 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 onPressed: _busy ? null : () => _edit(),
                 icon: const Icon(Icons.create_new_folder_outlined),
               ),
+              if (_selectingFiles)
+                IconButton(
+                  tooltip: 'Auswahl beenden',
+                  onPressed: _busy ? null : () => setState(_stopFileSelection),
+                  icon: const Icon(Icons.close),
+                )
+              else if (_rows.any((item) => item.kind == CatalogItemKind.file))
+                IconButton(
+                  tooltip: 'Dateien auswählen',
+                  onPressed: _busy
+                      ? null
+                      : () => setState(() => _selectingFiles = true),
+                  icon: const Icon(Icons.checklist),
+                ),
               if (ios) _vaultMenu(),
             ],
           ),
+          if (_selectingFiles)
+            ListTile(
+              dense: true,
+              title: Text('${_selectedFiles.length} ausgewählt'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Ausgewählte Dateien verschieben',
+                    onPressed: _busy || _selectedFiles.isEmpty
+                        ? null
+                        : _moveSelectedFiles,
+                    icon: const Icon(Icons.drive_file_move_outline),
+                  ),
+                  IconButton(
+                    tooltip: 'Ausgewählte Dateien lokal ausblenden',
+                    onPressed: _busy || _selectedFiles.isEmpty
+                        ? null
+                        : () => _hideFiles(_selectedFiles.toList()),
+                    icon: const Icon(Icons.visibility_off_outlined),
+                  ),
+                  if (_trashScope case final scope?)
+                    IconButton(
+                      tooltip: 'Ausgewählte Dateien in den Papierkorb',
+                      onPressed: _busy || _selectedFiles.isEmpty
+                          ? null
+                          : () => _setTrashed(
+                              scope,
+                              _selectedFiles.toList(),
+                              trashed: true,
+                            ),
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                ],
+              ),
+            ),
           if (_sortOverflow)
             ListTile(
               title: Semantics(
@@ -561,24 +1066,37 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               )
             else
               const ListTile(title: Text('Keine Einträge')),
-          if (_rows.isNotEmpty)
+          if (listRows.isNotEmpty)
             Material(
               color: ios ? theme.colorScheme.surface : Colors.transparent,
               borderRadius: ios ? BorderRadius.circular(16) : null,
               clipBehavior: ios ? Clip.antiAlias : Clip.none,
               child: Column(
                 children: [
-                  for (final (index, item)
-                      in (sorted ? _rows.take(_visibleRows) : _rows)
-                          .indexed) ...[
+                  for (final (index, item) in listRows.indexed) ...[
                     if (ios && index > 0) const Divider(height: 1, indent: 56),
                     if (item.kind == CatalogItemKind.folder)
                       _LocalFolderRow(
                         key: ValueKey((item.kind, item.id)),
-                        name: item.name,
+                        item: item,
                         enabled: !_busy,
                         onOpen: () => _navigate(item),
                         onAction: (action) => _folderAction(item, action),
+                      )
+                    else if (_selectingFiles)
+                      CheckboxListTile(
+                        key: ValueKey((item.kind, item.id)),
+                        title: _CatalogItemTitle(item),
+                        value: _selectedFiles.contains(item.id),
+                        onChanged: _busy
+                            ? null
+                            : (selected) => setState(() {
+                                if (selected == true) {
+                                  _selectedFiles.add(item.id);
+                                } else {
+                                  _selectedFiles.remove(item.id);
+                                }
+                              }),
                       )
                     else
                       ListTile(
@@ -589,7 +1107,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                               : Icons.insert_drive_file_outlined,
                           color: ios ? theme.colorScheme.primary : null,
                         ),
-                        title: Text(item.name),
+                        title: _CatalogItemTitle(item),
                         subtitle: ios && item.size != null
                             ? Text(_fileSize(context, item.size!))
                             : null,
@@ -606,6 +1124,15 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                 ],
               ),
             ),
+          if (images.isNotEmpty)
+            GalleryGrid(
+              catalog: catalog,
+              files: images,
+              scope: _trashScope,
+              onOpen: (item) {
+                if (!_busy) unawaited(_showDetails(item));
+              },
+            ),
           if (sorted ? _rows.length > _visibleRows : _hasMore)
             TextButton(
               onPressed: _busy || _loadedScope != _scope
@@ -621,6 +1148,23 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               vault: widget.vault,
               workspace: widget.telegram!,
               parent: parent,
+              onCatalogChanged: () => _act(_load),
+            ),
+          if (parent == null)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                IconButton(
+                  tooltip: 'Papierkorb',
+                  onPressed: _busy || _trashScope == null ? null : _showTrash,
+                  icon: const Icon(Icons.delete_outline, size: 20),
+                ),
+                IconButton(
+                  tooltip: 'Ausgeblendete Dateien',
+                  onPressed: _busy ? null : _showHiddenFiles,
+                  icon: const Icon(Icons.visibility_off_outlined, size: 20),
+                ),
+              ],
             ),
         ],
       ],
@@ -671,9 +1215,20 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             ),
             const SizedBox(height: 8),
             FilledButton(
-              onPressed: _busy ? null : _unlock,
-              child: const Text('Tresor entsperren'),
+              onPressed: _busy
+                  ? null
+                  : (_quickAccessEnabled ? _openWithDeviceProtection : _unlock),
+              child: Text(
+                _quickAccessEnabled
+                    ? 'Mit Geräteschutz öffnen'
+                    : 'Tresor entsperren',
+              ),
             ),
+            if (_quickAccessEnabled)
+              TextButton(
+                onPressed: _busy ? null : _unlock,
+                child: const Text('Mit Tresorpasswort öffnen'),
+              ),
           ],
         ),
       ),
@@ -683,9 +1238,36 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   PopupMenuButton<String> _vaultMenu() => PopupMenuButton<String>(
     tooltip: 'Tresoroptionen',
     enabled: !_busy,
-    onSelected: (_) => _changePassword(),
-    itemBuilder: (_) => const [
-      PopupMenuItem(value: 'password', child: Text('Tresorpasswort ändern')),
+    onSelected: (choice) =>
+        choice == 'password' ? _changePassword() : _configureQuickAccess(),
+    itemBuilder: (_) => [
+      const PopupMenuItem(
+        value: 'password',
+        child: Row(
+          children: [
+            Icon(Icons.password_outlined, size: 20),
+            SizedBox(width: 12),
+            Flexible(child: Text('Tresorpasswort ändern')),
+          ],
+        ),
+      ),
+      if (Platform.isIOS)
+        PopupMenuItem(
+          value: 'quick-access',
+          child: Row(
+            children: [
+              const Icon(Icons.fingerprint, size: 20),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Text(
+                  _quickAccessEnabled
+                      ? 'Geräteschutz deaktivieren'
+                      : 'Geräteschutz einrichten',
+                ),
+              ),
+            ],
+          ),
+        ),
     ],
   );
 
@@ -695,7 +1277,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       vault: widget.vault,
       onEncrypted: _catalog == null
           ? null
-          : (manifest) => _register(manifest, parent),
+          : (manifest, thumbnail) => _register(manifest, parent, thumbnail),
     );
     return ios
         ? Card(
@@ -722,16 +1304,38 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   }
 }
 
+class _CatalogItemTitle extends StatelessWidget {
+  const _CatalogItemTitle(this.item);
+
+  final CatalogItem item;
+
+  @override
+  Widget build(BuildContext context) => item.favorite
+      ? Row(
+          children: [
+            Flexible(child: Text(item.name)),
+            const SizedBox(width: 8),
+            Icon(
+              Icons.star,
+              semanticLabel: 'Favorit',
+              size: 16,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+          ],
+        )
+      : Text(item.name);
+}
+
 class _LocalFolderRow extends StatefulWidget {
   const _LocalFolderRow({
     super.key,
-    required this.name,
+    required this.item,
     required this.enabled,
     required this.onOpen,
     required this.onAction,
   });
 
-  final String name;
+  final CatalogItem item;
   final bool enabled;
   final VoidCallback onOpen;
   final ValueChanged<_FolderAction> onAction;
@@ -741,10 +1345,30 @@ class _LocalFolderRow extends StatefulWidget {
 }
 
 class _LocalFolderRowState extends State<_LocalFolderRow> {
-  static const _items = [
-    PopupMenuItem(value: _FolderAction.rename, child: Text('Umbenennen')),
-    PopupMenuItem(value: _FolderAction.move, child: Text('Verschieben')),
-    PopupMenuItem(value: _FolderAction.delete, child: Text('Löschen')),
+  List<PopupMenuEntry<_FolderAction>> get _items => [
+    for (final action in _FolderAction.values)
+      PopupMenuItem(
+        value: action,
+        child: Row(
+          children: [
+            Icon(action.icon, size: 20),
+            const SizedBox(width: 12),
+            Flexible(
+              child: Text(
+                action == _FolderAction.favorite
+                    ? widget.item.favorite
+                          ? 'Favorit entfernen'
+                          : 'Als Favorit markieren'
+                    : action == _FolderAction.gallery
+                    ? (widget.item.gallery
+                          ? 'Galerie deaktivieren'
+                          : 'Galerie aktivieren')
+                    : action.label,
+              ),
+            ),
+          ],
+        ),
+      ),
   ];
 
   final _rowFocus = FocusNode();
@@ -800,13 +1424,16 @@ class _LocalFolderRowState extends State<_LocalFolderRow> {
     child: GestureDetector(
       onSecondaryTapUp: widget.enabled ? _showContextMenu : null,
       child: ListTile(
-        leading: Theme.of(context).platform == TargetPlatform.iOS
-            ? Icon(
-                Icons.folder_rounded,
-                color: Theme.of(context).colorScheme.primary,
-              )
-            : const Icon(Icons.folder_outlined),
-        title: Text(widget.name),
+        leading: Icon(
+          widget.item.folderIcon?.presentation.$2 ??
+              (Theme.of(context).platform == TargetPlatform.iOS
+                  ? Icons.folder_rounded
+                  : Icons.folder_outlined),
+          color: Theme.of(context).platform == TargetPlatform.iOS
+              ? Theme.of(context).colorScheme.primary
+              : null,
+        ),
+        title: _CatalogItemTitle(widget.item),
         focusNode: _rowFocus,
         onTap: widget.enabled ? widget.onOpen : null,
         trailing: PopupMenuButton<_FolderAction>(
