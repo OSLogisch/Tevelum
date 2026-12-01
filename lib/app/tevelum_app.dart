@@ -61,7 +61,13 @@ enum _Accent {
   lime('Limette', tevelumLime),
   blue('Blau', Color(0xffa9c7ff)),
   violet('Violett', Color(0xffd9bbff)),
-  amber('Bernstein', Color(0xffffc667));
+  amber('Bernstein', Color(0xffffc667)),
+  mint('Minze', Color(0xff8fe7bb)),
+  cyan('Türkis', Color(0xff80dfe9)),
+  coral('Koralle', Color(0xffffa397)),
+  rose('Rosé', Color(0xfff4afd0)),
+  lavender('Lavendel', Color(0xffbdbbff)),
+  sand('Sand', Color(0xffe7cca4));
 
   const _Accent(this.label, this.color);
 
@@ -402,6 +408,16 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     VaultIcon.briefcase => Icons.work_outline,
     VaultIcon.archive => Icons.archive_outlined,
     VaultIcon.photos => Icons.photo_library_outlined,
+    VaultIcon.documents => Icons.description_outlined,
+    VaultIcon.star => Icons.star_outline,
+    VaultIcon.code => Icons.code,
+    VaultIcon.book => Icons.menu_book_outlined,
+    VaultIcon.video => Icons.movie_outlined,
+    VaultIcon.music => Icons.headphones_outlined,
+    VaultIcon.travel => Icons.flight_takeoff_outlined,
+    VaultIcon.home => Icons.home_outlined,
+    VaultIcon.folder => Icons.folder_outlined,
+    VaultIcon.cloud => Icons.cloud_outlined,
   };
 
   static String _vaultIconLabel(VaultIcon icon) => switch (icon) {
@@ -409,52 +425,78 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     VaultIcon.briefcase => 'Arbeit',
     VaultIcon.archive => 'Archiv',
     VaultIcon.photos => 'Fotos',
+    VaultIcon.documents => 'Dokumente',
+    VaultIcon.star => 'Favoriten',
+    VaultIcon.code => 'Code',
+    VaultIcon.book => 'Bücher',
+    VaultIcon.video => 'Videos',
+    VaultIcon.music => 'Musik',
+    VaultIcon.travel => 'Reisen',
+    VaultIcon.home => 'Privat',
+    VaultIcon.folder => 'Ordner',
+    VaultIcon.cloud => 'Cloud',
   };
 
-  Widget _vaultSelector(VaultEntry entry) => ListTile(
-    contentPadding: EdgeInsets.zero,
-    leading: Icon(_vaultIcon(entry.icon)),
-    title: Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-    trailing: PopupMenuButton<int>(
-      tooltip: 'Tresore verwalten',
-      onSelected: (choice) {
-        switch (choice) {
-          case -1:
-            unawaited(_editVault());
-          case -2:
-            unawaited(_setup(VaultSetupMode.create, additional: true));
-          case -3:
-            unawaited(_setup(VaultSetupMode.recover, additional: true));
-          case -4:
-            unawaited(_recoverFromTelegram());
-          default:
-            setState(() => _selectedVault = _vaults[choice]);
-        }
-      },
-      itemBuilder: (context) => [
-        for (final (index, vault) in _vaults.indexed)
-          CheckedPopupMenuItem(
-            value: index,
-            checked: vault.vault.id == entry.vault.id,
-            child: Text(vault.name),
+  Widget _vaultSelector(VaultEntry entry) => PopupMenuButton<int>(
+    tooltip: 'Tresore verwalten',
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          Icon(_vaultIcon(entry.icon), size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              entry.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        const PopupMenuDivider(),
-        const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
-        const PopupMenuItem(
-          value: -2,
-          child: Text('Weiteren Tresor erstellen'),
-        ),
-        const PopupMenuItem(
-          value: -3,
-          child: Text('Weiteren Tresor wiederherstellen'),
-        ),
-        if (widget.telegram?.liveApproved == true)
-          const PopupMenuItem(
-            value: -4,
-            child: Text('Tresor aus Telegram wiederherstellen'),
-          ),
-      ],
+          const Icon(Icons.expand_more, size: 20),
+        ],
+      ),
     ),
+    onSelected: (choice) {
+      switch (choice) {
+        case -1:
+          unawaited(_editVault());
+        case -2:
+          unawaited(_setup(VaultSetupMode.create, additional: true));
+        case -3:
+          unawaited(_setup(VaultSetupMode.recover, additional: true));
+        case -4:
+          unawaited(_recoverFromTelegram());
+        default:
+          setState(() => _selectedVault = _vaults[choice]);
+      }
+    },
+    itemBuilder: (context) => [
+      for (final (index, vault) in _vaults.indexed)
+        CheckedPopupMenuItem(
+          value: index,
+          checked: vault.vault.id == entry.vault.id,
+          child: Text(
+            vault.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      const PopupMenuDivider(),
+      const PopupMenuItem(value: -1, child: Text('Tresor bearbeiten')),
+      const PopupMenuItem(
+        value: -2,
+        child: Text('Weiteren Tresor erstellen'),
+      ),
+      const PopupMenuItem(
+        value: -3,
+        child: Text('Weiteren Tresor wiederherstellen'),
+      ),
+      if (widget.telegram?.liveApproved == true)
+        const PopupMenuItem(
+          value: -4,
+          child: Text('Tresor aus Telegram wiederherstellen'),
+        ),
+    ],
   );
 
   void _select(int index) {

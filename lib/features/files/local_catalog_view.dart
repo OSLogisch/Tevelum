@@ -932,7 +932,6 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
           ),
         if (ios && catalog == null) const SizedBox(height: 16),
         if (ios && catalog != null) ...[search, const SizedBox(height: 12)],
-        _fileActions(parent),
         if (catalog != null) ...[
           if (ios) const SizedBox(height: 6) else const Divider(),
           if (!ios) search,
@@ -1189,6 +1188,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               ],
             ),
         ],
+        _fileActions(parent),
       ],
     );
     if (catalog == null) return content;
