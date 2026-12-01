@@ -19,9 +19,11 @@ final class TdlibStorageTransport
     this._client, {
     required this.accountId,
     required bool Function() isAccountReady,
+    bool Function(int chatId)? allowsChat,
     this.downloadCache,
     this.confirmationTimeout = const Duration(hours: 2),
-  }) : _isAccountReady = isAccountReady;
+  }) : _isAccountReady = isAccountReady,
+       _allowsChat = allowsChat;
 
   static const _pageSize = 50;
   static const _maxTdlibSize = 0x1fffffffffffff;
@@ -34,6 +36,7 @@ final class TdlibStorageTransport
   final TdlibClient _client;
   final int accountId;
   final bool Function() _isAccountReady;
+  final bool Function(int chatId)? _allowsChat;
 
   bool get isReady => _isAccountReady();
   final Duration confirmationTimeout;
@@ -122,6 +125,27 @@ final class TdlibStorageTransport
     );
   }
 
+  Future<bool> verifyAdministratorPair(StorageScope scope, int otherId) =>
+      _mapped(() async {
+        if (otherId <= 0 || otherId == scope.accountId) return false;
+        final loaded = await _loadGroup(scope);
+        if (!loaded.isAdministrator ||
+            loaded.group.autoDelete != Duration.zero) {
+          return false;
+        }
+        final member = await _request('getChatMember', {
+          'chat_id': scope.chatId,
+          'member_id': {'@type': 'messageSenderUser', 'user_id': otherId},
+        }, expects: 'chatMember');
+        final identity = _map(member['member_id']);
+        final status = _map(member['status']);
+        return identity?['@type'] == 'messageSenderUser' &&
+            identity?['user_id'] == otherId &&
+            (status?['@type'] == 'chatMemberStatusAdministrator' ||
+                (status?['@type'] == 'chatMemberStatusCreator' &&
+                    status?['is_member'] == true));
+      });
+
   @override
   Future<StoragePage<StorageGroupMember, int>> listGroupMembers(
     StorageScope scope, {
@@ -167,9 +191,8 @@ final class TdlibStorageTransport
     );
   });
 
-  Future<({StorageGroup group, int supergroupId})> _loadGroup(
-    StorageScope scope,
-  ) async {
+  Future<({StorageGroup group, int supergroupId, bool isAdministrator})>
+  _loadGroup(StorageScope scope) async {
     _requireScope(scope);
     final chat = await _request('getChat', {
       'chat_id': scope.chatId,
@@ -233,6 +256,7 @@ final class TdlibStorageTransport
         canDeleteMessages: creator || rights?['can_delete_messages'] == true,
       ),
       supergroupId: groupId,
+      isAdministrator: creator || admin,
     );
   }
 
@@ -936,7 +960,8 @@ final class TdlibStorageTransport
   void _requireScope(StorageScope scope) {
     if (scope.accountId != accountId ||
         scope.accountId <= 0 ||
-        scope.chatId >= 0) {
+        scope.chatId >= 0 ||
+        _allowsChat?.call(scope.chatId) == false) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);
     }
     _requireReady();

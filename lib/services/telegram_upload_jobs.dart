@@ -47,6 +47,7 @@ final class TelegramUploadJobs {
   final LocalVault _vault;
   final StorageTransport _storage;
   static bool _running = false;
+  static bool get isRunning => _running;
   static bool _pauseRequested = false;
 
   /// Lets the active upload finish its claimed dispatch and record the result.

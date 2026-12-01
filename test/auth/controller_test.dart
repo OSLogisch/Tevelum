@@ -776,6 +776,53 @@ void main() {
   );
 
   test(
+    'keeps two profile slots and their startup settings independent',
+    () async {
+      final wires = <_Wire>[];
+      TelegramWorkspace workspace() => TelegramWorkspace(
+        liveApproved: true,
+        secrets: fixture.secrets,
+        directories: fixture.directories,
+        createClient: () {
+          final wire = _Wire();
+          wires.add(wire);
+          return TdlibClient(() => wire);
+        },
+      );
+      final first = workspace();
+      addTearDown(first.auth.dispose);
+      await first.configure(
+        apiId: 1,
+        apiHash: '00000000000000000000000000000000',
+        autoOpen: true,
+      );
+      await first.switchAccount(secondary: true);
+      expect(first.usesSecondaryAccount, isTrue);
+      expect(await first.hasProfile(), isFalse);
+      await first.configure(
+        apiId: 2,
+        apiHash: '11111111111111111111111111111111',
+        autoOpen: false,
+      );
+      await first.auth.close();
+
+      final restarted = workspace();
+      addTearDown(restarted.auth.dispose);
+      await restarted.start(onlyAutoOpen: true);
+      expect(restarted.usesSecondaryAccount, isTrue);
+      expect(await restarted.autoOpen(), isFalse);
+      expect(wires, hasLength(2));
+      await restarted.switchAccount(secondary: false);
+      expect(restarted.usesSecondaryAccount, isFalse);
+      expect(await restarted.autoOpen(), isTrue);
+      expect(wires, hasLength(3));
+      await restarted.switchAccount(secondary: true);
+      expect(await restarted.autoOpen(), isFalse);
+      expect(wires, hasLength(4));
+    },
+  );
+
+  test(
     'retains the explicitly bound backup topic in the selected scope',
     () async {
       var wire = _Wire();

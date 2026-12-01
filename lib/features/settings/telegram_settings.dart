@@ -209,6 +209,35 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 liveRegion: true,
                 child: Text(problem, style: TextStyle(color: colors.error)),
               ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.switch_account_outlined),
+              title: Text(
+                workspace.usesSecondaryAccount ? 'Zweitkonto' : 'Hauptkonto',
+              ),
+              subtitle: Text(
+                workspace.usesSecondaryAccount
+                    ? 'Verwendet die Speichergruppe des Hauptkontos.'
+                    : 'Ein Zweitkonto kann dieselbe Speichergruppe nutzen.',
+              ),
+            ),
+            OutlinedButton(
+              onPressed: inputBlocked
+                  ? null
+                  : () => _run(() async {
+                      _apiId.clear();
+                      _apiHash.clear();
+                      _input.clear();
+                      await workspace.switchAccount(
+                        secondary: !workspace.usesSecondaryAccount,
+                      );
+                    }),
+              child: Text(
+                workspace.usesSecondaryAccount
+                    ? 'Zum Hauptkonto wechseln'
+                    : 'Zum Zweitkonto wechseln',
+              ),
+            ),
             if (_working) const LinearProgressIndicator(),
             if (step == TelegramAuthStep.opening ||
                 step == TelegramAuthStep.closing ||
@@ -242,7 +271,23 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 const SizedBox(height: 16),
                 Text('Dateiablage', style: theme.textTheme.titleMedium),
               ],
-              if (state.onlineReady)
+              if (state.onlineReady && workspace.usesSecondaryAccount)
+                OutlinedButton(
+                  onPressed: _working
+                      ? null
+                      : () => _run(() async {
+                          final scope = await workspace.readGroup(
+                            vaultId: widget.vault?.id,
+                          );
+                          if (scope == null) {
+                            throw const StorageTransportException(
+                              StorageTransportProblem.forbidden,
+                            );
+                          }
+                        }),
+                  child: const Text('Gemeinsame Speichergruppe prüfen'),
+                ),
+              if (state.onlineReady && !workspace.usesSecondaryAccount)
                 OutlinedButton(
                   onPressed: _working ? null : () => _selectGroup(workspace),
                   child: Text(
@@ -523,6 +568,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   };
 
   String _setupError(Object error) => switch (error) {
+    StorageTransportException(problem: StorageTransportProblem.forbidden) =>
+      'Beide Konten müssen unterschiedliche Administratoren derselben privaten Speichergruppe sein.',
+    StorageTransportException(problem: StorageTransportProblem.unavailable) =>
+      'Warte, bis der Upload oder der Verbindungswechsel abgeschlossen ist.',
     TelegramProfileException(code: TelegramProfileError.invalidConfiguration) =>
       'Die API-ID muss eine positive Zahl sein. Der API-Hash muss aus 32 Hexadezimalzeichen bestehen.',
     TelegramProfileException(
