@@ -261,9 +261,9 @@ void main() {
     await tester.tap(find.text('Violett').last);
     await tester.pumpAndSettle();
 
-    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
-    expect(app.theme!.colorScheme.primary, const Color(0xff69439c));
-    expect(app.darkTheme!.colorScheme.primary, const Color(0xffd9bbff));
+    final theme = Theme.of(tester.element(find.text('Akzentfarbe')));
+    expect(theme.brightness, Brightness.dark);
+    expect(theme.colorScheme.primary, const Color(0xffd9bbff));
   });
 
   testWidgets(
