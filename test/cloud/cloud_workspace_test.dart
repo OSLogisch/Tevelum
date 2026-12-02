@@ -38,11 +38,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() async {
-    if (_capture.isNotEmpty) {
-      await (FontLoader(
+    await Future.wait([
+      (FontLoader(
         'Inter',
-      )..addFont(rootBundle.load('assets/fonts/Inter.ttf'))).load();
-    }
+      )..addFont(rootBundle.load('assets/fonts/Inter.ttf'))).load(),
+      (FontLoader(
+        'MaterialIcons',
+      )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load(),
+    ]);
   });
 
   testWidgets('vault cards show per-vault actions and status at iPhone width', (
@@ -242,14 +245,27 @@ Future<CloudVaultSession> _session() async {
 Future<void> _pump(WidgetTester tester, Widget child) async {
   tester.view.physicalSize = const Size(393, 852);
   tester.view.devicePixelRatio = 1;
+  tester.view.padding = const FakeViewPadding(top: 32, bottom: 14);
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPadding);
   await tester.pumpWidget(
     RepaintBoundary(
       key: const ValueKey('capture'),
       child: MaterialApp(
         theme: cloudTheme(),
-        home: Scaffold(body: CloudBackdrop(child: child)),
+        debugShowCheckedModeBanner: false,
+        home: child is CloudWorkspace
+            ? child
+            : Scaffold(
+                body: CloudBackdrop(
+                  child: SafeArea(bottom: false, child: child),
+                ),
+                bottomNavigationBar: CloudNavigationBar(
+                  selection: child is CloudGalleryPane ? 1 : 0,
+                  onSelected: (_) {},
+                ),
+              ),
       ),
     ),
   );

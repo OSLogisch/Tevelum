@@ -112,6 +112,7 @@ final class CloudTree {
   final _children = <String?, Set<String>>{};
   final _topics = <int, String>{};
   final _revisions = <String, int>{};
+  final _folderTotals = <String, ({int files, int bytes})>{};
   final _seen = <String>{};
   final _conflicts = <String>[];
   int _lastMessageId = 0;
@@ -131,6 +132,31 @@ final class CloudTree {
 
   Iterable<CloudEntry> childrenOf(String? parentId) =>
       (_children[parentId] ?? const <String>{}).map((id) => _entries[id]!);
+
+  ({int files, int bytes}) folderTotals(String id) {
+    final previous = _folderTotals[id];
+    if (previous != null) return previous;
+    final folders = <String>[id];
+    var files = 0;
+    var bytes = 0;
+    while (folders.isNotEmpty) {
+      final folder = folders.removeLast();
+      if (_folderTotals[folder] case final known?) {
+        files += known.files;
+        bytes += known.bytes;
+        continue;
+      }
+      for (final entry in childrenOf(folder)) {
+        if (entry.file case final file?) {
+          files++;
+          bytes += file.size;
+        } else {
+          folders.add(entry.id);
+        }
+      }
+    }
+    return _folderTotals[id] = (files: files, bytes: bytes);
+  }
 
   List<CloudEntry> breadcrumbs(String id) {
     final path = <CloudEntry>[];
@@ -167,6 +193,7 @@ final class CloudTree {
       _profile = profile.value;
       _profileRevision = change.messageId;
     }
+    if (edits.isNotEmpty) _folderTotals.clear();
     for (final id in edits.keys) {
       final previous = _entries.remove(id);
       if (previous == null) continue;

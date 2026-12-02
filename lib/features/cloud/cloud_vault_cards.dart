@@ -183,6 +183,7 @@ class _VaultCard extends StatelessWidget {
                   if (onQuickAccess != null)
                     PopupMenuButton<String>(
                       tooltip: 'Tresoroptionen',
+                      icon: const Icon(Icons.more_horiz),
                       onSelected: (_) => onQuickAccess!(),
                       itemBuilder: (_) => [
                         PopupMenuItem(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../services/cloud_tree.dart';
@@ -16,6 +18,8 @@ class CloudGalleryPane extends StatefulWidget {
     required this.selected,
     required this.onSelect,
     required this.onVault,
+    this.sourceVaults = const {},
+    this.onExternalGallery,
   });
 
   final CloudVaultSession session;
@@ -24,6 +28,8 @@ class CloudGalleryPane extends StatefulWidget {
   final String? selected;
   final ValueChanged<String> onSelect;
   final ValueChanged<CloudVaultRecord> onVault;
+  final Map<CloudVaultRecord, CloudVaultSession> sourceVaults;
+  final void Function(CloudVaultRecord, String)? onExternalGallery;
 
   @override
   State<CloudGalleryPane> createState() => _CloudGalleryPaneState();
@@ -34,6 +40,21 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
   bool _busy = false;
   String? _notice;
   int _limit = 60;
+  late final StreamSubscription<void> _updates;
+
+  @override
+  void initState() {
+    super.initState();
+    _updates = widget.session.updates.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_updates.cancel());
+    super.dispose();
+  }
 
   CloudVaultProfile get _profile => widget.session.tree.profile!;
 
@@ -61,48 +82,64 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
     }
   }
 
-  Future<void> _write(List<CloudGallery> galleries) => _run(
-    () => widget.session.saveProfile(
+  Future<void> _write(
+    List<CloudGallery> galleries, {
+    CloudVaultSession? target,
+  }) => _run(() {
+    final session = target ?? widget.session;
+    final profile = session.tree.profile!;
+    return session.saveProfile(
       CloudVaultProfile(
-        name: _profile.name,
-        icon: _profile.icon,
-        color: _profile.color,
+        name: profile.name,
+        icon: profile.icon,
+        color: profile.color,
         galleries: galleries,
       ),
-    ),
-  );
+    );
+  });
 
   Future<void> _edit(CloudGallery? previous) async {
-    final folders = widget.session.tree.entries.values
-        .where((entry) => entry.isFolder)
-        .toList();
+    final sources = {
+      if (previous == null) ...widget.sourceVaults,
+      widget.vault: widget.session,
+    };
+    final folders = [
+      for (final source in sources.entries)
+        for (final folder in source.value.tree.entries.values.where(
+          (entry) => entry.isFolder,
+        ))
+          (
+            vault: source.key,
+            id: folder.id,
+            path: [
+              if (sources.length > 1) source.key.name,
+              ...source.value.tree
+                  .breadcrumbs(folder.id)
+                  .map((entry) => entry.name),
+            ].join(' › '),
+          ),
+    ];
     final result =
-        await showDialog<({CloudAppearance appearance, String folderId})>(
+        await showDialog<({CloudAppearance appearance, _GalleryFolder folder})>(
           context: context,
           useRootNavigator: false,
-          builder: (_) => _GalleryEditor(
-            initial: previous,
-            folders: folders,
-            path: (id) => widget.session.tree
-                .breadcrumbs(id)
-                .map((entry) => entry.name)
-                .join(' › '),
-          ),
+          builder: (_) => _GalleryEditor(initial: previous, folders: folders),
         );
     if (!mounted || result == null) return;
     final appearance = result.appearance;
+    final target = sources[result.folder.vault]!;
     final item = (
-      id: previous?.id ?? widget.session.newGalleryId(),
+      id: previous?.id ?? target.newGalleryId(),
       name: appearance.name,
       icon: appearance.icon,
       color: appearance.color,
-      folderId: result.folderId,
+      folderId: result.folder.id,
     );
     await _write([
-      for (final gallery in _profile.galleries)
+      for (final gallery in target.tree.profile!.galleries)
         if (gallery.id == item.id) item else gallery,
       if (previous == null) item,
-    ]);
+    ], target: target);
   }
 
   Future<void> _remove(CloudGallery active) async {
@@ -157,6 +194,15 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
   @override
   Widget build(BuildContext context) {
     final active = _active;
+    final galleryLinks = [
+      for (final gallery in _profile.galleries)
+        (vault: widget.vault, gallery: gallery),
+      for (final entry in widget.sourceVaults.entries)
+        if (entry.key.id != widget.vault.id)
+          for (final gallery
+              in entry.value.tree.profile?.galleries ?? const <CloudGallery>[])
+            (vault: entry.key, gallery: gallery),
+    ];
     final accent = active == null ? cloudAccent : Color(active.color);
     final files = _files(active);
     final grouped = <DateTime, List<CloudEntry>>{};
@@ -262,17 +308,28 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
                     height: 46,
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
-                      itemCount: _profile.galleries.length,
+                      itemCount: galleryLinks.length,
                       separatorBuilder: (_, _) => const SizedBox(width: 8),
                       itemBuilder: (_, index) {
-                        final gallery = _profile.galleries[index];
+                        final link = galleryLinks[index];
+                        final gallery = link.gallery;
+                        final local = link.vault.id == widget.vault.id;
                         final color = Color(gallery.color);
-                        final selected = gallery.id == active?.id;
+                        final selected = local && gallery.id == active?.id;
                         final ink = selected ? cloudInk(color) : color;
                         return OutlinedButton.icon(
                           onPressed: selected
                               ? null
-                              : () => widget.onSelect(gallery.id),
+                              : () {
+                                  if (local) {
+                                    widget.onSelect(gallery.id);
+                                  } else {
+                                    widget.onExternalGallery?.call(
+                                      link.vault,
+                                      gallery.id,
+                                    );
+                                  }
+                                },
                           icon: Icon(cloudIcon(gallery.icon), size: 18),
                           label: Text(
                             gallery.name,
@@ -471,7 +528,7 @@ class _GalleryTile extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        cloudSize(item.file!.size),
+                        '${cloudSize(item.file!.size)} · ${cloudFileType(item.name, item.file!.mimeType)}',
                         style: const TextStyle(fontSize: 10, color: cloudMuted),
                       ),
                     ],
@@ -555,14 +612,9 @@ class _GalleryViewerState extends State<_GalleryViewer> {
 }
 
 class _GalleryEditor extends StatefulWidget {
-  const _GalleryEditor({
-    required this.initial,
-    required this.folders,
-    required this.path,
-  });
+  const _GalleryEditor({required this.initial, required this.folders});
   final CloudGallery? initial;
-  final List<CloudEntry> folders;
-  final String Function(String) path;
+  final List<_GalleryFolder> folders;
 
   @override
   State<_GalleryEditor> createState() => _GalleryEditorState();
@@ -572,7 +624,9 @@ class _GalleryEditorState extends State<_GalleryEditor> {
   late final _name = TextEditingController(text: widget.initial?.name);
   late int _icon = widget.initial?.icon ?? 3;
   late int _color = widget.initial?.color ?? cloudAccent.toARGB32();
-  late String? _folder = widget.initial?.folderId;
+  late _GalleryFolder? _folder = widget.folders
+      .where((entry) => entry.id == widget.initial?.folderId)
+      .firstOrNull;
 
   @override
   void dispose() {
@@ -583,12 +637,11 @@ class _GalleryEditorState extends State<_GalleryEditor> {
   @override
   Widget build(BuildContext context) {
     final folder = _folder;
-    final valid =
-        folder != null &&
-        widget.folders.any((entry) => entry.id == folder) &&
-        _name.text.trim().isNotEmpty;
+    final valid = folder != null && _name.text.trim().isNotEmpty;
     return AlertDialog(
       scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 24),
+      contentPadding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
       title: Text(
         widget.initial == null ? 'Neue Galerie' : 'Galerie bearbeiten',
       ),
@@ -610,6 +663,7 @@ class _GalleryEditorState extends State<_GalleryEditor> {
             CloudAppearanceControls(
               icon: _icon,
               color: _color,
+              iconOptions: const [3, 1, 4, 5, 7, 6],
               onIcon: (icon) => setState(() => _icon = icon),
               onColor: (color) => setState(() => _color = color),
             ),
@@ -620,12 +674,10 @@ class _GalleryEditorState extends State<_GalleryEditor> {
             ),
             ListTile(
               leading: const Icon(Icons.send_outlined),
-              title: Text(
-                folder == null ? 'Ordner auswählen' : widget.path(folder),
-              ),
+              title: Text(folder?.path ?? 'Ordner auswählen'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () async {
-                final selected = await showDialog<String>(
+                final selected = await showDialog<_GalleryFolder>(
                   context: context,
                   useRootNavigator: false,
                   builder: (dialog) => SimpleDialog(
@@ -633,8 +685,8 @@ class _GalleryEditorState extends State<_GalleryEditor> {
                     children: [
                       for (final folder in widget.folders)
                         SimpleDialogOption(
-                          onPressed: () => Navigator.pop(dialog, folder.id),
-                          child: Text(widget.path(folder.id)),
+                          onPressed: () => Navigator.pop(dialog, folder),
+                          child: Text(folder.path),
                         ),
                       if (widget.folders.isEmpty)
                         const Padding(
@@ -686,7 +738,7 @@ class _GalleryEditorState extends State<_GalleryEditor> {
                     icon: _icon,
                     color: _color,
                   ),
-                  folderId: folder,
+                  folder: folder,
                 ))
               : null,
           icon: const Icon(Icons.check),
@@ -696,3 +748,5 @@ class _GalleryEditorState extends State<_GalleryEditor> {
     );
   }
 }
+
+typedef _GalleryFolder = ({CloudVaultRecord vault, String id, String path});

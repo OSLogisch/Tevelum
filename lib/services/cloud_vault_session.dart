@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -30,8 +31,15 @@ final class CloudVaultSession {
     this._codec,
     SecureKey master, {
     LocalVault? journal,
+    bool watch = false,
   }) : _journal = journal,
-       _master = master.copy();
+       _master = master.copy() {
+    if (watch) {
+      _remote = _storage
+          .changes(scope)
+          .listen(_scheduleRefresh, onError: (Object _) {});
+    }
+  }
 
   final StorageTransport _storage;
   final CloudSync _sync;
@@ -40,12 +48,31 @@ final class CloudVaultSession {
   final SecureKey _master;
   Future<void> _pending = Future<void>.value();
   Future<void>? _closing;
+  StreamSubscription<StorageChange>? _remote;
+  Timer? _refreshTimer;
+  final _updates = StreamController<void>.broadcast();
+  Future<CloudThumbnail>? _previews;
 
   CloudTree get tree => _sync.tree;
   StorageScope get scope => _sync.topic.scope;
+  Stream<void> get updates => _updates.stream;
   String newGalleryId() => _codec.newId();
 
   Future<void> refresh() => _run(() => _sync.refresh(_master));
+
+  void _scheduleRefresh(StorageChange change) {
+    if (change.scope != scope ||
+        change.topicId != _sync.topic.topicId ||
+        change.kind != StorageChangeKind.document ||
+        _closing != null)
+      return;
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer(const Duration(milliseconds: 400), () {
+      if (_closing == null) {
+        unawaited(refresh().then<void>((_) {}, onError: (Object _) {}));
+      }
+    });
+  }
 
   /// Copies the legacy virtual hierarchy and authenticated Telegram manifests
   /// while leaving the old database, topic history and backups intact.
@@ -214,11 +241,7 @@ final class CloudVaultSession {
     }
     final metadata = file.revisions.single.manifest;
     final mime = metadata.mime ?? cloudMimeType(metadata.name);
-    final previews = CloudThumbnail(
-      await LocalVault.openSodium(),
-      _storage,
-      journal.directory,
-    );
+    final previews = await _previewService(journal);
     final preview = await previews.publish(
       topic: topic,
       fileId: file.objectId,
@@ -236,11 +259,7 @@ final class CloudVaultSession {
     if (message == null || local == null || _closing != null) return null;
     final key = _master.copy();
     try {
-      final previews = CloudThumbnail(
-        await LocalVault.openSodium(),
-        _storage,
-        local.directory,
-      );
+      final previews = await _previewService(local);
       final topic = (scope: scope, topicId: file.topicId);
       return await previews.load((topic: topic, messageId: message), key);
     } on Exception {
@@ -249,6 +268,11 @@ final class CloudVaultSession {
       key.dispose();
     }
   }
+
+  Future<CloudThumbnail> _previewService(LocalVault local) =>
+      _previews ??= LocalVault.openSodium().then(
+        (sodium) => CloudThumbnail(sodium, _storage, local.directory),
+      );
 
   Future<ProviderArchiveArtifacts> restore(CloudFile file) => _run(() async {
     final sodium = await LocalVault.openSodium();
@@ -424,11 +448,31 @@ final class CloudVaultSession {
     ]),
   );
 
-  Future<void> close() => _closing ??= _pending.whenComplete(_master.dispose);
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _refreshTimer?.cancel();
+    await _remote?.cancel();
+    await _pending;
+    _master.dispose();
+    try {
+      (await _previews)?.close();
+    } on Exception {
+      // No preview cache was created.
+    }
+    await _updates.close();
+  }
 
   Future<T> _run<T>(Future<T> Function() action) {
     if (_closing != null) throw StateError('Vault is locked');
-    final result = _pending.then((_) => action());
+    final result = _pending.then((_) async {
+      final previous = tree.lastMessageId;
+      try {
+        return await action();
+      } finally {
+        if (tree.lastMessageId != previous) _updates.add(null);
+      }
+    });
     _pending = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return result;
   }

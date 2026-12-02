@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -12,7 +13,13 @@ import 'storage_transport.dart';
 
 /// Media thumbnails have their own key domain and never contain source names.
 final class CloudThumbnail {
-  const CloudThumbnail(this._sodium, this._storage, this._directory);
+  CloudThumbnail(this._sodium, this._storage, this._directory);
+
+  static const _cacheBytes = 8 * 1024 * 1024;
+  final _cache = LinkedHashMap<StorageDocumentRef, _EncryptedThumbnail>();
+  final _loading = <StorageDocumentRef, Future<_EncryptedThumbnail?>>{};
+  int _cachedBytes = 0;
+  bool _closed = false;
 
   static const maxBytes = 1024 * 1024;
   static const _edge = 448;
@@ -90,6 +97,62 @@ final class CloudThumbnail {
   }
 
   Future<ui.Image?> load(StorageDocumentRef ref, SecureKey master) async {
+    if (_closed) return null;
+    final thumbnail = await _encrypted(ref);
+    if (thumbnail == null || _closed) return null;
+    final (id, bytes) = thumbnail;
+    final aead = _sodium.crypto.aeadXChaCha20Poly1305IETF;
+    final nonceEnd = _magic.length + aead.nonceBytes;
+    if (bytes.length <= nonceEnd + aead.aBytes ||
+        bytes.length > maxBytes ||
+        !hasMagic(bytes)) {
+      return null;
+    }
+    final plain = _withKey(
+      master,
+      (key) => aead.decrypt(
+        cipherText: Uint8List.sublistView(bytes, nonceEnd),
+        nonce: Uint8List.sublistView(bytes, _magic.length, nonceEnd),
+        key: key,
+        additionalData: _context(ref.topic, id),
+      ),
+    );
+    try {
+      final image = await _decode(plain);
+      if (!_closed) return image;
+      image?.dispose();
+      return null;
+    } finally {
+      plain.fillRange(0, plain.length, 0);
+    }
+  }
+
+  Future<_EncryptedThumbnail?> _encrypted(StorageDocumentRef ref) async {
+    final cached = _cache.remove(ref);
+    if (cached != null) {
+      _cache[ref] = cached;
+      return cached;
+    }
+    final outstanding = _loading[ref];
+    if (outstanding != null) return outstanding;
+    final download = _download(ref);
+    _loading[ref] = download;
+    try {
+      final result = await download;
+      if (result != null && !_closed) {
+        _cache[ref] = result;
+        _cachedBytes += result.$2.length;
+        while (_cachedBytes > _cacheBytes) {
+          _cachedBytes -= _cache.remove(_cache.keys.first)!.$2.length;
+        }
+      }
+      return result;
+    } finally {
+      _loading.remove(ref);
+    }
+  }
+
+  Future<_EncryptedThumbnail?> _download(StorageDocumentRef ref) async {
     final info = await _storage.inspectDocument(ref);
     final id = objectId(info.name);
     if (info.ref != ref || id == null) return null;
@@ -100,36 +163,21 @@ final class CloudThumbnail {
     );
     try {
       final input = await envelope.open();
-      final Uint8List bytes;
       try {
-        bytes = await input.read(maxBytes + 1);
+        final bytes = await input.read(maxBytes + 1);
+        return bytes.length <= maxBytes && hasMagic(bytes) ? (id, bytes) : null;
       } finally {
         await input.close();
-      }
-      final aead = _sodium.crypto.aeadXChaCha20Poly1305IETF;
-      final nonceEnd = _magic.length + aead.nonceBytes;
-      if (bytes.length <= nonceEnd + aead.aBytes ||
-          bytes.length > maxBytes ||
-          !hasMagic(bytes)) {
-        return null;
-      }
-      final plain = _withKey(
-        master,
-        (key) => aead.decrypt(
-          cipherText: Uint8List.sublistView(bytes, nonceEnd),
-          nonce: Uint8List.sublistView(bytes, _magic.length, nonceEnd),
-          key: key,
-          additionalData: _context(ref.topic, id),
-        ),
-      );
-      try {
-        return await _decode(plain);
-      } finally {
-        plain.fillRange(0, plain.length, 0);
       }
     } finally {
       await _storage.releaseDownloadedDocument(ref);
     }
+  }
+
+  void close() {
+    _closed = true;
+    _cache.clear();
+    _cachedBytes = 0;
   }
 
   static Future<Uint8List?> _thumbnailFromPath(String path) async {
@@ -224,3 +272,5 @@ String cloudMimeType(String name) =>
       'txt' => 'text/plain',
       _ => 'application/octet-stream',
     };
+
+typedef _EncryptedThumbnail = (String id, Uint8List bytes);

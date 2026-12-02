@@ -69,9 +69,9 @@ class CloudBackdrop extends StatelessWidget {
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
       gradient: RadialGradient(
-        center: const Alignment(0.92, -1.02),
-        radius: 0.82,
-        colors: [accent.withValues(alpha: 0.19), Colors.black],
+        center: const Alignment(0.98, -1.03),
+        radius: 0.55,
+        colors: [accent.withValues(alpha: 0.16), Colors.black],
       ),
     ),
     child: child,
@@ -126,10 +126,74 @@ IconData cloudFileIcon(String mime) => switch (mime.split('/').first) {
   _ => Icons.description_outlined,
 };
 
+String cloudFileType(String name, String mime) {
+  final dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1)
+    return name.substring(dot + 1).toUpperCase();
+  return mime == 'application/octet-stream'
+      ? 'Datei'
+      : mime.split('/').last.toUpperCase();
+}
+
 String cloudSize(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   if (bytes < 1024 * 1024 * 1024)
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+}
+
+class CloudNavigationBar extends StatelessWidget {
+  const CloudNavigationBar({
+    super.key,
+    required this.selection,
+    required this.onSelected,
+  });
+
+  final int selection;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    minimum: const EdgeInsets.fromLTRB(12, 0, 12, 9),
+    child: Center(
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 620),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(30),
+          child: NavigationBar(
+            height: 65,
+            backgroundColor: cloudPanel,
+            indicatorColor: const Color(0xff394014),
+            selectedIndex: selection,
+            onDestinationSelected: onSelected,
+            destinations: const [
+              NavigationDestination(
+                icon: Icon(Icons.folder_outlined),
+                selectedIcon: Icon(Icons.folder, color: cloudAccent),
+                label: 'Dateien',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.photo_library_outlined),
+                selectedIcon: Icon(Icons.photo_library, color: cloudAccent),
+                label: 'Galerie',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.swap_vert),
+                selectedIcon: Icon(Icons.swap_vert, color: cloudAccent),
+                label: 'Transfers',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.settings_outlined),
+                selectedIcon: Icon(Icons.settings, color: cloudAccent),
+                label: 'Einstellungen',
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }

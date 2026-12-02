@@ -13,7 +13,6 @@ import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
-import '../files/local_catalog_view.dart';
 import '../files/vault_password_dialog.dart';
 import '../files/vault_setup_dialog.dart';
 import '../settings/storage_group_dialog.dart';
@@ -60,6 +59,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
   String? _notice;
   late final StreamSubscription<TelegramAuthState> _auth;
   Object? _authorization;
+  bool _wasOnline = false;
 
   bool get _ios => Theme.of(context).platform == TargetPlatform.iOS;
   bool get _connected => widget.telegram.auth.state.onlineReady;
@@ -99,6 +99,12 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       _opened = null;
       _galleryAuthorized = false;
     }
+    if (state.onlineReady && !_wasOnline) {
+      for (final session in _sessions.values) {
+        unawaited(session.refresh().then<void>((_) {}, onError: (Object _) {}));
+      }
+    }
+    _wasOnline = state.onlineReady;
     setState(() {});
   }
 
@@ -311,7 +317,17 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
         !provision && selectedScope == null ||
         !identical(authorization, _authorization))
       return;
-    if (_records.any((record) => record.topic.scope == selectedScope)) {
+    final existing = _records
+        .where((record) => record.topic.scope == selectedScope)
+        .firstOrNull;
+    if (existing != null) {
+      if (mode == _AttachMode.legacy &&
+          await _store.usesLegacyWrapper(existing)) {
+        if (!mounted) return;
+        final password = await showLocalVaultPassword(context);
+        if (mounted && password != null) await _migrate(existing, password);
+        return;
+      }
       setState(
         () => _notice =
             'Diese Telegram-Gruppe ist bereits mit einem Tresor verbunden.',
@@ -376,25 +392,29 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       initialProfile: profile,
     );
     await _reload();
-    if (mode == _AttachMode.legacy && mounted) {
-      final session = await _unlock(record, password: password);
-      if (session == null) return;
-      final legacy = await LocalCatalog.unlock(widget.local, password);
-      try {
-        final backup = await widget.telegram.readBackupTopic();
-        final imported = await session.migrateLegacy(
-          legacy,
-          backupTopic: backup?.scope == scope ? backup?.topicId : null,
-        );
-        if (mounted)
-          setState(
-            () => _notice = '$imported verschlüsselte Dateien übernommen.',
-          );
-      } finally {
-        await legacy.close();
-      }
-    }
+    if (mode == _AttachMode.legacy && mounted) await _migrate(record, password);
   });
+
+  Future<void> _migrate(CloudVaultRecord record, String password) async {
+    final session = await _unlock(record, password: password);
+    if (session == null) return;
+    final legacy = await LocalCatalog.unlock(widget.local, password);
+    try {
+      final backup = await widget.telegram.readBackupTopic();
+      final imported = await session.migrateLegacy(
+        legacy,
+        backupTopic: backup?.scope == record.topic.scope
+            ? backup?.topicId
+            : null,
+      );
+      if (mounted)
+        setState(
+          () => _notice = '$imported verschlüsselte Dateien übernommen.',
+        );
+    } finally {
+      await legacy.close();
+    }
+  }
 
   Future<bool> _confirmRecovery(String code) async {
     var entered = '';
@@ -518,7 +538,9 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       if (mounted && epoch == _galleryEpoch && authorized && _selection == 1) {
         setState(() {
           final previous = _galleryVault;
-          _galleryVault = record;
+          _galleryVault =
+              _records.where((item) => item.id == record.id).firstOrNull ??
+              record;
           _galleryId =
               requested ?? (previous?.id == record.id ? _galleryId : null);
           _pendingGalleryVault = null;
@@ -556,7 +578,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                     children: [
                       if (opened != null && session != null)
                         CloudFiles(
-                          key: ValueKey(opened.id),
+                          key: ValueKey((opened.id, session)),
                           session: session,
                           record: opened,
                           local: _store.localTools(opened),
@@ -605,6 +627,15 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                                 ),
                                 onSelect: (id) =>
                                     unawaited(_authenticateGallery(id: id)),
+                                sourceVaults: {
+                                  for (final record in usable)
+                                    if (record.id != _galleryVault!.id &&
+                                        _sessions[record.id] != null)
+                                      record: _sessions[record.id]!,
+                                },
+                                onExternalGallery: (record, id) => unawaited(
+                                  _authenticateGallery(vault: record, id: id),
+                                ),
                               ),
                             ),
                           ],
@@ -632,30 +663,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                               workspace: widget.telegram,
                               vault: widget.local,
                             ),
-                            if (_hasLegacy)
-                              ListTile(
-                                leading: const Icon(Icons.restore),
-                                title: const Text('Bisherigen Tresor öffnen'),
-                                onTap: () => Navigator.of(context).push(
-                                  MaterialPageRoute<void>(
-                                    builder: (_) => Scaffold(
-                                      appBar: AppBar(
-                                        title: const Text('Bisheriger Tresor'),
-                                      ),
-                                      body: ListView(
-                                        padding: const EdgeInsets.all(18),
-                                        children: [
-                                          LocalCatalogView(
-                                            vault: widget.local,
-                                            telegram: widget.telegram,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              )
-                            else
+                            if (!_hasLegacy)
                               ListTile(
                                 leading: const Icon(Icons.restore),
                                 title: const Text(
@@ -675,54 +683,19 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                       ),
                     ],
                   ),
-                  if (_concealed) const ColoredBox(color: Colors.black),
+                  if (_concealed)
+                    const BlockSemantics(
+                      child: ColoredBox(color: Colors.black),
+                    ),
                 ],
               ),
             ),
           ),
         ),
       ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        minimum: const EdgeInsets.fromLTRB(12, 0, 12, 9),
-        child: Center(
-          heightFactor: 1,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 620),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(30),
-              child: NavigationBar(
-                height: 65,
-                backgroundColor: cloudPanel,
-                indicatorColor: const Color(0xff394014),
-                selectedIndex: _selection,
-                onDestinationSelected: _select,
-                destinations: const [
-                  NavigationDestination(
-                    icon: Icon(Icons.folder_outlined),
-                    selectedIcon: Icon(Icons.folder, color: cloudAccent),
-                    label: 'Dateien',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.photo_library_outlined),
-                    selectedIcon: Icon(Icons.photo_library, color: cloudAccent),
-                    label: 'Galerie',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.swap_vert),
-                    selectedIcon: Icon(Icons.swap_vert, color: cloudAccent),
-                    label: 'Transfers',
-                  ),
-                  NavigationDestination(
-                    icon: Icon(Icons.settings_outlined),
-                    selectedIcon: Icon(Icons.settings, color: cloudAccent),
-                    label: 'Einstellungen',
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+      bottomNavigationBar: CloudNavigationBar(
+        selection: _selection,
+        onSelected: _select,
       ),
     );
   }

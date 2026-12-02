@@ -229,6 +229,9 @@ final class _History implements StorageTransport, CloudMetadataHistory {
   final _additionalTopics = <StorageTopic>[];
 
   @override
+  Stream<StorageChange> changes(StorageScope scope) => const Stream.empty();
+
+  @override
   Future<StorageGroup> inspectGroup(StorageScope scope) async => StorageGroup(
     scope: scope,
     title: 'Fixture',

@@ -107,12 +107,14 @@ class CloudAppearanceControls extends StatelessWidget {
     required this.color,
     required this.onIcon,
     required this.onColor,
+    this.iconOptions,
   });
 
   final int icon;
   final int color;
   final ValueChanged<int> onIcon;
   final ValueChanged<int> onColor;
+  final List<int>? iconOptions;
 
   static const _icons = [
     'Schild',
@@ -144,7 +146,9 @@ class CloudAppearanceControls extends StatelessWidget {
         spacing: 5,
         runSpacing: 5,
         children: [
-          for (final (index, glyph) in cloudIcons.indexed)
+          for (final index
+              in iconOptions ??
+                  List.generate(cloudIcons.length, (index) => index))
             IconButton.outlined(
               tooltip: _icons[index],
               onPressed: () => onIcon(index),
@@ -154,19 +158,21 @@ class CloudAppearanceControls extends StatelessWidget {
                 ),
                 foregroundColor: index == icon ? Color(color) : Colors.white,
               ),
-              icon: Icon(glyph),
+              icon: Icon(cloudIcons[index]),
             ),
         ],
       ),
       const SizedBox(height: 15),
       const Text('Farbe', style: TextStyle(fontWeight: FontWeight.w700)),
       Wrap(
-        spacing: 4,
+        spacing: 3,
         children: [
           for (final (index, paint) in cloudColors.indexed)
             IconButton(
               tooltip: _colors[index],
               onPressed: () => onColor(paint.toARGB32()),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 39, height: 44),
               icon: CircleAvatar(
                 radius: 12,
                 backgroundColor: paint,

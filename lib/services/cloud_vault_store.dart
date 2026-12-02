@@ -179,6 +179,7 @@ final class CloudVaultStore {
         codec,
         master,
         journal: _wrapper(record.topic.scope),
+        watch: true,
       );
       await session.refresh();
       if (session.tree.profile == null) throw _unavailable;
@@ -406,6 +407,14 @@ final class CloudVaultStore {
       LocalVault(directory: () => _directory(scope));
   LocalVault localTools(CloudVaultRecord record) =>
       _wrapper(record.topic.scope);
+
+  Future<bool> usesLegacyWrapper(CloudVaultRecord record) async {
+    if (!await _local.exists()) return false;
+    final original = await _local.readWrapper();
+    final registered = await _wrapper(record.topic.scope).readWrapper();
+    return original.length == registered.length &&
+        original.indexed.every((byte) => byte.$2 == registered[byte.$1]);
+  }
 
   Future<Directory> _directory(StorageScope scope) async =>
       Directory.fromUri((await _root()).uri.resolve('${_folder(scope)}/'));

@@ -161,7 +161,14 @@ class _MobileFileActionsState extends State<MobileFileActions> {
       if (mounted)
         setState(() => _notice = 'Die Dateioperation ist fehlgeschlagen.');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+        if (widget.compact && _notice != null) {
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(SnackBar(content: Text(_notice!)));
+        }
+      }
     }
   }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -52,11 +53,26 @@ class _CloudFilesState extends State<CloudFiles> {
   bool _busy = false;
   String? _notice;
   int _limit = 60;
+  late final StreamSubscription<void> _updates;
 
   CloudTree get _tree => widget.session.tree;
 
   @override
+  void initState() {
+    super.initState();
+    _updates = widget.session.updates.listen((_) {
+      if (!mounted) return;
+      if (_folder != null && !_tree.entries.containsKey(_folder)) {
+        _navigate(null);
+      } else {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    unawaited(_updates.cancel());
     _search.dispose();
     super.dispose();
   }
@@ -606,11 +622,13 @@ class _CloudFilesState extends State<CloudFiles> {
     final icon = file == null
         ? Icons.folder_outlined
         : cloudFileIcon(file.mimeType);
-    final subtitle = file == null
-        ? '${_tree.childrenOf(entry.id).length} Einträge'
-        : '${cloudSize(file.size)} · ${entry.name.split('.').last.toUpperCase()}';
+    final totals = file == null ? _tree.folderTotals(entry.id) : null;
+    final subtitle = totals == null
+        ? '${cloudSize(file!.size)} · ${cloudFileType(entry.name, file.mimeType)}'
+        : '${totals.files} Dateien · ${cloudSize(totals.bytes)}';
     final menu = PopupMenuButton<_Action>(
       tooltip: 'Optionen für ${entry.name}',
+      icon: const Icon(Icons.more_horiz),
       enabled: !_busy && widget.connected,
       onSelected: (action) => _act(action, entry),
       itemBuilder: (_) => const [

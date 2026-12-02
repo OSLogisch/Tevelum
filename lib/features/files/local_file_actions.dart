@@ -229,7 +229,14 @@ class _LocalFileActionsState extends State<LocalFileActions> {
       if (mounted)
         setState(() => _status = 'Die Dateioperation ist fehlgeschlagen.');
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted) {
+        setState(() => _working = false);
+        if (widget.compact && _status != null) {
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(SnackBar(content: Text(_status!)));
+        }
+      }
     }
   }
 

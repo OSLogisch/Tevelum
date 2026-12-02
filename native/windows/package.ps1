@@ -65,7 +65,7 @@ try {
     & $flutter pub get --enforce-lockfile
     if ($LASTEXITCODE -ne 0) { throw 'Flutter dependency resolution failed' }
     # Flutter 3.41.6 skips regenerating the release plugin registrant with --no-pub.
-    & $flutter build windows --release --dart-define=TEVELUM_WINDOWS_FILE_PATHS_APPROVED=true
+    & $flutter build windows --release --dart-define=TEVELUM_WINDOWS_FILE_PATHS_APPROVED=true --dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true
     if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows release build failed' }
     if ((Get-FileHash -LiteralPath pubspec.lock -Algorithm SHA256).Hash -ne $lockfile) {
         throw 'pubspec.lock changed during Windows release packaging'
