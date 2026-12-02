@@ -227,38 +227,42 @@ void main() {
     expect(fixture.wire.requests.last['@type'], 'setAuthenticationPhoneNumber');
   });
 
-  testWidgets('a late phone response stays correlated without resubmission', (
-    tester,
-  ) async {
-    try {
-      await auth.start(fixture.profileId);
-      final wire = fixture.wire;
-      wire.auth('WaitPhoneNumber');
-      await fixture.until(TelegramAuthStep.phone);
-      const requestType = 'setAuthenticationPhoneNumber';
-      wire.deferred.add(requestType);
+  test('a late phone response stays correlated without resubmission', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    const requestType = 'setAuthenticationPhoneNumber';
+    wire.deferred.add(requestType);
 
-      var finished = false;
-      final submission = auth
-          .submitPhone('+491234567890')
-          .then((_) => finished = true);
-      await tester.pump(const Duration(seconds: 31));
-      expect(finished, isFalse);
-      expect(auth.state.problem, isNull);
-      await expectLater(auth.submitPhone('+491234567890'), throwsStateError);
+    var finished = false;
+    final submission = runZoned(
+      () => auth.submitPhone('+491234567890').then((_) => finished = true),
+      zoneSpecification: ZoneSpecification(
+        // Expire the generic TDLib deadline without waiting in real time.
+        createTimer: (self, parent, zone, duration, callback) =>
+            parent.createTimer(
+              zone,
+              duration == const Duration(seconds: 30)
+                  ? Duration.zero
+                  : duration,
+              callback,
+            ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(finished, isFalse);
+    expect(auth.state.problem, isNull);
+    await expectLater(auth.submitPhone('+491234567890'), throwsStateError);
 
-      final request = wire.requests
-          .where((r) => r['@type'] == requestType)
-          .single;
-      wire.auth('WaitCode');
-      wire.respond(request, {'@type': 'ok'});
-      await tester.pump();
-      await submission;
-      expect(auth.state.step, TelegramAuthStep.code);
-      expect(auth.state.problem, isNull);
-    } finally {
-      await auth.close();
-    }
+    final request = wire.requests
+        .where((r) => r['@type'] == requestType)
+        .single;
+    wire.auth('WaitCode');
+    wire.respond(request, {'@type': 'ok'});
+    await submission.timeout(const Duration(seconds: 2));
+    await fixture.until(TelegramAuthStep.code);
+    expect(auth.state.problem, isNull);
   });
 
   test('working offline releases an outstanding phone request', () async {
