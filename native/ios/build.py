@@ -292,6 +292,15 @@ def app_metadata(bundle):
 def verify_app(bundle):
     info, binary = app_metadata(bundle)
     check_symbols(binary)
+    assets = bundle / "Assets.car"
+    for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+        icon = info.get(key, {}).get("CFBundlePrimaryIcon", {})
+        files = icon.get("CFBundleIconFiles", [])
+        if (icon.get("CFBundleIconName") != "AppIcon" or not files
+                or any(not any(bundle.glob(f"{name}*.png")) for name in files)):
+            raise ValueError(f"Missing compiled AppIcon resources for {key}.")
+    if not assets.is_file() or not assets.stat().st_size:
+        raise ValueError("Missing compiled iOS asset catalog.")
     frameworks = bundle / "Frameworks"
     modules = [framework / framework.stem for framework in sorted(frameworks.glob("*.framework"))]
     modules.extend(sorted(frameworks.glob("*.dylib")))

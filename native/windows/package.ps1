@@ -34,6 +34,25 @@ function Assert-X64Pe([string] $Path) {
     }
 }
 
+function Assert-EmbeddedAppIcon([string] $Executable, [string] $Icon) {
+    $ico = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Icon).Path)
+    $count = [BitConverter]::ToUInt16($ico, 4)
+    $image = $null
+    for ($entry = 0; $entry -lt $count; $entry++) {
+        $index = 6 + 16 * $entry
+        if ($ico[$index] -eq 0 -and $ico[$index + 1] -eq 0) {
+            $size = [BitConverter]::ToUInt32($ico, $index + 8)
+            $offset = [BitConverter]::ToUInt32($ico, $index + 12)
+            $image = [Convert]::ToHexString($ico, $offset, $size)
+            break
+        }
+    }
+    $exe = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Executable).Path)
+    if (!$image -or ![Convert]::ToHexString($exe).Contains($image)) {
+        throw "Missing embedded 256px Tevelum icon: $Executable"
+    }
+}
+
 function Assert-NonEmptyFile([string] $Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or
         (Get-Item -LiteralPath $Path).Length -lt 1) {
@@ -78,6 +97,7 @@ try {
         Assert-NonEmptyFile "$bundle/$file"
     }
     Assert-X64Pe "$bundle/tevelum.exe"
+    Assert-EmbeddedAppIcon "$bundle/tevelum.exe" 'windows/runner/resources/app_icon.ico'
     Get-ChildItem -LiteralPath $bundle -Filter '*.dll' -File -Recurse | ForEach-Object {
         Assert-X64Pe $_.FullName
     }

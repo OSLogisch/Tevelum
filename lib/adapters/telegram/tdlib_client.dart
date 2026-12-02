@@ -93,11 +93,17 @@ class TdlibAuthState {
 }
 
 class TdlibRequestError implements Exception {
-  const TdlibRequestError(this.code, {this.retryAfter, this.authProblem});
+  const TdlibRequestError(
+    this.code, {
+    this.retryAfter,
+    this.authProblem,
+    this.groupCreationRestricted = false,
+  });
 
   final int code;
   final Duration? retryAfter;
   final TdlibAuthProblem? authProblem;
+  final bool groupCreationRestricted;
 
   @override
   String toString() => 'TDLib request failed ($code)';
@@ -128,6 +134,9 @@ class TdlibRequestError implements Exception {
     final seconds = waitMatch != null ? int.parse(waitMatch.group(1)!) : null;
     return TdlibRequestError(
       code is int ? code : 0,
+      groupCreationRestricted:
+          requestType == 'createNewSupergroupChat' &&
+          (message == 'USER_RESTRICTED' || message == 'CHAT_ADMIN_REQUIRED'),
       retryAfter: seconds == null ? null : Duration(seconds: seconds),
       authProblem: problem,
     );
@@ -185,7 +194,7 @@ class TdlibClient {
   final _pending =
       <
         int,
-        ({Completer<TdlibJson> reply, Timer timeout, String requestType})
+        ({Completer<TdlibJson> reply, Timer? timeout, String requestType})
       >{};
   TdlibWire? _wire;
   StreamSubscription<TdlibJson>? _subscription;
@@ -228,7 +237,14 @@ class TdlibClient {
   Future<TdlibJson> request(
     TdlibJson request, {
     Duration timeout = const Duration(seconds: 30),
-  }) {
+  }) => _request(request, timeout);
+
+  /// Login requests can outlive the normal application request deadline.
+  /// Closing the client still rejects the outstanding request.
+  Future<TdlibJson> requestWithNativeDeadline(TdlibJson request) =>
+      _request(request, null);
+
+  Future<TdlibJson> _request(TdlibJson request, Duration? timeout) {
     if (!_started ||
         _closing ||
         _closed.isCompleted ||
@@ -244,23 +260,25 @@ class TdlibClient {
         type.startsWith('setLog') ||
         request.containsKey('@client_id') ||
         request.containsKey('@extra') ||
-        timeout <= Duration.zero) {
+        (timeout != null && timeout <= Duration.zero)) {
       return Future.error(ArgumentError('Invalid TDLib request'));
     }
 
     final id = ++_requestId;
     final reply = Completer<TdlibJson>();
-    final timer = Timer(timeout, () {
-      _pending.remove(id);
-      reply.completeError(TimeoutException('TDLib request timed out'));
-    });
+    final timer = timeout == null
+        ? null
+        : Timer(timeout, () {
+            _pending.remove(id);
+            reply.completeError(TimeoutException('TDLib request timed out'));
+          });
     _pending[id] = (reply: reply, timeout: timer, requestType: type);
     try {
       _wire!.send({...request, '@extra': id});
     } catch (_) {
       final pending = _pending.remove(id);
       if (pending != null) {
-        pending.timeout.cancel();
+        pending.timeout?.cancel();
         reply.completeError(const TdlibUnavailable());
       }
     }
@@ -316,7 +334,7 @@ class TdlibClient {
       final id = message['@extra'];
       final pending = id is int ? _pending.remove(id) : null;
       if (pending != null) {
-        pending.timeout.cancel();
+        pending.timeout?.cancel();
         if (type == 'error') {
           pending.reply.completeError(
             TdlibRequestError._fromJson(message, pending.requestType),
@@ -342,7 +360,7 @@ class TdlibClient {
 
   void _rejectPending() {
     for (final pending in _pending.values) {
-      pending.timeout.cancel();
+      pending.timeout?.cancel();
       pending.reply.completeError(const TdlibUnavailable());
     }
     _pending.clear();

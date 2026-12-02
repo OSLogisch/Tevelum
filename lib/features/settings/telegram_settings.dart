@@ -29,6 +29,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   final _input = TextEditingController();
   var _autoOpen = true;
   var _working = false;
+  var _cancellingLogin = false;
   var _configured = false;
   String? _error;
   StorageScope? _scope;
@@ -78,6 +79,19 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       if (mounted) setState(() => _error = _setupError(error));
     } finally {
       if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _cancelLogin(TelegramWorkspace workspace) async {
+    if (_cancellingLogin) return;
+    setState(() => _cancellingLogin = true);
+    try {
+      await workspace.workOffline();
+      await _refreshProfile();
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = _setupError(error));
+    } finally {
+      if (mounted) setState(() => _cancellingLogin = false);
     }
   }
 
@@ -156,12 +170,14 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       builder: (context, snapshot) {
         final state = snapshot.data ?? auth.state;
         final step = state.step;
+        final working =
+            _working || auth.phoneRequestPending || _cancellingLogin;
         final enteringPhone =
             step == TelegramAuthStep.phone || _changePhoneFrom == step;
         final problem = _problem(state.problem);
         final registration = auth.testRegistrationTerms;
         void submitLogin() {
-          if (_working) return;
+          if (working) return;
           _run(() async {
             final input = _input.text;
             _input.clear();
@@ -213,7 +229,8 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 liveRegion: true,
                 child: Text(problem, style: TextStyle(color: colors.error)),
               ),
-            if (_working) const LinearProgressIndicator(),
+            if (working) const LinearProgressIndicator(),
+            if (auth.phoneRequestPending) const Text('Warte auf Telegram …'),
             if (step == TelegramAuthStep.opening ||
                 step == TelegramAuthStep.closing ||
                 step == TelegramAuthStep.loggingOut)
@@ -248,7 +265,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               ],
               if (state.onlineReady)
                 OutlinedButton(
-                  onPressed: _working ? null : () => _selectGroup(workspace),
+                  onPressed: working ? null : () => _selectGroup(workspace),
                   child: Text(
                     _scope?.accountId == state.accountId
                         ? 'Andere Speichergruppe auswählen'
@@ -257,7 +274,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 ),
               if (state.onlineReady && _scope?.accountId == state.accountId)
                 OutlinedButton(
-                  onPressed: _working
+                  onPressed: working
                       ? null
                       : () {
                           final active = workspace.storage;
@@ -290,7 +307,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               else
                 const Text('Telegram hat noch keinen QR-Code bereitgestellt.'),
               TextButton(
-                onPressed: _working ? null : () => _run(auth.restartPhoneLogin),
+                onPressed: working ? null : () => _run(auth.restartPhoneLogin),
                 child: const Text('Mit Telefonnummer anmelden'),
               ),
             ] else if (enteringPhone ||
@@ -299,7 +316,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               TextField(
                 key: ValueKey((step, enteringPhone)),
                 controller: _input,
-                enabled: !_working,
+                enabled: !working,
                 obscureText: !enteringPhone,
                 autocorrect: false,
                 enableSuggestions: false,
@@ -329,12 +346,12 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               ),
               const SizedBox(height: 8),
               FilledButton(
-                onPressed: _working ? null : submitLogin,
+                onPressed: working ? null : submitLogin,
                 child: const Text('Weiter'),
               ),
             ] else if (registration != null)
               FilledButton(
-                onPressed: _working
+                onPressed: working
                     ? null
                     : () => _run(() async {
                         final accepted = await showDialog<bool>(
@@ -375,7 +392,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               )
             else if (_configured)
               FilledButton(
-                onPressed: _working ? null : () => _run(workspace.start),
+                onPressed: working ? null : () => _run(workspace.start),
                 child: Text(
                   state.problem == TelegramAuthProblem.sessionRevoked
                       ? 'Erneut bei Telegram anmelden'
@@ -406,13 +423,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               ),
               SwitchListTile.adaptive(
                 value: _autoOpen,
-                onChanged: _working
+                onChanged: working
                     ? null
                     : (value) => setState(() => _autoOpen = value),
                 title: const Text('Telegram beim Start öffnen'),
               ),
               FilledButton(
-                onPressed: _working
+                onPressed: working
                     ? null
                     : () => _run(() async {
                         await workspace.configure(
@@ -432,7 +449,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               TextButton.icon(
                 icon: const Icon(Icons.qr_code_rounded),
                 label: const Text('Mit QR-Code anmelden'),
-                onPressed: _working
+                onPressed: working
                     ? null
                     : () {
                         _input.clear();
@@ -442,7 +459,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               ),
               if (step != TelegramAuthStep.phone)
                 TextButton(
-                  onPressed: _working
+                  onPressed: working
                       ? null
                       : () {
                           _input.clear();
@@ -482,29 +499,35 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
                 value: _autoOpen,
-                onChanged: _working
+                onChanged: working
                     ? null
                     : (value) => _run(() => workspace.setAutoOpen(value)),
                 title: const Text('Telegram beim Start öffnen'),
               ),
               OutlinedButton(
-                onPressed: _working ? null : () => _run(workspace.workOffline),
+                onPressed: _cancellingLogin
+                    ? null
+                    : auth.phoneRequestPending
+                    ? () => _cancelLogin(workspace)
+                    : working
+                    ? null
+                    : () => _run(workspace.workOffline),
                 child: const Text('Offline arbeiten'),
               ),
               if (step == TelegramAuthStep.ready)
                 OutlinedButton(
-                  onPressed: _working ? null : () => _run(auth.logout),
+                  onPressed: working ? null : () => _run(auth.logout),
                   child: const Text('Von Telegram abmelden'),
                 ),
               TextButton(
-                onPressed: _working ? null : () => _remove(workspace),
+                onPressed: working ? null : () => _remove(workspace),
                 child: const Text('Nur von diesem Gerät entfernen'),
               ),
             ],
             if (_scope case final scope? when workspace.canReadGroup(scope))
               if (widget.vault case final vault?)
                 OutlinedButton.icon(
-                  onPressed: _working
+                  onPressed: working
                       ? null
                       : () => showOfflineRemoteCatalog(
                           context,

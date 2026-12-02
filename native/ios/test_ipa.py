@@ -28,8 +28,18 @@ class UnsignedPackageTest(unittest.TestCase):
                 "CFBundleExecutable": "Runner",
                 "CFBundleSupportedPlatforms": ["iPhoneOS"],
                 "UIDeviceFamily": [1, 2],
+                **{key: {"CFBundlePrimaryIcon": {
+                    "CFBundleIconName": "AppIcon",
+                    "CFBundleIconFiles": [name],
+                }} for key, name in (
+                    ("CFBundleIcons", "AppIcon60x60"),
+                    ("CFBundleIcons~ipad", "AppIcon76x76"),
+                )},
             }),
             "Runner": b"runner with native libraries linked in",
+            "Assets.car": b"asset catalog",
+            "AppIcon60x60@2x.png": b"iphone icon",
+            "AppIcon76x76@2x~ipad.png": b"ipad icon",
             "Frameworks/App.framework/App": b"AOT code",
             "Frameworks/Flutter.framework/Flutter": b"Flutter engine",
             "Frameworks/App.framework/flutter_assets/AssetManifest.bin": b"assets",
@@ -132,6 +142,9 @@ class UnsignedPackageTest(unittest.TestCase):
             verify_app(self.app)
             dependency = "@rpath/Missing.framework/Missing"
             with self.assertRaisesRegex(ValueError, "unbundled dependency"):
+                verify_app(self.app)
+            (self.app / "AppIcon60x60@2x.png").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing compiled AppIcon"):
                 verify_app(self.app)
 
 

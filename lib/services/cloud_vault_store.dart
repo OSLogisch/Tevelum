@@ -90,11 +90,16 @@ final class CloudVaultStore {
         !group.canSendDocuments) {
       throw const StorageTransportException(StorageTransportProblem.forbidden);
     }
-    final topic =
-        await _findTopic(storage, scope) ??
-        (initialProfile == null
-            ? throw _unavailable
-            : await storage.createTopic(scope, metadataTopic));
+    var topic = await _findTopic(storage, scope);
+    if (topic == null) {
+      if (initialProfile == null) throw _unavailable;
+      if (!group.canCreateTopics) {
+        throw const StorageTransportException(
+          StorageTransportProblem.forbidden,
+        );
+      }
+      topic = await storage.createTopic(scope, metadataTopic);
+    }
     if (topic.ref.scope != scope ||
         topic.isGeneral ||
         topic.isHidden ||
