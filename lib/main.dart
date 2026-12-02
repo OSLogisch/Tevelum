@@ -14,6 +14,7 @@ final _telegramTestDc =
 
 void main(List<String> arguments) => runApp(
   TevelumApp(
+    cloud: true,
     vault: _telegramTestDc
         ? const LocalVault(directory: _testVaultDirectory)
         : const LocalVault(),

@@ -17,6 +17,7 @@ dependencies:
     path: packages/tvl_core
   flutter:
     sdk: flutter
+  qr: 3.0.2
 
 dev_dependencies:
   crypto: ^3.0.7
@@ -27,3 +28,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/fonts/Inter-OFL.txt
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter.ttf

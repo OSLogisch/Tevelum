@@ -193,6 +193,40 @@ void main() {
 
   tearDown(() => auth.dispose());
 
+  test('switches from phone code to QR and restarts login by phone', () async {
+    const qrLink = 'tg://login?token=fixture';
+    await auth.start(fixture.profileId);
+    final first = fixture.wire;
+    first.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    await auth.submitPhone('+491234567890');
+    first.auth('WaitCode');
+    await fixture.until(TelegramAuthStep.code);
+
+    await auth.requestQrLogin();
+    expect(first.requests.last['@type'], 'requestQrCodeAuthentication');
+    first.auth('WaitOtherDeviceConfirmation', {'link': qrLink});
+    await fixture.until(TelegramAuthStep.qr);
+    first.connection('Ready');
+    expect(auth.state.qrLink, qrLink);
+    expect(auth.submitPhone('+491234567890'), throwsStateError);
+
+    first.deferred.add('logOut');
+    final switching = auth.restartPhoneLogin();
+    final logout = first.requests.last;
+    expect(logout['@type'], 'logOut');
+    first.respond(logout, {'@type': 'ok'});
+    first.auth('LoggingOut');
+    await first.finish();
+    await switching;
+    expect(fixture.wires, hasLength(2));
+    fixture.wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    expect(auth.state.qrLink, isNull);
+    await auth.submitPhone('+491234567890');
+    expect(fixture.wire.requests.last['@type'], 'setAuthenticationPhoneNumber');
+  });
+
   test(
     'test-DC authorization rejects production phone numbers locally',
     () async {

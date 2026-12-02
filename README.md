@@ -1,15 +1,14 @@
 # Tevelum
 
-Tevelum ist ein verschlüsselter, lokal nutzbarer Dateimanager für Windows,
-Android, iPhone und iPad. Die App erstellt portable TVL-Dateien und kann
-ein privates Telegram-Forum über TDLib als Transport verwenden. Der
-Wiederherstellungscode des Tresors und die Telegram-Sitzung bleiben getrennt.
+Tevelum verwaltet verschlüsselte Dateien und Galerien in privaten
+Telegram-Foren über TDLib. Jeder Cloud-Tresor hat einen eigenen
+Wiederherstellungscode und verwendet weiterhin das portable TVL-Dateiformat.
+Die App unterstützt Windows, Android, iPhone und iPad.
 
 - [Installation und native Builds](docs/INSTALLATION.md)
 - [TVL-Dateien wiederherstellen](docs/RECOVERY.md)
 - [Implementierungs- und Abnahmestand](docs/PROGRESS.md)
 - [Verbindliche Spezifikation](MASTERPLAN.md)
 
-Die aktuelle Entwicklungsversion wird mit deaktiviertem Telegram-Livebetrieb
-gebaut. Das Freigabeverfahren und die offenen Gerätetests stehen im
-Implementierungsstand.
+Die iOS-Produktions-IPA verwendet die öffentlichen Telegram-Server. Der
+separate Testserver-Build verwendet eigene lokale Daten und Profile.

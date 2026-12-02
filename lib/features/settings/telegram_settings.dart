@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr/qr.dart';
 
 import '../../adapters/platform/device_secret_store.dart';
 
@@ -31,6 +32,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   var _configured = false;
   String? _error;
   StorageScope? _scope;
+  TelegramAuthStep? _changePhoneFrom;
 
   @override
   void initState() {
@@ -154,18 +156,25 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       builder: (context, snapshot) {
         final state = snapshot.data ?? auth.state;
         final step = state.step;
+        final enteringPhone =
+            step == TelegramAuthStep.phone || _changePhoneFrom == step;
         final problem = _problem(state.problem);
         final registration = auth.testRegistrationTerms;
         void submitLogin() {
           if (_working) return;
-          _run(() {
+          _run(() async {
             final input = _input.text;
             _input.clear();
-            return switch (step) {
-              TelegramAuthStep.phone => auth.submitPhone(input),
-              TelegramAuthStep.code => auth.submitCode(input),
-              _ => auth.submitPassword(input),
-            };
+            if (enteringPhone) {
+              await auth.submitPhone(input);
+              if (mounted && auth.state.problem == null) {
+                setState(() => _changePhoneFrom = null);
+              }
+              return;
+            }
+            await (step == TelegramAuthStep.code
+                ? auth.submitCode(input)
+                : auth.submitPassword(input));
           });
         }
 
@@ -263,23 +272,46 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                         },
                   child: const Text('Themen der Speichergruppe'),
                 ),
-            ] else if (step == TelegramAuthStep.phone ||
+            ] else if (step == TelegramAuthStep.qr) ...[
+              const Text(
+                'Scanne den QR-Code in Telegram unter Einstellungen → Geräte.',
+              ),
+              if (_loginCode(state.qrLink) case final image?)
+                Align(
+                  child: Semantics(
+                    image: true,
+                    label: 'QR-Code zur Telegram-Anmeldung',
+                    child: CustomPaint(
+                      size: const Size.square(200),
+                      painter: _LoginQrPainter(image),
+                    ),
+                  ),
+                )
+              else
+                const Text('Telegram hat noch keinen QR-Code bereitgestellt.'),
+              TextButton(
+                onPressed: _working ? null : () => _run(auth.restartPhoneLogin),
+                child: const Text('Mit Telefonnummer anmelden'),
+              ),
+            ] else if (enteringPhone ||
                 step == TelegramAuthStep.code ||
                 step == TelegramAuthStep.password) ...[
               TextField(
-                key: ValueKey(step),
+                key: ValueKey((step, enteringPhone)),
                 controller: _input,
                 enabled: !_working,
-                obscureText: step != TelegramAuthStep.phone,
+                obscureText: !enteringPhone,
                 autocorrect: false,
                 enableSuggestions: false,
-                keyboardType: switch (step) {
+                keyboardType: switch (enteringPhone
+                    ? TelegramAuthStep.phone
+                    : step) {
                   TelegramAuthStep.phone => TextInputType.phone,
                   TelegramAuthStep.code when isIOS => TextInputType.number,
                   _ => TextInputType.text,
                 },
                 autofillHints: isIOS
-                    ? switch (step) {
+                    ? switch (enteringPhone ? TelegramAuthStep.phone : step) {
                         TelegramAuthStep.phone => const [
                           AutofillHints.telephoneNumber,
                         ],
@@ -291,7 +323,9 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                     : null,
                 textInputAction: isIOS ? TextInputAction.go : null,
                 onSubmitted: isIOS ? (_) => submitLogin() : null,
-                decoration: InputDecoration(labelText: _label(state)),
+                decoration: InputDecoration(
+                  labelText: enteringPhone ? _phoneLabel : _label(state),
+                ),
               ),
               const SizedBox(height: 8),
               FilledButton(
@@ -394,6 +428,34 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 child: const Text('Telegram verbinden'),
               ),
             ],
+            if (state.canRequestQr) ...[
+              TextButton.icon(
+                icon: const Icon(Icons.qr_code_rounded),
+                label: const Text('Mit QR-Code anmelden'),
+                onPressed: _working
+                    ? null
+                    : () {
+                        _input.clear();
+                        setState(() => _changePhoneFrom = null);
+                        _run(auth.requestQrLogin);
+                      },
+              ),
+              if (step != TelegramAuthStep.phone)
+                TextButton(
+                  onPressed: _working
+                      ? null
+                      : () {
+                          _input.clear();
+                          setState(
+                            () =>
+                                _changePhoneFrom = enteringPhone ? null : step,
+                          );
+                        },
+                  child: Text(
+                    enteringPhone ? 'Zurück' : 'Mit Telefonnummer anmelden',
+                  ),
+                ),
+            ],
             TextButton.icon(
               icon: const Icon(Icons.copy_rounded),
               label: const Text('Verbindungsdiagnose kopieren'),
@@ -472,9 +534,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   }
 
   static const _telegramTwoFactorLabel = 'Telegram-2FA-Passwort';
+  static const _phoneLabel = 'Telefonnummer mit Ländervorwahl';
 
   String _label(TelegramAuthState state) => switch (state.step) {
-    TelegramAuthStep.phone => 'Telefonnummer mit Ländervorwahl',
+    TelegramAuthStep.phone => _phoneLabel,
     TelegramAuthStep.password => _telegramTwoFactorLabel,
     _ => switch (state.code?.delivery) {
       TelegramCodeDelivery.telegram => 'Bestätigungscode aus Telegram',
@@ -546,4 +609,54 @@ class _TelegramSettingsState extends State<TelegramSettings> {
       'Telegram hat nicht rechtzeitig geantwortet.',
     _ => 'Die Telegram-Sitzung ist derzeit nicht verfügbar.',
   };
+}
+
+QrImage? _loginCode(String? link) {
+  if (link == null ||
+      link.length > 512 ||
+      !RegExp(r'^tg://login\?token=[A-Za-z0-9_-]+$').hasMatch(link)) {
+    return null;
+  }
+  return QrImage(
+    QrCode.fromData(data: link, errorCorrectLevel: QrErrorCorrectLevel.M),
+  );
+}
+
+final class _LoginQrPainter extends CustomPainter {
+  const _LoginQrPainter(this.image);
+
+  final QrImage image;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bounds = Offset.zero & size;
+    canvas.drawRect(bounds, Paint()..color = Colors.white);
+    const quietZone = 4;
+    final scale = (size.shortestSide / (image.moduleCount + quietZone * 2))
+        .floorToDouble();
+    if (scale == 0) return;
+    final half = image.moduleCount * scale / 2;
+    final start = bounds.center - Offset(half, half);
+    final module = Paint()
+      ..color = Colors.black
+      ..isAntiAlias = false;
+    for (var row = 0; row < image.moduleCount; row++) {
+      for (var column = 0; column < image.moduleCount; column++) {
+        if (image.isDark(row, column)) {
+          canvas.drawRect(
+            Rect.fromLTWH(
+              start.dx + column * scale,
+              start.dy + row * scale,
+              scale,
+              scale,
+            ),
+            module,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_LoginQrPainter oldDelegate) => image != oldDelegate.image;
 }

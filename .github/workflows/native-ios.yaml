@@ -132,7 +132,7 @@ jobs:
           staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
           trap 'rm -rf "$staging"' EXIT
           for variant in "${variants[@]}"; do
-            args=(--release --no-codesign)
+            args=(--release --no-codesign --dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
             package=build/tevelum-ios-arm64-unsigned
             ipa=Tevelum.ipa
             if [ "$variant" = telegram-test ]; then

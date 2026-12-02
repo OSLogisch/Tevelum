@@ -3,13 +3,20 @@ import 'dart:io';
 
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../services/cloud_metadata.dart';
+import '../../services/cloud_thumbnail.dart';
 import '../../services/storage_transport.dart';
 import 'tdlib_client.dart';
 
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
 final class TdlibStorageTransport
-    implements StorageTransport, StorageTopicLookup, BoundedStorageDownloads {
+    implements
+        StorageTransport,
+        StorageTopicLookup,
+        BoundedStorageDownloads,
+        CloudMetadataHistory,
+        CloudGroupProvisioning {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -23,7 +30,7 @@ final class TdlibStorageTransport
   static final _clientDownloads =
       Expando<Map<StorageDocumentRef, _DownloadLease>>();
   static final _validName = RegExp(
-    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb])$',
+    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mbit])$',
   );
 
   final TdlibClient _client;
@@ -37,6 +44,22 @@ final class TdlibStorageTransport
   final _downloadOwner = Object();
   Map<StorageDocumentRef, _DownloadLease> get _downloads =>
       _clientDownloads[_client] ??= {};
+
+  @override
+  Future<StorageGroup> createStorageGroup(String title) => _mapped(() async {
+    _validateTopicName(title);
+    final response = await _request('createNewSupergroupChat', {
+      'title': title,
+      'is_forum': true,
+      'is_channel': false,
+      'description': '',
+      'message_auto_delete_time': 0,
+      'for_import': false,
+    }, expects: 'chat');
+    final id = _integer(response['id']);
+    if (id >= 0) _malformed();
+    return (await _loadGroup((accountId: accountId, chatId: id))).group;
+  });
 
   @override
   Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
@@ -370,6 +393,46 @@ final class TdlibStorageTransport
     _topicIds(ref);
     return {'@type': 'messageTopicForum', 'forum_topic_id': ref.topicId};
   }
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listMetadata(
+    StorageTopicRef topic, {
+    int? before,
+  }) => _mapped(() async {
+    if (before != null && (before <= 0 || before > _maxTdlibSize)) {
+      throw ArgumentError.value(before, 'before');
+    }
+    await _loadGroup(topic.scope);
+    final response = await _request('getForumTopicHistory', {
+      ..._topicIds(topic),
+      'from_message_id': before ?? 0,
+      'offset': 0,
+      'limit': _pageSize,
+    }, expects: 'messages');
+    final messages = _list(response['messages']);
+    if (messages.length > _pageSize) _malformed();
+    final documents = <StorageDocument>[];
+    int? oldest;
+    for (final raw in messages) {
+      final message = _map(raw) ?? _malformed();
+      if (message['chat_id'] != topic.scope.chatId ||
+          _map(message['topic_id'])?['@type'] != 'messageTopicForum' ||
+          _map(message['topic_id'])?['forum_topic_id'] != topic.topicId) {
+        _malformed();
+      }
+      final id = _integer(message['id']);
+      if (id <= 0 || id > _maxTdlibSize || before != null && id >= before) {
+        continue;
+      }
+      if (oldest == null || id < oldest) oldest = id;
+      final candidate = _document(topic, message)?.document;
+      if (candidate != null &&
+          CloudMetadataCodec.operationFromFilename(candidate.name) != null) {
+        documents.add(candidate);
+      }
+    }
+    return StoragePage(List.unmodifiable(documents), oldest);
+  });
 
   @override
   Future<StoragePage<StorageDocument, int>> listDocuments(
@@ -952,12 +1015,32 @@ final class TdlibStorageTransport
     final input = await file.open();
     try {
       final size = await input.length();
+      final name = file.uri.pathSegments.last;
+      if (CloudMetadataCodec.operationFromFilename(name) != null) {
+        if (size < CloudMetadataCodec.minBytes ||
+            size > CloudMetadataCodec.maxBytes ||
+            !CloudMetadataCodec.hasMagic(await input.read(4))) {
+          throw const StorageTransportException(
+            StorageTransportProblem.invalidDocument,
+          );
+        }
+        return (name: name, size: size);
+      }
+      if (CloudThumbnail.objectId(name) != null) {
+        if (size < CloudMetadataCodec.minBytes ||
+            size > CloudThumbnail.maxBytes ||
+            !CloudThumbnail.hasMagic(await input.read(4))) {
+          throw const StorageTransportException(
+            StorageTransportProblem.invalidDocument,
+          );
+        }
+        return (name: name, size: size);
+      }
       if (size < TvlHeader.length + 26 || size > TvlHeader.maxFragmentBytes) {
         throw const StorageTransportException(
           StorageTransportProblem.invalidDocument,
         );
       }
-      final name = file.uri.pathSegments.last;
       final header = TvlHeader.decode(await input.read(TvlHeader.length));
       if (header.fileName != name) {
         throw const StorageTransportException(

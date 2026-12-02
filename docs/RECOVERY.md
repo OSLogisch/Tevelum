@@ -6,6 +6,27 @@ Mit einem lokal eingerichteten Tresor kannst du das zugehörige Passwort
 verwenden. Telegram-Zugangsdaten helfen für den Zugriff auf eine private
 Gruppe, wenn die TVL-Dokumente nur dort gespeichert sind.
 
+## Cloud-Tresor und Migration
+
+1. In **Einstellungen** dasselbe Telegram-Konto verbinden, das auf das private
+   Speicherforum zugreifen kann.
+2. In **Dateien** auf **Tresor hinzufügen** und **Cloud-Tresor wiederherstellen**
+   tippen, das Forum auswählen und den Wiederherstellungscode eingeben.
+3. Ein neues Passwort für dieses Gerät festlegen. Beim Entsperren stellt Tevelum
+   Ordner, Dateieinträge, Tresorgestaltung und Galerien aus dem verschlüsselten
+   Verlauf des Themas **Tevelum Vault Index** wieder her. Face ID kann auf dem
+   neuen Gerät eingerichtet werden.
+
+Für die Migration eines bisherigen Tresors **Bisherigen Tresorschlüssel
+übernehmen** auswählen und das bisherige Speicherforum angeben. Tevelum kopiert
+die Ordnerstruktur und übernimmt die überprüfbaren TVL-Manifeste aus dem Forum.
+Ein erneuter Lauf kann unter demselben Menüpunkt fehlende Einträge ergänzen.
+Die ursprünglichen TVL-Dokumente und Backups bleiben erhalten. Ausschließlich
+lokal exportierte Dateien müssen aus ihrer ursprünglichen Ablage hochgeladen
+werden. Das Löschen eines Cloud-Eintrags entfernt diesen aus der synchronisierten
+Ordnerstruktur. Die verschlüsselten Dokumente bleiben für weitere Verweise im
+Telegram-Forum erhalten.
+
 ## In Tevelum
 
 1. Auf einem frischen Gerät **Tresor wiederherstellen** öffnen, den

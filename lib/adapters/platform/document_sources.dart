@@ -10,6 +10,10 @@ abstract interface class DocumentSource {
   Future<void> close();
 }
 
+abstract interface class DocumentPreviewSource {
+  Future<Uint8List?> thumbnail();
+}
+
 /// User-selected Android SAF and Apple document-provider files. Reads managed by a background
 /// Flutter isolate must first initialize its binary messenger.
 final class NativeDocumentSources {
@@ -60,7 +64,8 @@ final class NativeDocumentSources {
   }
 }
 
-final class _NativeDocumentSource implements DocumentSource {
+final class _NativeDocumentSource
+    implements DocumentSource, DocumentPreviewSource {
   const _NativeDocumentSource(this.name, this.size, this._token);
 
   @override
@@ -84,6 +89,18 @@ final class _NativeDocumentSource implements DocumentSource {
 
   @override
   Future<void> close() async => _invoke<void>('close');
+
+  @override
+  Future<Uint8List?> thumbnail() async {
+    try {
+      final value = await _invoke<Uint8List>('thumbnail');
+      return value == null ? null : Uint8List.fromList(value);
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   Future<T?> _invoke<T>(
     String method, [

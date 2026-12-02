@@ -1,5 +1,7 @@
+import AVFoundation
 import Darwin
 import Flutter
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -34,7 +36,7 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
         }
         return free
       }
-    case "read", "rewind", "close":
+    case "read", "rewind", "close", "thumbnail":
       dispatch(result) {
         guard let token = arguments["token"] as? String,
               let source = self.sources[token]
@@ -47,6 +49,9 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
           return FlutterStandardTypedData(bytes: try source.read(maxBytes: maxBytes))
         case "rewind":
           source.rewind()
+        case "thumbnail":
+          guard let data = try source.thumbnail() else { return nil }
+          return FlutterStandardTypedData(bytes: data)
         default:
           self.sources.removeValue(forKey: token)
         }
@@ -306,6 +311,33 @@ private final class DocumentReadLease {
 
   func rewind() {
     offset = 0
+  }
+
+  func thumbnail() throws -> Data? {
+    try Self.withCoordinatedFile(url) { fd, current in
+      guard current == self.identity else { throw DocumentSourceFailure.ioFailure }
+      let image: CGImage?
+      if ["mov", "mp4", "m4v"].contains(self.url.pathExtension.lowercased()) {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: self.url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 448, height: 448)
+        image = try? generator.copyCGImage(at: CMTime.zero, actualTime: nil)
+      } else if let source = CGImageSourceCreateWithURL(self.url as CFURL, nil) {
+        let options: [CFString: Any] = [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceThumbnailMaxPixelSize: 448,
+          kCGImageSourceShouldCacheImmediately: true,
+        ]
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+      } else {
+        image = nil
+      }
+      guard try DocumentFileIdentity(fd: fd) == self.identity else {
+        throw DocumentSourceFailure.ioFailure
+      }
+      return image.flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.82) }
+    }
   }
 
   func read(maxBytes: Int) throws -> Data {

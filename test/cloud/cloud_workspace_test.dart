@@ -1,0 +1,303 @@
+@TestOn('linux')
+library;
+
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/features/cloud/cloud_files.dart';
+import 'package:tevelum/features/cloud/cloud_gallery.dart';
+import 'package:tevelum/features/cloud/cloud_style.dart';
+import 'package:tevelum/features/cloud/cloud_vault_cards.dart';
+import 'package:tevelum/features/cloud/cloud_workspace.dart';
+import 'package:tevelum/services/cloud_metadata.dart';
+import 'package:tevelum/services/cloud_sync.dart';
+import 'package:tevelum/services/cloud_tree.dart';
+import 'package:tevelum/services/cloud_vault_session.dart';
+import 'package:tevelum/services/cloud_vault_store.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_workspace.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+const _topic = (scope: (accountId: 1, chatId: -100123), topicId: 3);
+const _capture = String.fromEnvironment('TEVELUM_CAPTURE_DIRECTORY');
+const _record = CloudVaultRecord(
+  id: 'fixture',
+  name: 'Projektablage',
+  icon: 0,
+  color: 0xffdcff37,
+  topic: _topic,
+  quickAccess: true,
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    await Future.wait([
+      (FontLoader(
+        'Inter',
+      )..addFont(rootBundle.load('assets/fonts/Inter.ttf'))).load(),
+      (FontLoader(
+        'MaterialIcons',
+      )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load(),
+    ]);
+  });
+
+  testWidgets('vault cards show per-vault actions and status at iPhone width', (
+    tester,
+  ) async {
+    CloudVaultRecord? pressed;
+    await _pump(
+      tester,
+      CloudVaultCards(
+        records: const [
+          _record,
+          CloudVaultRecord(
+            id: 'another',
+            name: 'Teamarchiv',
+            icon: 2,
+            color: 0xff68b5fc,
+            topic: _topic,
+          ),
+          CloudVaultRecord(
+            id: 'open',
+            name: 'Bildsammlung',
+            icon: 3,
+            color: 0xffc880f4,
+            topic: _topic,
+          ),
+        ],
+        unlocked: const {'open'},
+        onOpen: (record) => pressed = record,
+        onFaceId: (record) => pressed = record,
+        onAdd: () {},
+        onSettings: () {},
+        onQuickAccess: (_) {},
+        onRefresh: () async {},
+      ),
+    );
+    expect(find.text('Gesperrt'), findsNWidgets(2));
+    expect(find.text('Entsperrt'), findsOneWidget);
+    expect(find.text('Passwort'), findsNWidgets(2));
+    expect(find.text('Face ID'), findsNWidgets(2));
+    await _snapshot(tester, 'tresore');
+    await tester.tap(find.text('Face ID').first);
+    expect(pressed, _record);
+  });
+
+  testWidgets('folder navigation, filtering and view mode preserve scope', (
+    tester,
+  ) async {
+    final session = await tester.runAsync(_session);
+    addTearDown(session!.close);
+    await _pump(
+      tester,
+      CloudFiles(
+        session: session,
+        record: _record,
+        local: const LocalVault(),
+        onBack: () {},
+        onLock: () {},
+        onEdit: () {},
+        connected: true,
+      ),
+    );
+    expect(find.text('Mediendaten'), findsOneWidget);
+    await _snapshot(tester, 'ordner');
+    await tester.tap(find.text('Mediendaten'));
+    await tester.pumpAndSettle();
+    expect(find.text('Aufnahme.jpg'), findsOneWidget);
+    await tester.tap(find.byTooltip('Raster'));
+    await tester.pumpAndSettle();
+    expect(find.text('Aufnahme.jpg'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'unpassend');
+    await tester.pumpAndSettle();
+    expect(find.text('Aufnahme.jpg'), findsNothing);
+    await tester.enterText(find.byType(TextField), 'Aufnahme');
+    await tester.pumpAndSettle();
+    expect(find.text('Aufnahme.jpg'), findsOneWidget);
+  });
+
+  testWidgets(
+    'gallery renders grouped sources and editor allows selecting an existing folder',
+    (tester) async {
+      final session = await tester.runAsync(_session);
+      addTearDown(session!.close);
+      await _pump(
+        tester,
+        CloudGalleryPane(
+          session: session,
+          vault: _record,
+          otherVaults: const [],
+          selected: 'gallery',
+          onSelect: (_) {},
+          onVault: (_) {},
+        ),
+      );
+      expect(find.text('3. November 2026'), findsOneWidget);
+      expect(find.text('Aufnahme.jpg'), findsOneWidget);
+      await _snapshot(tester, 'galerie');
+      await tester.tap(find.byTooltip('Neue Galerie'));
+      await tester.pumpAndSettle();
+      expect(find.text('Quellordner'), findsOneWidget);
+      await _snapshot(tester, 'galerie-erstellen');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('the gallery tab reveals no gallery content while locked', (
+    tester,
+  ) async {
+    final temporary = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('tevelum-gallery-lock-'),
+    );
+    addTearDown(() => temporary!.delete(recursive: true));
+    final telegram = TelegramWorkspace(liveApproved: true);
+    addTearDown(telegram.auth.dispose);
+    await _pump(
+      tester,
+      CloudWorkspace(
+        local: LocalVault(directory: () async => temporary!),
+        telegram: telegram,
+        offline: true,
+      ),
+    );
+    await tester.tap(find.text('Galerie').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Galerie entsperren'), findsOneWidget);
+    expect(find.text('Aufnahme.jpg'), findsNothing);
+    expect(find.byTooltip('Neue Galerie'), findsNothing);
+  });
+}
+
+Future<CloudVaultSession> _session() async {
+  final sodium = await LocalVault.openSodium();
+  final master = TvlVaultCrypto(sodium).createMasterKey();
+  final transport = _FixtureStorage();
+  final codec = CloudMetadataCodec(
+    sodium,
+    chatId: _topic.scope.chatId,
+    topicId: _topic.topicId,
+  );
+  final sync = CloudSync(transport, _topic, codec);
+  try {
+    final session = CloudVaultSession(transport, sync, codec, master);
+    session.tree.apply(
+      CloudChange(
+        1,
+        'fixture',
+        [
+          CloudEdit.put(
+            const CloudEntry(id: 'media', name: 'Mediendaten', topicId: 7),
+          ),
+          CloudEdit.put(
+            const CloudEntry(id: 'archive', name: 'Korrespondenz', topicId: 8),
+          ),
+          CloudEdit.put(
+            const CloudEntry(id: 'raw', name: 'Rohdaten', topicId: 9),
+          ),
+          CloudEdit.put(
+            CloudEntry(
+              id: 'art',
+              name: 'Aufnahme.jpg',
+              parentId: 'media',
+              file: (
+                topicId: 7,
+                manifestMessageId: 200,
+                thumbnailMessageId: null,
+                size: 331472,
+                mimeType: 'image/jpeg',
+                addedAt: DateTime.utc(2026, 11, 3, 13),
+              ),
+            ),
+          ),
+        ],
+        profile: (
+          expected: null,
+          value: CloudVaultProfile(
+            name: _record.name,
+            icon: _record.icon,
+            color: _record.color,
+            galleries: const [
+              (
+                id: 'gallery',
+                name: 'Aufnahmen',
+                icon: 3,
+                color: 0xffdcff37,
+                folderId: 'media',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return session;
+  } finally {
+    master.dispose();
+  }
+}
+
+Future<void> _pump(WidgetTester tester, Widget child) async {
+  tester.view.physicalSize = const Size(393, 852);
+  tester.view.devicePixelRatio = 1;
+  tester.view.padding = const FakeViewPadding(top: 32, bottom: 14);
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPadding);
+  await tester.pumpWidget(
+    RepaintBoundary(
+      key: const ValueKey('capture'),
+      child: MaterialApp(
+        theme: cloudTheme(),
+        debugShowCheckedModeBanner: false,
+        home: child is CloudWorkspace
+            ? child
+            : Scaffold(
+                body: CloudBackdrop(
+                  child: SafeArea(bottom: false, child: child),
+                ),
+                bottomNavigationBar: CloudNavigationBar(
+                  selection: child is CloudGalleryPane ? 1 : 0,
+                  onSelected: (_) {},
+                ),
+              ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _snapshot(WidgetTester tester, String filename) async {
+  if (_capture.isEmpty) return;
+  final render = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(const ValueKey('capture')),
+  );
+  await tester.runAsync(() async {
+    final image = await render.toImage();
+    try {
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      final directory = await Directory(_capture).create(recursive: true);
+      await File.fromUri(
+        directory.uri.resolve('$filename.png'),
+      ).writeAsBytes(bytes!.buffer.asUint8List());
+    } finally {
+      image.dispose();
+    }
+  });
+}
+
+final class _FixtureStorage implements StorageTransport, CloudMetadataHistory {
+  @override
+  Future<StoragePage<StorageDocument, int>> listMetadata(
+    StorageTopicRef topic, {
+    int? before,
+  }) async => const StoragePage([], null);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
