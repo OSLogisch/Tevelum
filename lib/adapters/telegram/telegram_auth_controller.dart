@@ -10,6 +10,7 @@ enum TelegramAuthStep {
   offline,
   opening,
   phone,
+  qr,
   code,
   password,
   extraVerification,
@@ -58,6 +59,7 @@ final class TelegramAuthState {
     this.code,
     this.accountId,
     this.verificationStatus,
+    this.qrLink,
   });
 
   final TelegramAuthStep step;
@@ -66,6 +68,21 @@ final class TelegramAuthState {
   final TelegramCodeInfo? code;
   final int? accountId;
   final TdlibAuthStep? verificationStatus;
+  final String? qrLink;
+
+  bool get canRequestQr => switch (step) {
+    TelegramAuthStep.phone ||
+    TelegramAuthStep.code ||
+    TelegramAuthStep.password => true,
+    TelegramAuthStep.extraVerification => switch (verificationStatus) {
+      TdlibAuthStep.emailAddress ||
+      TdlibAuthStep.emailCode ||
+      TdlibAuthStep.premiumPurchase ||
+      TdlibAuthStep.registration => true,
+      _ => false,
+    },
+    _ => false,
+  };
 
   bool get onlineReady =>
       step == TelegramAuthStep.ready && connection == TelegramConnection.online;
@@ -290,6 +307,7 @@ final class TelegramAuthController {
             code: state.code,
             accountId: state.accountId,
             verificationStatus: state.verificationStatus,
+            qrLink: state.qrLink,
           );
           if (run.pendingLogout &&
               run.authorized &&
@@ -310,7 +328,10 @@ final class TelegramAuthController {
       if (remove) run.logoutConfirmed = true;
       final problem = run.pendingLogout && !remove
           ? TelegramAuthProblem.logoutPending
-          : (run.authorized || run.sawLoggingOut) && !run.stopping && !remove
+          : (run.authorized || run.sawLoggingOut) &&
+                !run.stopping &&
+                !remove &&
+                !run.switchingQr
           ? TelegramAuthProblem.sessionRevoked
           : null;
       if (!run.stopping) {
@@ -388,10 +409,11 @@ final class TelegramAuthController {
       case TdlibAuthStep.registration:
         run.registrationTerms = value.registrationTerms;
         _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
+      case TdlibAuthStep.otherDevice:
+        _publish(TelegramAuthStep.qr, qrLink: value.qrLink);
       case TdlibAuthStep.emailAddress:
       case TdlibAuthStep.emailCode:
       case TdlibAuthStep.premiumPurchase:
-      case TdlibAuthStep.otherDevice:
       case TdlibAuthStep.unsupported:
         _publish(TelegramAuthStep.extraVerification, verificationStatus: step);
     }
@@ -502,17 +524,80 @@ final class TelegramAuthController {
       state.step != TelegramAuthStep.loggingOut &&
       state.step != TelegramAuthStep.closing;
 
-  Future<void> submitPhone(String phone) => _submit(
-    TelegramAuthStep.phone,
-    {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
-    invalid:
-        !(useTestDc
-                ? RegExp(r'^\+99966[1-3]\d{4}$')
-                : RegExp(r'^\+[1-9]\d{1,14}$'))
-            .hasMatch(phone)
-        ? TelegramAuthProblem.invalidPhone
-        : null,
-  );
+  Future<void> requestQrLogin() {
+    if (!state.canRequestQr) throw StateError('QR login is unavailable');
+    return _submit(state.step, {
+      '@type': 'requestQrCodeAuthentication',
+      'other_user_ids': <int>[],
+    });
+  }
+
+  Future<void> restartPhoneLogin() async {
+    final run = _run;
+    if (run == null ||
+        state.step != TelegramAuthStep.qr ||
+        run.authorized ||
+        run.stopping ||
+        run.inputPending ||
+        run.pendingLogout) {
+      throw StateError('No pending QR login');
+    }
+    run.inputPending = true;
+    run.switchingQr = true;
+    try {
+      // TDLib persists its pending QR state and rejects a phone submission
+      // until that state is cancelled. logOut clears the unauthenticated
+      // TDLib instance and leaves the local API profile configured.
+      try {
+        await run.client!.request({'@type': 'logOut'});
+      } on Exception catch (error) {
+        if (!run.stopping) {
+          if (state.step == TelegramAuthStep.qr) {
+            _publish(
+              TelegramAuthStep.qr,
+              problem: _failure(error),
+              qrLink: state.qrLink,
+            );
+          }
+          return;
+        }
+      }
+      try {
+        await run.terminated.future.timeout(const Duration(seconds: 30));
+      } on TimeoutException {
+        _publish(
+          state.step,
+          problem: TelegramAuthProblem.timeout,
+          qrLink: state.qrLink,
+        );
+        return;
+      }
+      if (!_disposed &&
+          _run == null &&
+          state.step == TelegramAuthStep.offline) {
+        await start(run.profileId);
+      }
+    } finally {
+      run.inputPending = false;
+      run.switchingQr = false;
+    }
+  }
+
+  Future<void> submitPhone(String phone) {
+    if (!state.canRequestQr)
+      return Future.error(StateError('Phone login is unavailable'));
+    return _submit(
+      state.step,
+      {'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone},
+      invalid:
+          !(useTestDc
+                  ? RegExp(r'^\+99966[1-3]\d{4}$')
+                  : RegExp(r'^\+[1-9]\d{1,14}$'))
+              .hasMatch(phone)
+          ? TelegramAuthProblem.invalidPhone
+          : null,
+    );
+  }
 
   Future<void> submitCode(String code) => _submit(TelegramAuthStep.code, {
     '@type': 'checkAuthenticationCode',
@@ -732,6 +817,7 @@ final class TelegramAuthController {
     TelegramCodeInfo? code,
     int? accountId,
     TdlibAuthStep? verificationStatus,
+    String? qrLink,
   }) {
     _state = TelegramAuthState(
       step,
@@ -740,6 +826,7 @@ final class TelegramAuthController {
       code: code,
       accountId: accountId,
       verificationStatus: verificationStatus,
+      qrLink: qrLink,
     );
     if (!_states.isClosed) _states.add(_state);
     final run = _run;
@@ -819,6 +906,7 @@ final class _AuthRun {
   bool parametersSent = false;
   ({String text, int minAge})? registrationTerms;
   bool inputPending = false;
+  bool switchingQr = false;
   bool authorized = false;
   Object? identification;
   ({bool online, Object attempt})? requestedPresence;

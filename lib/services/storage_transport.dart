@@ -207,6 +207,18 @@ abstract interface class StorageTopicLookup {
   Future<StorageTopic> inspectTopic(StorageTopicRef ref);
 }
 
+/// Ordered history for a vault's append-only metadata topic.
+abstract interface class CloudMetadataHistory {
+  Future<StoragePage<StorageDocument, int>> listMetadata(
+    StorageTopicRef topic, {
+    int? before,
+  });
+}
+
+abstract interface class CloudGroupProvisioning {
+  Future<StorageGroup> createStorageGroup(String title);
+}
+
 /// Transport capability for bounding a download before requesting remote bytes.
 abstract interface class BoundedStorageDownloads {
   Future<File> downloadDocumentBounded(

@@ -16,6 +16,29 @@ import UIKit
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler(privateStorage.handle)
+    let biometricChannel = FlutterMethodChannel(
+      name: "app.tevelum/biometrics",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    biometricChannel.setMethodCallHandler { call, result in
+      guard call.method == "authenticateFaceId" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let context = LAContext()
+      let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
+      context.localizedFallbackTitle = ""
+      guard context.canEvaluatePolicy(policy, error: nil), context.biometryType == .faceID else {
+        result(false)
+        return
+      }
+      context.evaluatePolicy(policy, localizedReason: "Tevelum-Galerie entsperren") { success, _ in
+        DispatchQueue.main.async {
+          context.invalidate()
+          result(success)
+        }
+      }
+    }
     let documentChannel = FlutterMethodChannel(
       name: "app.tevelum/document_sources",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
@@ -189,6 +212,7 @@ private final class PrivateStorage {
   private func userPresenceContext(reason: String) -> LAContext {
     let context = LAContext()
     context.localizedReason = reason
+    context.localizedFallbackTitle = ""
     return context
   }
 
@@ -225,7 +249,7 @@ private final class PrivateStorage {
     var item = query
     if context != nil {
       guard let control = SecAccessControlCreateWithFlags(
-        nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil
+        nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil
       ) else { throw StorageFailure.unavailable }
       item[kSecAttrAccessControl as String] = control
     } else {

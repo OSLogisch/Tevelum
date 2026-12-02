@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/services.dart';
+import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/platform/document_sources.dart';
@@ -25,8 +26,9 @@ typedef _Progress = ({int confirmed, int total});
 typedef _WorkerInput = ({
   SendPort events,
   String root,
-  String password,
-  Uint8List wrapper,
+  String? password,
+  Uint8List? wrapper,
+  TransferableTypedData? sessionKey,
   StorageTopicRef topic,
   String? fileId,
   String? source,
@@ -37,6 +39,11 @@ typedef _WorkerInput = ({
 });
 
 typedef TelegramUploadResult = ({String fileId, UploadResult status});
+typedef UnlockedTelegramUploadResult = ({
+  String fileId,
+  UploadResult status,
+  int? manifestMessageId,
+});
 
 /// Runs the durable ledger and crypto off the UI isolate. The authenticated
 /// TDLib client remains on its owning isolate and only sees encrypted files.
@@ -59,13 +66,15 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
-  }) async => (await _run(
-    password: password,
-    topic: topic,
-    source: source,
-    fragmentBytes: effectiveFragmentBytes,
-    onCreated: onCreated,
-  ))!;
+  }) async => _legacy(
+    (await _run(
+      password: password,
+      topic: topic,
+      source: source,
+      fragmentBytes: effectiveFragmentBytes,
+      onCreated: onCreated,
+    ))!,
+  );
 
   Future<TelegramUploadResult> startDocument({
     required String password,
@@ -73,39 +82,73 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
-  }) async => (await _run(
-    password: password,
-    topic: topic,
-    document: document,
-    fragmentBytes: effectiveFragmentBytes,
-    onCreated: onCreated,
-  ))!;
+  }) async => _legacy(
+    (await _run(
+      password: password,
+      topic: topic,
+      document: document,
+      fragmentBytes: effectiveFragmentBytes,
+      onCreated: onCreated,
+    ))!,
+  );
 
   Future<TelegramUploadResult> resume({
     required String password,
     required StorageTopicRef topic,
     required String fileId,
     DocumentSource? document,
-  }) async => (await _run(
-    password: password,
-    topic: topic,
-    fileId: fileId,
-    document: document,
-  ))!;
+  }) async => _legacy(
+    (await _run(
+      password: password,
+      topic: topic,
+      fileId: fileId,
+      document: document,
+    ))!,
+  );
 
   Future<TelegramUploadResult?> resumePending({
     required String password,
     required StorageTopicRef topic,
     DocumentSource? document,
-  }) => _run(
-    password: password,
-    topic: topic,
-    resumePending: true,
-    document: document,
-  );
+  }) async {
+    final result = await _run(
+      password: password,
+      topic: topic,
+      resumePending: true,
+      document: document,
+    );
+    return result == null ? null : _legacy(result);
+  }
 
-  Future<TelegramUploadResult?> _run({
-    required String password,
+  static TelegramUploadResult _legacy(UnlockedTelegramUploadResult result) =>
+      (fileId: result.fileId, status: result.status);
+
+  Future<UnlockedTelegramUploadResult> startUnlocked({
+    required SecureKey master,
+    required StorageTopicRef topic,
+    required int effectiveFragmentBytes,
+    String? source,
+    DocumentSource? document,
+  }) async {
+    final bytes = master.extractBytes();
+    final TransferableTypedData key;
+    try {
+      key = TransferableTypedData.fromList([bytes]);
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+    return (await _run(
+      sessionKey: key,
+      topic: topic,
+      source: source,
+      document: document,
+      fragmentBytes: effectiveFragmentBytes,
+    ))!;
+  }
+
+  Future<UnlockedTelegramUploadResult?> _run({
+    String? password,
+    TransferableTypedData? sessionKey,
     required StorageTopicRef topic,
     String? source,
     DocumentSource? document,
@@ -140,7 +183,8 @@ final class TelegramUploadJobs {
         events: events.sendPort,
         root: directory.path,
         password: password,
-        wrapper: await _vault.readWrapper(),
+        wrapper: sessionKey == null ? await _vault.readWrapper() : null,
+        sessionKey: sessionKey,
         topic: topic,
         fileId: fileId,
         source: source,
@@ -196,7 +240,7 @@ final class TelegramUploadJobs {
                 ),
               );
             }
-          case final TelegramUploadResult result:
+          case final UnlockedTelegramUploadResult result:
             final phase = switch (result.status) {
               UploadResult.done => TransferPhase.done,
               UploadResult.paused => TransferPhase.paused,
@@ -253,14 +297,26 @@ final class TelegramUploadJobs {
     }
   }
 
-  static Future<TelegramUploadResult?> _process(_WorkerInput input) async {
+  static Future<UnlockedTelegramUploadResult?> _process(
+    _WorkerInput input,
+  ) async {
     if (input.rootToken case final token?) {
       BackgroundIsolateBinaryMessenger.ensureInitialized(token);
     }
     final sodium = await LocalVault.openSodium();
     final library = LocalVault.sodiumLibrary();
     final zstd = LocalVault.zstdLibrary();
-    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    final SecureKey master;
+    if (input.sessionKey case final transfer?) {
+      final bytes = transfer.materialize().asUint8List();
+      try {
+        master = sodium.secureCopy(bytes);
+      } finally {
+        bytes.fillRange(0, bytes.length, 0);
+      }
+    } else {
+      master = TvlVaultCrypto(sodium).unwrap(input.wrapper!, input.password!);
+    }
     try {
       final workspace = LocalArchiveInputs.hex(
         Uint8List.fromList(
@@ -359,7 +415,14 @@ final class TelegramUploadJobs {
                   ?.retryAt;
               if (retryAt != null) input.events.send(retryAt);
             }
-            return (fileId: id, status: status);
+            final manifestOrdinal = journal.checkpoint(id).plan.manifestOrdinal;
+            return (
+              fileId: id,
+              status: status,
+              manifestMessageId: status == UploadResult.done
+                  ? journal.readPart(id, manifestOrdinal)?.confirmedMessageId
+                  : null,
+            );
           } finally {
             await staging.close();
           }

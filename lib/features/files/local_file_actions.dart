@@ -14,10 +14,16 @@ import 'mobile_file_actions.dart';
 import 'vault_password_dialog.dart';
 
 class LocalFileActions extends StatefulWidget {
-  const LocalFileActions({super.key, required this.vault, this.onEncrypted});
+  const LocalFileActions({
+    super.key,
+    required this.vault,
+    this.onEncrypted,
+    this.compact = false,
+  });
 
   final LocalVault vault;
   final Future<void> Function(TvlManifest)? onEncrypted;
+  final bool compact;
 
   @override
   State<LocalFileActions> createState() => _LocalFileActionsState();
@@ -233,9 +239,27 @@ class _LocalFileActionsState extends State<LocalFileActions> {
       return MobileFileActions(
         vault: widget.vault,
         onEncrypted: widget.onEncrypted,
+        compact: widget.compact,
       );
     }
     if (!LocalArchiveJobs.supportsNativePaths) return const SizedBox.shrink();
+    if (widget.compact) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton.outlined(
+            tooltip: 'Lokale Datei verschlüsseln',
+            onPressed: _working ? null : () => _run(restore: false),
+            icon: const Icon(Icons.lock_outline),
+          ),
+          IconButton.outlined(
+            tooltip: 'TVL-Datei wiederherstellen',
+            onPressed: _working ? null : () => _run(restore: true),
+            icon: const Icon(Icons.lock_open_outlined),
+          ),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

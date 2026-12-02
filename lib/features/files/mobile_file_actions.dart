@@ -18,10 +18,16 @@ typedef _PendingExport = ({
 /// Mobile providers receive only a completed, verified local result after an
 /// explicit export. A cancelled picker leaves that result available to retry.
 class MobileFileActions extends StatefulWidget {
-  const MobileFileActions({super.key, required this.vault, this.onEncrypted});
+  const MobileFileActions({
+    super.key,
+    required this.vault,
+    this.onEncrypted,
+    this.compact = false,
+  });
 
   final LocalVault vault;
   final Future<void> Function(TvlManifest)? onEncrypted;
+  final bool compact;
 
   @override
   State<MobileFileActions> createState() => _MobileFileActionsState();
@@ -171,6 +177,31 @@ class _MobileFileActionsState extends State<MobileFileActions> {
   @override
   Widget build(BuildContext context) {
     final pending = _pending;
+    if (widget.compact) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton.outlined(
+            tooltip: pending == null
+                ? 'Lokale Datei verschlüsseln'
+                : 'Exportieren',
+            onPressed: _busy
+                ? null
+                : () => pending == null ? _prepare(false) : _export(pending),
+            icon: const Icon(Icons.lock_outline),
+          ),
+          IconButton.outlined(
+            tooltip: pending == null
+                ? 'TVL-Datei wiederherstellen'
+                : 'Vorbereitung verwerfen',
+            onPressed: _busy
+                ? null
+                : () => pending == null ? _prepare(true) : _discard(pending),
+            icon: const Icon(Icons.lock_open_outlined),
+          ),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

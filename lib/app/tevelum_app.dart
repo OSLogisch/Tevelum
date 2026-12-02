@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../features/cloud/cloud_style.dart';
+import '../features/cloud/cloud_workspace.dart';
 import '../features/files/local_catalog_view.dart';
 import '../features/files/vault_setup_dialog.dart';
 import '../features/messaging/telegram_chats.dart';
@@ -52,19 +54,36 @@ class TevelumApp extends StatelessWidget {
     this.vault,
     this.telegram,
     this.offline = false,
+    this.cloud = false,
   });
 
   final LocalVault? vault;
   final TelegramWorkspace? telegram;
   final bool offline;
+  final bool cloud;
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Tevelum',
-    theme: _theme(Brightness.light),
-    darkTheme: _theme(Brightness.dark),
-    home: _Workspace(vault: vault, telegram: telegram, offline: offline),
-  );
+  Widget build(BuildContext context) {
+    final local = vault;
+    final workspace = telegram;
+    if (cloud && local != null && workspace?.liveApproved == true) {
+      return MaterialApp(
+        title: 'Tevelum',
+        theme: cloudTheme(),
+        home: CloudWorkspace(
+          local: local,
+          telegram: workspace!,
+          offline: offline,
+        ),
+      );
+    }
+    return MaterialApp(
+      title: 'Tevelum',
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
+      home: _Workspace(vault: vault, telegram: telegram, offline: offline),
+    );
+  }
 
   static ThemeData _theme(Brightness brightness) {
     final ios = defaultTargetPlatform == TargetPlatform.iOS;
