@@ -1081,6 +1081,8 @@ final class TdlibStorageTransport
       StorageTransportException(switch (error.code) {
         401 => StorageTransportProblem.unavailable,
         403 => StorageTransportProblem.forbidden,
+        _ when error.groupCreationRestricted =>
+          StorageTransportProblem.forbidden,
         404 => StorageTransportProblem.notFound,
         429 => StorageTransportProblem.rateLimited,
         _ => StorageTransportProblem.failed,

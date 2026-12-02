@@ -125,6 +125,7 @@ final class TelegramAuthController {
 
   TelegramAuthState get state => _state;
   Stream<TelegramAuthState> get states => _states.stream;
+  bool get phoneRequestPending => _run?.phoneRequestPending ?? false;
 
   ({String text, int minAge})? get testRegistrationTerms =>
       useTestDc && state.verificationStatus == TdlibAuthStep.registration
@@ -657,9 +658,17 @@ final class TelegramAuthController {
       return;
     }
     run.inputPending = true;
+    final isPhone = request['@type'] == 'setAuthenticationPhoneNumber';
+    run.phoneRequestPending = isPhone;
     _publish(step, code: code, verificationStatus: verification);
     try {
-      await run.client!.request(request);
+      // TDLib owns the lifetime of the code request. Dropping its reply after
+      // 30 seconds would allow a second submission while it is still active.
+      if (isPhone) {
+        await run.client!.requestWithNativeDeadline(request);
+      } else {
+        await run.client!.request(request);
+      }
     } on Exception catch (error) {
       if (!run.stopping && state.step == step) {
         _publish(
@@ -670,8 +679,15 @@ final class TelegramAuthController {
         );
       }
     } finally {
+      run.phoneRequestPending = false;
       run.inputPending = false;
       request.clear();
+      if (isPhone &&
+          identical(_run, run) &&
+          !run.stopping &&
+          !_states.isClosed) {
+        _states.add(state);
+      }
     }
   }
 
@@ -906,6 +922,7 @@ final class _AuthRun {
   bool parametersSent = false;
   ({String text, int minAge})? registrationTerms;
   bool inputPending = false;
+  bool phoneRequestPending = false;
   bool switchingQr = false;
   bool authorized = false;
   Object? identification;

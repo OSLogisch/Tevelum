@@ -173,6 +173,51 @@ void main() {
     addTearDown(client.close);
   });
 
+  test('provisions a private forum and verifies the creator rights', () async {
+    wire.responders['createNewSupergroupChat'] = (request) {
+      expect(request['is_forum'], isTrue);
+      expect(request['is_channel'], isFalse);
+      expect(request['message_auto_delete_time'], 0);
+      return _chat(_scope.chatId, -_scope.chatId);
+    };
+    wire.responders['getChat'] = (_) =>
+        _chat(_scope.chatId, -_scope.chatId)..['message_auto_delete_time'] = 0;
+    wire.responders['getSupergroup'] = (_) => _group(-_scope.chatId)
+      ..['status'] = {'@type': 'chatMemberStatusCreator', 'is_member': true};
+
+    final group = await transport.createStorageGroup('Tevelum fixture');
+    expect(group.scope, _scope);
+    expect(group.autoDelete, Duration.zero);
+    expect(group.canCreateTopics && group.canSendDocuments, isTrue);
+  });
+
+  test(
+    'reports Telegram restrictions and rejects stale session results',
+    () async {
+      wire.responders['createNewSupergroupChat'] = (_) => {
+        '@type': 'error',
+        'code': 400,
+        'message': 'USER_RESTRICTED',
+      };
+      await expectLater(
+        transport.createStorageGroup('Tevelum fixture'),
+        throwsA(_problem(StorageTransportProblem.forbidden)),
+      );
+      wire.responders['createNewSupergroupChat'] = (_) {
+        ready = false;
+        return _chat(_scope.chatId, -_scope.chatId);
+      };
+      await expectLater(
+        transport.createStorageGroup('Tevelum fixture'),
+        throwsA(_problem(StorageTransportProblem.unavailable)),
+      );
+      expect(wire.calls.map((call) => call['@type']), [
+        'createNewSupergroupChat',
+        'createNewSupergroupChat',
+      ]);
+    },
+  );
+
   test('lists private forums only and shows retention and rights', () async {
     wire.responders['getChats'] = (_) => {
       '@type': 'chats',

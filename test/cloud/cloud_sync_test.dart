@@ -21,6 +21,36 @@ const rootId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 void main() {
   test(
+    'creates a vault on first use without a local support directory',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'cloud-first-use-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final support = Directory.fromUri(directory.uri.resolve('support/'));
+      final local = LocalVault(directory: () async => support);
+      final store = CloudVaultStore(local);
+      const password = 'Fixture password';
+      final setup = await local.prepare(password);
+      expect(await support.exists(), isFalse);
+
+      final record = await store.attach(
+        _History(directory),
+        topic.scope,
+        setup: setup,
+        password: password,
+        initialProfile: CloudVaultProfile(
+          name: 'Erster Tresor',
+          icon: 0,
+          color: 0xffdcff37,
+        ),
+      );
+
+      expect((await store.list()).single.id, record.id);
+    },
+  );
+
+  test(
     'registers a vault, migrates nested legacy folders and recovers on another device',
     () async {
       final directory = await Directory.systemTemp.createTemp(

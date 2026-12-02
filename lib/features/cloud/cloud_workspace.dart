@@ -170,6 +170,15 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
             _ => 'Die Tresoraktion konnte nicht abgeschlossen werden.',
           },
         );
+    } on StorageTransportException catch (error) {
+      if (mounted) setState(() => _notice = _storageNotice(error));
+    } on FileSystemException {
+      if (mounted) {
+        setState(
+          () => _notice =
+              'Die lokalen Tresordaten konnten nicht gespeichert werden.',
+        );
+      }
     } on DeviceSecretStoreException catch (error) {
       if (mounted && error.code != DeviceSecretStoreError.unlockCancelled) {
         setState(
@@ -186,6 +195,28 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       if (mounted) setState(() => _working = false);
     }
   }
+
+  String _storageNotice(
+    StorageTransportException error,
+  ) => switch (error.problem) {
+    StorageTransportProblem.unavailable =>
+      'Die Telegram-Sitzung ist nicht verfügbar. Verbinde das Konto erneut.',
+    StorageTransportProblem.forbidden =>
+      'Telegram verweigert die Aktion. Prüfe die Rechte zum Erstellen von Themen und Senden von Dateien sowie die automatische Löschung.',
+    StorageTransportProblem.outOfScope =>
+      'Der Tresor benötigt eine private Telegram-Forengruppe, auf die dieses Konto Zugriff hat.',
+    StorageTransportProblem.rateLimited =>
+      error.retryAfter == null
+          ? 'Telegram begrenzt Anfragen. Warte vor einem neuen Versuch.'
+          : 'Telegram begrenzt Anfragen. Warte mindestens ${error.retryAfter!.inSeconds} Sekunden.',
+    StorageTransportProblem.outcomeUnknown =>
+      'Telegram konnte den Abschluss nicht bestätigen. Prüfe zuerst, ob Gruppe oder Tresor bereits angelegt wurden.',
+    StorageTransportProblem.notFound =>
+      'Telegram findet die Tresorgruppe oder ihr Thema nicht mehr.',
+    StorageTransportProblem.malformedResponse =>
+      'Telegram hat unerwartete Daten zur Tresorgruppe zurückgegeben.',
+    _ => 'Telegram konnte die Tresoraktion nicht ausführen.',
+  };
 
   void _select(int tab) {
     if (_selection == tab) return;
@@ -373,17 +404,36 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
           !await _confirmRecovery(setup.recoveryCode))
         return;
     }
-    if (!mounted || !identical(authorization, _authorization)) return;
+    if (!mounted) return;
+    if (!identical(authorization, widget.telegram.auth.readyAuthorization) ||
+        !_connected) {
+      setState(
+        () => _notice =
+            'Die Telegram-Verbindung hat sich geändert. Öffne die Tresorerstellung erneut.',
+      );
+      return;
+    }
     final suffix = setup.wrapper
         .skip(4)
         .take(4)
         .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
         .join();
-    final scope =
-        selectedScope ??
-        (await (storage as CloudGroupProvisioning).createStorageGroup(
-          'Tevelum $suffix',
-        )).scope;
+    var scope = selectedScope;
+    if (scope == null) {
+      try {
+        final group = await (storage as CloudGroupProvisioning)
+            .createStorageGroup('Tevelum $suffix');
+        scope = group.scope;
+      } on StorageTransportException catch (error) {
+        if (mounted) {
+          setState(
+            () => _notice =
+                'Telegram-Gruppe „Tevelum $suffix“: ${_storageNotice(error)}',
+          );
+        }
+        return;
+      }
+    }
     final record = await _store.attach(
       storage,
       scope,

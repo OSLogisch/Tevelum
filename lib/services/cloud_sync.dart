@@ -44,6 +44,7 @@ final class CloudSync {
     if (!tree.hasOperation(operationId)) {
       final bytes = _codec.encode(master, operationId, edits, profile: profile);
       final root = await _directory();
+      await root.create(recursive: true);
       final staging = await root.createTemp('tevelum-cloud-');
       try {
         final file = File.fromUri(staging.uri.resolve('$operationId.tvli'));

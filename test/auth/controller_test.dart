@@ -227,6 +227,50 @@ void main() {
     expect(fixture.wire.requests.last['@type'], 'setAuthenticationPhoneNumber');
   });
 
+  testWidgets('a late phone response stays correlated without resubmission', (
+    tester,
+  ) async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    const requestType = 'setAuthenticationPhoneNumber';
+    wire.deferred.add(requestType);
+
+    var finished = false;
+    final submission = auth
+        .submitPhone('+491234567890')
+        .then((_) => finished = true);
+    await tester.pump(const Duration(seconds: 31));
+    expect(finished, isFalse);
+    expect(auth.state.problem, isNull);
+    await expectLater(auth.submitPhone('+491234567890'), throwsStateError);
+
+    final request = wire.requests
+        .where((r) => r['@type'] == requestType)
+        .single;
+    wire.auth('WaitCode');
+    wire.respond(request, {'@type': 'ok'});
+    await tester.pump();
+    await submission;
+    expect(auth.state.step, TelegramAuthStep.code);
+    expect(auth.state.problem, isNull);
+  });
+
+  test('working offline releases an outstanding phone request', () async {
+    await auth.start(fixture.profileId);
+    final wire = fixture.wire;
+    wire.auth('WaitPhoneNumber');
+    await fixture.until(TelegramAuthStep.phone);
+    wire.deferred.add('setAuthenticationPhoneNumber');
+    final submission = auth.submitPhone('+491234567890');
+    expect(auth.phoneRequestPending, isTrue);
+    await auth.close();
+    await submission;
+    expect(auth.state.step, TelegramAuthStep.offline);
+    expect(auth.phoneRequestPending, isFalse);
+  });
+
   test(
     'test-DC authorization rejects production phone numbers locally',
     () async {
