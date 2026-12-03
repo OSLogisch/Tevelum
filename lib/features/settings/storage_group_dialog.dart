@@ -184,6 +184,11 @@ class _StorageGroupDialogState extends State<StorageGroupDialog> {
           child: const Text('Schließen'),
         ),
         if (detail != null)
+          TextButton(
+            onPressed: () => setState(() => _detail = null),
+            child: const Text('Zurück'),
+          ),
+        if (detail != null)
           FilledButton(
             onPressed: !widget.canConfirm()
                 ? null

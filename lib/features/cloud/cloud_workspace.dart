@@ -487,20 +487,36 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
 
   Future<void> _legacyBackups() async {
     final workspace = widget.telegram;
-    final scope = await workspace.readGroup();
+    final storage = workspace.storage;
+    final authorization = workspace.auth.readyAuthorization;
+    var scope = await workspace.readGroup();
+    if (!mounted) return;
+    if (scope == null && storage != null && authorization != null) {
+      final choice = await showStorageGroups(
+        context,
+        storage,
+        workspace,
+        authorization,
+      );
+      if (!mounted || choice?.existing == null) return;
+      final group = choice!.existing!;
+      await workspace.selectGroup(group, authorization: authorization);
+      scope = group;
+    }
     if (!mounted) return;
     if (scope == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Für diesen TVL-Tresor ist keine frühere Telegram-Gruppe gespeichert.',
+            'Verbinde Telegram, um die bisherige TVL-Backupgruppe auszuwählen.',
           ),
         ),
       );
       return;
     }
-    final storage = workspace.storage;
-    if (storage != null) {
+    if (storage != null &&
+        workspace.auth.state.onlineReady &&
+        identical(workspace.auth.readyAuthorization, authorization)) {
       await showStorageTopics(context, storage, scope, widget.local, workspace);
     } else {
       await showOfflineRemoteCatalog(
@@ -787,6 +803,14 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                         title: 'Einstellungen',
                         child: Column(
                           children: [
+                            if (_notice case final notice?)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Semantics(
+                                  liveRegion: true,
+                                  child: Text(notice),
+                                ),
+                              ),
                             TelegramSettings(workspace: widget.telegram),
                             const SizedBox(height: 8),
                             Card(

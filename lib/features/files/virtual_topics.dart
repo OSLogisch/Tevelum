@@ -239,7 +239,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
         children: [
           const ListTile(
             title: Text(
-              'Wähle eine Speichergruppe für das aktuelle Telegram-Konto.',
+              'Die zugeordnete Gruppe gehört zu einem anderen Telegram-Konto.',
             ),
           ),
           TextButton(
@@ -263,7 +263,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
           ListTile(
             title: Text(
               scope == null
-                  ? 'Wähle in den Einstellungen eine Telegram-Speichergruppe.'
+                  ? 'Diesem TVL-Tresor ist keine Telegram-Gruppe zugeordnet.'
                   : 'Keine Themen in dieser Ansicht.',
             ),
           ),
