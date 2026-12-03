@@ -19,6 +19,7 @@ class VirtualTopics extends StatefulWidget {
     required this.workspace,
     required this.parent,
     this.legacyOnly = false,
+    this.syncVault,
   });
 
   final LocalCatalog catalog;
@@ -26,6 +27,7 @@ class VirtualTopics extends StatefulWidget {
   final TelegramWorkspace workspace;
   final String? parent;
   final bool legacyOnly;
+  final Future<void> Function()? syncVault;
 
   @override
   State<VirtualTopics> createState() => _VirtualTopicsState();
@@ -41,6 +43,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   StorageTopicRef? _backup;
   CatalogCursor? _localCursor;
   StorageTopicCursor? _onlineCursor;
+  int? _cachedCursor;
   var _localMore = false;
   var _onlineMore = false;
   var _loaded = false;
@@ -96,18 +99,17 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       _selecting = false;
       _localCursor = null;
       _onlineCursor = null;
+      _cachedCursor = null;
       _localMore = false;
       _onlineMore = false;
     });
     if (scope == null) return;
     await _loadLocal(scope);
     final storage = _storage(scope);
-    if (mounted &&
-        !widget.legacyOnly &&
-        widget.parent == null &&
-        storage != null) {
+    if (!mounted || widget.parent != null) return;
+    await _loadCached(scope);
+    if (mounted && !widget.legacyOnly && storage != null)
       await _loadOnline(scope, storage);
-    }
   }
 
   Future<void> _loadLocal(StorageScope scope) async {
@@ -124,6 +126,23 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       );
       _localCursor = rows.lastOrNull;
       _localMore = rows.length == _pageSize;
+    });
+  }
+
+  Future<void> _loadCached(StorageScope scope) async {
+    final page = await widget.catalog.cachedTopics(scope, after: _cachedCursor);
+    final ids = page.items.map((id) => '$id').toList();
+    final placements = ids.isEmpty
+        ? const <String, TopicPlacement>{}
+        : await widget.catalog.topicPlacements(
+            accountId: scope.accountId,
+            chat: '${scope.chatId}',
+            topicIds: ids,
+          );
+    if (!mounted) return;
+    setState(() {
+      _cachedCursor = page.next;
+      _ids.addAll(ids.where((id) => placements[id]?.parent == null));
     });
   }
 
@@ -178,6 +197,8 @@ class _VirtualTopicsState extends State<VirtualTopics> {
         scope,
         workspace: widget.workspace,
         topicId: topicId,
+        syncVault: widget.syncVault,
+        catalog: widget.catalog,
       );
       return;
     }
@@ -203,6 +224,8 @@ class _VirtualTopicsState extends State<VirtualTopics> {
       backupBound: backup == ref,
       canBindBackup: backup == null && topic.name == '_backend',
       bindBackup: widget.workspace.bindBackupTopic,
+      syncVault: widget.syncVault,
+      catalog: widget.catalog,
     );
   });
 
@@ -307,6 +330,11 @@ class _VirtualTopicsState extends State<VirtualTopics> {
           TextButton(
             onPressed: _busy ? null : () => _run(() => _loadLocal(scope)),
             child: const Text('Weitere gespeicherte Verweise'),
+          ),
+        if (scope != null && _cachedCursor != null && _storage(scope) == null)
+          TextButton(
+            onPressed: _busy ? null : () => _run(() => _loadCached(scope)),
+            child: const Text('Weitere gespeicherte Themen'),
           ),
         if (scope != null && _onlineMore)
           TextButton(

@@ -12,6 +12,7 @@ import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/forum_folder_session.dart';
 import '../../services/forum_folders.dart';
+import '../../services/local_catalog.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
 import '../../services/remote_manifest_updates.dart';
@@ -41,6 +42,8 @@ Future<void> showTopicFiles(
   required bool canBindBackup,
   required Future<void> Function(StorageTopicRef) bindBackup,
   ForumFolderSession? folderSession,
+  Future<void> Function()? syncVault,
+  LocalCatalog? catalog,
 }) => showTelegramGroupDialog(
   context,
   workspace,
@@ -56,6 +59,8 @@ Future<void> showTopicFiles(
     canBindBackup: canBindBackup,
     bindBackup: bindBackup,
     folderSession: folderSession,
+    syncVault: syncVault,
+    catalog: catalog,
   ),
 );
 
@@ -71,8 +76,12 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.canBindBackup,
     required this.bindBackup,
     required this.folderSession,
+    this.syncVault,
+    this.catalog,
   });
 
+  final Future<void> Function()? syncVault;
+  final LocalCatalog? catalog;
   final StorageTransport storage;
   final StorageTopic topic;
   final LocalVault? vault;
@@ -291,7 +300,12 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       onInvalidated: _receiveChanges,
     );
     _connection = widget.connectivity.listen(_setOnline);
-    _run(_page);
+    unawaited(_openFiles());
+  }
+
+  Future<void> _openFiles() async {
+    if (widget.catalog != null) await _readCache();
+    if (mounted && _online) await _run(_page);
   }
 
   bool _hasVisibleMessage(int id) =>
@@ -573,16 +587,25 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   );
 
   Future<void> _readCache() => _run(() async {
-    final vault = widget.vault;
-    if (vault == null || !await vault.exists() || !mounted) return;
-    final password = await showLocalVaultPassword(context);
-    if (!mounted || password == null) return;
-    final result = await _restoreWorker(vault).cachedPage(
-      password: password,
-      topic: widget.topic.ref,
-      after: _cacheCursor,
-      isCancelled: () => !mounted,
-    );
+    final catalog = widget.catalog;
+    final StoragePage<CachedRemoteManifest, RemoteCatalogCursor> result;
+    if (catalog != null) {
+      result = await catalog.cachedManifests(
+        widget.topic.ref,
+        after: _cacheCursor,
+      );
+    } else {
+      final vault = widget.vault;
+      if (vault == null || !await vault.exists() || !mounted) return;
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null) return;
+      result = await _restoreWorker(vault).cachedPage(
+        password: password,
+        topic: widget.topic.ref,
+        after: _cacheCursor,
+        isCancelled: () => !mounted,
+      );
+    }
     if (mounted)
       setState(() {
         for (final row in result.items) {
@@ -940,6 +963,14 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     }
   }
 
+  Future<void> _refreshVault() async {
+    await widget.syncVault?.call();
+    if (!mounted || _busy || widget.catalog == null) return;
+    _cacheCursor = null;
+    _cached.clear();
+    await _readCache();
+  }
+
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
@@ -952,7 +983,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final documents = _files.values.where(
       (document) => _shownInFolder(document.name.substring(0, 32)),
     );
-    return PopScope(
+    final dialog = PopScope(
       canPop: !_busy,
       child: AlertDialog(
         scrollable: true,
@@ -1216,6 +1247,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             child: const Text('Schließen'),
           ),
         ],
+      ),
+    );
+    if (widget.syncVault == null) return dialog;
+    return RefreshIndicator(
+      onRefresh: _refreshVault,
+      child: ScrollConfiguration(
+        behavior: ScrollConfiguration.of(
+          context,
+        ).copyWith(physics: const AlwaysScrollableScrollPhysics()),
+        child: dialog,
       ),
     );
   }

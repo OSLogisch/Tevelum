@@ -10,6 +10,7 @@ import 'storage_transport.dart';
 const forumRootTopicId = 1;
 const folderRecordExtension = '.tvlo';
 const folderRecordMaxBytes = 4096;
+const forumSnapshotTopicName = '_tevelum_metadaten';
 final _objectId = RegExp(r'^[0-9a-f]{32}$');
 final folderRecordName = RegExp(r'^[0-9a-f]{32}\.tvlo$');
 
@@ -214,6 +215,74 @@ final class ForumFolderRecord {
     }
   }
 
+  static Future<({String name, Uint8List bytes})> sealSnapshot(
+    String state, {
+    required int chat,
+    required TvlCodec codec,
+    required Sodium sodium,
+    required SecureKey key,
+  }) async {
+    final id = sodium.randombytes.buf(16);
+    final clear = utf8.encode(
+      jsonEncode(['tevelum-forum-snapshot-v1', chat, state]),
+    );
+    final bytes = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in codec.encode(
+        Stream.value(clear),
+        masterKey: key,
+        kind: TvlKind.backup,
+        objectId: id,
+      )) {
+        bytes.add(chunk);
+      }
+      return (name: '${_hex(id)}.tvlb', bytes: bytes.takeBytes());
+    } finally {
+      clear.fillRange(0, clear.length, 0);
+    }
+  }
+
+  static Future<String> openSnapshot(
+    String name,
+    Uint8List encrypted, {
+    required int chat,
+    required TvlCodec codec,
+    required SecureKey key,
+  }) async {
+    final bytes = BytesBuilder();
+    try {
+      await for (final chunk in codec.decode(
+        Stream.value(encrypted),
+        masterKey: key,
+        expectedKind: TvlKind.backup,
+        plaintextLimit: TvlHeader.maxMetadataBytes,
+        onAuthenticatedHeader: (header) {
+          if ('${_hex(header.objectId)}.tvlb' != name) {
+            throw const FormatException('Invalid snapshot identity');
+          }
+        },
+      )) {
+        bytes.add(chunk);
+      }
+      final clear = bytes.takeBytes();
+      try {
+        if (jsonDecode(utf8.decode(clear)) case [
+          'tevelum-forum-snapshot-v1',
+          int group,
+          String state,
+        ] when group == chat) {
+          return state;
+        }
+        throw const FormatException('Invalid snapshot scope');
+      } finally {
+        clear.fillRange(0, clear.length, 0);
+      }
+    } finally {
+      final partial = bytes.takeBytes();
+      partial.fillRange(0, partial.length, 0);
+    }
+  }
+
   static String _hex(Uint8List bytes) =>
       bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 }
@@ -221,31 +290,43 @@ final class ForumFolderRecord {
 typedef ForumFolderStyle = ({int icon, int color});
 
 final class ForumFolders {
-  ForumFolders(this.storage, this.scope);
+  ForumFolders(this._storage, this.scope);
 
-  final StorageTransport storage;
+  StorageTransport? _storage;
+
+  void updateTransport(StorageTransport? storage) => _storage = storage;
+  StorageTransport get storage =>
+      _storage ??
+      (throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      ));
   final StorageScope scope;
   Map<int, StorageTopic> _topics = {};
   final _systems = <int>{};
   final _registeredSystems = <int>{};
   final _records =
       <(ForumFolderAction, int, String?), (int, ForumFolderRecord)>{};
-  final _seen = <int, String>{};
+  int _lastScanned = 0;
   final _deleted = <int>{};
 
   StorageTopic? get root => _topics[forumRootTopicId];
 
   Iterable<int> get topicIds => _topics.keys;
+  Iterable<StorageTopic> get snapshotTopics => _topics.values.where(
+    (topic) => topic.name == forumSnapshotTopicName && !topic.isGeneral,
+  );
+  int get lastScanned => _lastScanned;
 
   Iterable<StorageTopic> get mainFolders => _topics.values.where(
-    (topic) => !topic.isGeneral && !_systems.contains(topic.ref.topicId),
+    (topic) => !topic.isGeneral && !isSystemTopic(topic.ref.topicId),
   );
 
   void hideSystemTopic(int id) {
     if (id != forumRootTopicId) _systems.add(id);
   }
 
-  bool isSystemTopic(int id) => _systems.contains(id);
+  bool isSystemTopic(int id) =>
+      _systems.contains(id) || _topics[id]?.name == forumSnapshotTopicName;
   bool isRegisteredSystemTopic(int id) => _registeredSystems.contains(id);
 
   Future<void> refresh({Iterable<int> known = const []}) async {
@@ -376,14 +457,92 @@ final class ForumFolders {
     return (icon: record?.icon ?? 0, color: record?.color ?? 0);
   }
 
+  bool covers(ForumFolders older) =>
+      _lastScanned >= older._lastScanned &&
+      _registeredSystems.containsAll(older._registeredSystems) &&
+      older._records.entries.every(
+        (entry) => (_records[entry.key]?.$1 ?? -1) >= entry.value.$1,
+      );
+
+  /// Cache routing and authenticated organization together. The repository
+  /// encrypts the serialized state before it reaches SQLite.
+  String encodeState() => jsonEncode([
+    1,
+    _lastScanned,
+    for (final topic in _topics.values)
+      [
+        topic.ref.topicId,
+        topic.name,
+        topic.isGeneral,
+        topic.isClosed,
+        topic.isHidden,
+        topic.isOwned,
+      ],
+    [
+      for (final (message, record) in _records.values)
+        [message, record._json(scope.chatId)],
+      for (final topic in _registeredSystems)
+        [0, ForumFolderRecord.system(topic)._json(scope.chatId)],
+    ],
+  ]);
+
+  void loadState(String state, {bool preserveTopics = false}) {
+    final parsed = jsonDecode(state);
+    if (parsed is! List ||
+        parsed.length < 3 ||
+        parsed.first != 1 ||
+        parsed[1] is! int ||
+        (parsed[1] as int) < 0 ||
+        parsed.last is! List) {
+      throw const FormatException('Invalid cached forum');
+    }
+    final topics = <int, StorageTopic>{};
+    for (final entry in parsed.skip(2).take(parsed.length - 3)) {
+      if (entry case [
+        int id,
+        String name,
+        bool general,
+        bool closed,
+        bool hidden,
+        bool owner,
+      ] when id > 0 && general == (id == forumRootTopicId)) {
+        topics[id] = StorageTopic(
+          ref: (scope: scope, topicId: id),
+          name: name,
+          isGeneral: general,
+          isClosed: closed,
+          isHidden: hidden,
+          isOwned: owner,
+        );
+      } else {
+        throw const FormatException('Invalid cached forum topic');
+      }
+    }
+    final records = <(int, ForumFolderRecord)>[];
+    for (final entry in parsed.last as List) {
+      if (entry case [int message, final Object? data] when message >= 0) {
+        records.add((message, ForumFolderRecord._parse(data, scope.chatId)));
+      } else {
+        throw const FormatException('Invalid cached forum record');
+      }
+    }
+    if (!preserveTopics) _topics = topics;
+    _lastScanned = parsed[1] as int;
+    for (final (message, record) in records) {
+      apply(message, record);
+    }
+  }
+
   Future<void> readMetadata(
     BackupTransport transport,
     Future<ForumFolderRecord> Function(String, Uint8List) decode,
   ) async {
-    final pending = <(int, String, ForumFolderRecord?)>[];
+    final pending = <(int, ForumFolderRecord)>[];
+    var latest = _lastScanned;
     await for (final document in transport.listNewestFirst()) {
       final id = int.parse(document.id);
-      if (_seen[id] == document.name) continue;
+      if (id <= _lastScanned) break;
+      if (id > latest) latest = id;
       ForumFolderRecord? record;
       try {
         final bytes = BytesBuilder(copy: false);
@@ -401,12 +560,12 @@ final class ForumFolders {
       } on StorageTransportException catch (error) {
         if (error.problem != StorageTransportProblem.invalidDocument) rethrow;
       }
-      pending.add((id, document.name, record));
+      if (record != null) pending.add((id, record));
     }
-    for (final (id, name, record) in pending) {
-      _seen[id] = name;
-      if (record != null) apply(id, record);
+    for (final (id, record) in pending) {
+      apply(id, record);
     }
+    _lastScanned = latest;
   }
 
   Future<void> publish(
@@ -420,7 +579,6 @@ final class ForumFolders {
       Stream.value(sealed.bytes),
     );
     final id = int.parse(confirmed.id);
-    _seen[id] = confirmed.name;
     apply(id, record);
   }
 }

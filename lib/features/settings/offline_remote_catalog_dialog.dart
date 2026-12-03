@@ -3,6 +3,8 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
+import '../../services/forum_folders.dart';
+import '../../services/local_catalog.dart';
 import '../../services/offline_remote_catalog.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
@@ -15,10 +17,13 @@ Future<void> showOfflineRemoteCatalog(
   StorageScope scope, {
   required TelegramWorkspace workspace,
   int? topicId,
+  Future<void> Function()? syncVault,
+  LocalCatalog? catalog,
+  ForumFolders? folders,
 }) async {
   if (!workspace.canReadGroup(scope)) return;
-  var password = await showLocalVaultPassword(context);
-  if (!context.mounted || password == null) return;
+  var password = catalog == null ? await showLocalVaultPassword(context) : null;
+  if (!context.mounted || (catalog == null && password == null)) return;
   Future<OfflineRemoteCatalog>? unlock;
   await showTelegramGroupDialog(
     context,
@@ -26,23 +31,40 @@ Future<void> showOfflineRemoteCatalog(
     scope,
     (_) => _OfflineRemoteCatalogDialog(
       initialTopic: topicId,
-      unlock: () {
-        final pending = unlock ??= OfflineRemoteCatalog.unlock(
-          vault,
-          password!,
-          scope,
-        );
-        password = null;
-        return pending;
-      },
+      catalog: catalog,
+      folders: folders,
+      scope: scope,
+      syncVault: syncVault,
+      unlock: catalog == null
+          ? () {
+              final pending = unlock ??= OfflineRemoteCatalog.unlock(
+                vault,
+                password!,
+                scope,
+              );
+              password = null;
+              return pending;
+            }
+          : null,
     ),
   );
 }
 
 class _OfflineRemoteCatalogDialog extends StatefulWidget {
-  const _OfflineRemoteCatalogDialog({required this.unlock, this.initialTopic});
+  const _OfflineRemoteCatalogDialog({
+    required this.unlock,
+    required this.scope,
+    this.initialTopic,
+    this.syncVault,
+    this.catalog,
+    this.folders,
+  });
 
-  final Future<OfflineRemoteCatalog> Function() unlock;
+  final Future<OfflineRemoteCatalog> Function()? unlock;
+  final StorageScope scope;
+  final Future<void> Function()? syncVault;
+  final LocalCatalog? catalog;
+  final ForumFolders? folders;
   final int? initialTopic;
 
   @override
@@ -56,6 +78,7 @@ class _OfflineRemoteCatalogDialogState
   final _topics = <int>[];
   final _manifests = <CachedRemoteManifest>[];
   int? _topic;
+  final _folderPath = <ForumFolderRecord>[];
   int? _topicCursor;
   RemoteCatalogCursor? _manifestCursor;
   var _busy = true;
@@ -76,9 +99,9 @@ class _OfflineRemoteCatalogDialogState
 
   Future<void> _initialize() async {
     try {
-      final catalog = await widget.unlock();
+      final catalog = await widget.unlock?.call();
       if (!mounted) {
-        catalog.close();
+        catalog?.close();
         return;
       }
       _catalog = catalog;
@@ -105,7 +128,12 @@ class _OfflineRemoteCatalogDialogState
   }
 
   Future<void> _loadTopics() => _load(() async {
-    final page = await _catalog!.topics(after: _topicCursor);
+    final page =
+        await (widget.catalog?.cachedTopics(
+              widget.scope,
+              after: _topicCursor,
+            ) ??
+            _catalog!.topics(after: _topicCursor));
     if (!mounted) return;
     setState(() {
       _topics.addAll(page.items);
@@ -114,7 +142,12 @@ class _OfflineRemoteCatalogDialogState
   });
 
   Future<void> _loadManifests(int topic) => _load(() async {
-    final page = await _catalog!.manifests(topic, after: _manifestCursor);
+    final page =
+        await (widget.catalog?.cachedManifests((
+              scope: widget.scope,
+              topicId: topic,
+            ), after: _manifestCursor) ??
+            _catalog!.manifests(topic, after: _manifestCursor));
     if (!mounted) return;
     setState(() {
       _manifests.addAll(page.items);
@@ -153,15 +186,20 @@ class _OfflineRemoteCatalogDialogState
       _manifestCursor = null;
       _error = null;
     });
-    if (_topics.isEmpty && _catalog != null) _loadTopics();
+    if (_topics.isEmpty && (_catalog != null || widget.catalog != null))
+      _loadTopics();
   }
 
   @override
   Widget build(BuildContext context) {
     final topic = _topic;
+    final folders = widget.folders;
+    final folder = _folderPath.lastOrNull;
     final localizations = MaterialLocalizations.of(context);
-    return AlertDialog(
-      title: Text(topic == null ? 'Offline-Katalog' : 'Thema #$topic'),
+    final dialog = AlertDialog(
+      title: Text(
+        folder?.name ?? (topic == null ? 'Offline-Katalog' : 'Thema #$topic'),
+      ),
       scrollable: true,
       content: SizedBox(
         width: 460,
@@ -181,7 +219,9 @@ class _OfflineRemoteCatalogDialogState
                   title: Text('Thema #$id'),
                   onTap: _busy ? null : () => _openTopic(id),
                 ),
-              if (_topicCursor != null || (_error != null && _catalog != null))
+              if (_topicCursor != null ||
+                  (_error != null &&
+                      (_catalog != null || widget.catalog != null)))
                 TextButton(
                   onPressed: _busy ? null : _loadTopics,
                   child: Text(
@@ -191,7 +231,19 @@ class _OfflineRemoteCatalogDialogState
             ] else ...[
               if (_manifests.isEmpty && !_busy && _error == null)
                 const Text('Keine gespeicherten Dateien.'),
-              for (final row in _manifests)
+              if (folders != null)
+                for (final child in folders.children(topic, folder?.id))
+                  if (!_folderPath.any((parent) => parent.id == child.id))
+                    ListTile(
+                      leading: const Icon(Icons.folder_outlined),
+                      title: Text(child.name!),
+                      onTap: () => setState(() => _folderPath.add(child)),
+                    ),
+              for (final row in _manifests.where(
+                (row) =>
+                    folders == null ||
+                    folders.fileParent(topic, row.objectId) == folder?.id,
+              ))
                 ListTile(
                   leading: const Icon(Icons.insert_drive_file_outlined),
                   title: Text(row.metadata.name),
@@ -212,7 +264,12 @@ class _OfflineRemoteCatalogDialogState
         ),
       ),
       actions: [
-        if (topic != null)
+        if (_folderPath.isNotEmpty)
+          TextButton(
+            onPressed: () => setState(_folderPath.removeLast),
+            child: const Text('Eine Ebene nach oben'),
+          )
+        else if (topic != null && widget.initialTopic == null)
           TextButton(
             onPressed: _busy ? null : _back,
             child: const Text('Zu den Themen'),
@@ -222,6 +279,28 @@ class _OfflineRemoteCatalogDialogState
           child: const Text('Schließen'),
         ),
       ],
+    );
+    if (widget.syncVault == null) return dialog;
+    return RefreshIndicator(
+      onRefresh: () async {
+        await widget.syncVault?.call();
+        if (!mounted || _busy) return;
+        if (_topic case final topic?) {
+          _manifests.clear();
+          _manifestCursor = null;
+          await _loadManifests(topic);
+        } else {
+          _topics.clear();
+          _topicCursor = null;
+          await _loadTopics();
+        }
+      },
+      child: ScrollConfiguration(
+        behavior: ScrollConfiguration.of(
+          context,
+        ).copyWith(physics: const AlwaysScrollableScrollPhysics()),
+        child: dialog,
+      ),
     );
   }
 }

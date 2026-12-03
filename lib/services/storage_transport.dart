@@ -68,6 +68,7 @@ final class StorageDocument {
     required this.name,
     required this.size,
     required this.sentAt,
+    this.revision,
   });
 
   final StorageDocumentRef ref;
@@ -76,6 +77,9 @@ final class StorageDocument {
   final String name;
   final int? size;
   final DateTime sentAt;
+
+  /// Transport revision hint, used only after authenticating the document.
+  final String? revision;
 }
 
 /// Store this in the transfer journal as soon as TDLib accepts the send.

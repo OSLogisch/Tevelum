@@ -112,6 +112,61 @@ void main() {
   );
 
   test(
+    'downloads only changed manifest revisions after reopening the cache',
+    () async {
+      final path = '${transport.cache.path}/remote.sqlite3';
+      final original = transport.add(
+        10,
+        '$_id.tvlm',
+        await fixture(),
+        revision: '0:a',
+      );
+      final copy = transport.add(
+        9,
+        '$_id.tvlm',
+        await fixture(),
+        revision: '0:b',
+      );
+      transport.pages[null] = StoragePage([original, copy], null);
+      final reader = index();
+      final first = openCache(path);
+      first.putPage(
+        (await reader.scanPage(
+          masterKey: master,
+          alreadyIndexed: first.alreadyIndexed,
+        )).items,
+      );
+      first.close();
+
+      final reopened = openCache(path);
+      addTearDown(reopened.close);
+      final edited = transport.add(
+        10,
+        '$_id.tvlm',
+        await fixture(name: 'Geändert.txt'),
+        revision: '1:c',
+      );
+      transport.pages[null] = StoragePage([edited, copy], null);
+      transport.downloads.clear();
+      final delta = await reader.scanPage(
+        masterKey: master,
+        alreadyIndexed: reopened.alreadyIndexed,
+      );
+      reopened.putPage(delta.items);
+      expect(transport.downloads, [edited.ref]);
+      expect(reopened.readPage().items.last.metadata.name, 'Geändert.txt');
+      expect(
+        (await reader.scanPage(
+          masterKey: master,
+          alreadyIndexed: reopened.alreadyIndexed,
+        )).items,
+        isEmpty,
+      );
+      expect(transport.downloads, [edited.ref]);
+    },
+  );
+
+  test(
     'enumerates selected group topics and opens authenticated files offline',
     () async {
       final root = transport.cache;
@@ -431,6 +486,7 @@ final class _Transport implements StorageTransport {
     String name,
     Uint8List bytes, {
     StorageTopicRef topic = _topic,
+    String? revision,
   }) {
     final ref = (topic: topic, messageId: id);
     final result = StorageDocument(
@@ -438,6 +494,7 @@ final class _Transport implements StorageTransport {
       name: name,
       size: bytes.length,
       sentAt: DateTime.utc(2026, 11, 27),
+      revision: revision,
     );
     records[ref] = result;
     data[ref] = bytes;

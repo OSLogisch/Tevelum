@@ -9,6 +9,7 @@ import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import '../../services/telegram_restore_jobs.dart';
 import '../settings/offline_remote_catalog_dialog.dart';
 import '../settings/topic_files_dialog.dart';
 import 'forum_folder_controls.dart';
@@ -27,15 +28,21 @@ class ForumFolderBrowser extends StatefulWidget {
   final TelegramWorkspace workspace;
 
   @override
-  State<ForumFolderBrowser> createState() => _ForumFolderBrowserState();
+  ForumFolderBrowserState createState() => ForumFolderBrowserState();
 }
 
-class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
+class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   ForumFolderSession? _session;
   late final StreamSubscription<TelegramAuthState> _auth;
   bool _online = false;
   bool _busy = false;
   bool _refreshPending = false;
+  Future<void>? _syncing;
+  DateTime? _lastSync;
+  DateTime? _retryAfter;
+  String? _progress;
+  Timer? _periodic;
+  DateTime? _snapshotAttempt;
   bool _createUncertain = false;
   String? _error;
 
@@ -55,16 +62,19 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
         _online = state.onlineReady;
         if (reset) _session = null;
       });
-      if (_online) unawaited(_sync());
+      if (_online) unawaited(sync());
     });
-    if (_online)
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_sync());
-      });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(sync());
+    });
+    _periodic = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (_online) unawaited(sync());
+    });
   }
 
   @override
   void dispose() {
+    _periodic?.cancel();
     unawaited(_auth.cancel());
     super.dispose();
   }
@@ -102,43 +112,119 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
         setState(() => _busy = false);
         if (_refreshPending) {
           _refreshPending = false;
-          unawaited(_sync());
+          unawaited(sync());
         }
       }
     }
   }
 
-  Future<void> _sync() async {
+  Future<void> sync() {
+    final running = _syncing;
+    if (running != null) return running;
     if (_busy) {
       _refreshPending = true;
-      return;
+      return Future<void>.value();
     }
-    await _run(() async {
-      final workspace = widget.workspace;
+    final run = _sync();
+    return _syncing = run.whenComplete(() {
+      _syncing = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<void> _sync() async {
+    final workspace = widget.workspace;
+    try {
       final scope = await workspace.readGroup();
-      final storage = workspace.storage;
       if (!mounted) return;
-      if (scope == null || storage == null) {
-        if (scope == null) setState(() => _session = null);
+      if (scope == null) {
+        setState(() {
+          _session = null;
+          _lastSync = null;
+        });
         return;
       }
+      final storage = workspace.storage;
       final current = _session;
       final session = current?.folders.scope == scope
           ? current!
           : ForumFolderSession(storage, scope, widget.catalog, widget.vault);
-      final backup = await workspace.readBackupTopic();
-      await session.refreshTopics(backup);
-      if (!mounted ||
-          workspace.auth.state.accountId != scope.accountId ||
-          await workspace.readGroup() != scope ||
-          !mounted)
-        return;
+      session.folders.updateTransport(storage);
+      if (!identical(current, session)) await session.loadLocal();
+      final previous = await widget.catalog.lastSync(scope);
+      if (!mounted || await workspace.readGroup() != scope || !mounted) return;
       setState(() {
         _session = session;
+        _lastSync = previous;
         _createUncertain = false;
+        _progress = storage == null
+            ? 'Telegram ist offline.'
+            : 'Ordner werden abgeglichen …';
+        _error = null;
       });
+      if (storage == null) return;
+      if (_retryAfter?.isAfter(DateTime.now()) == true) {
+        setState(() => _progress = 'Telegram begrenzt Anfragen vorübergehend.');
+        return;
+      }
+      bool cancelled() =>
+          !mounted ||
+          workspace.auth.state.accountId != scope.accountId ||
+          !workspace.auth.state.onlineReady;
+      final backup = await workspace.readBackupTopic();
+      session.metadataReady = false;
+      await session.refreshTopics(backup);
+      await session.bootstrapSnapshot();
       await session.refreshMetadata(backup);
-    });
+      if (cancelled() || await workspace.readGroup() != scope || cancelled())
+        return;
+      setState(() {});
+      final jobs = TelegramRestoreJobs(widget.vault, storage);
+      final topics = session.folders.topicIds
+          .where((id) => !session.folders.isSystemTopic(id))
+          .toList();
+      for (var index = 0; index < topics.length; index++) {
+        if (cancelled() || await workspace.readGroup() != scope || cancelled())
+          return;
+        setState(
+          () => _progress = 'Dateikatalog ${index + 1} von ${topics.length}',
+        );
+        await jobs.syncTopic(
+          catalog: widget.catalog,
+          topic: (scope: scope, topicId: topics[index]),
+          isCancelled: cancelled,
+        );
+      }
+      if (cancelled() || await workspace.readGroup() != scope || cancelled())
+        return;
+      final snapshotAttempt = _snapshotAttempt;
+      if (snapshotAttempt == null ||
+          DateTime.now().difference(snapshotAttempt) >=
+              const Duration(hours: 6)) {
+        _snapshotAttempt = DateTime.now();
+        await session.maintainSnapshots();
+      }
+      if (cancelled() || await workspace.readGroup() != scope || cancelled())
+        return;
+      final completed = DateTime.now();
+      await widget.catalog.recordSync(scope, completed);
+      if (mounted)
+        setState(() {
+          _lastSync = completed;
+          _progress = 'Metadaten abgeglichen';
+        });
+    } on StorageTransportException catch (error) {
+      final delay = error.retryAfter;
+      if (delay != null) _retryAfter = DateTime.now().add(delay);
+      if (mounted)
+        setState(
+          () => _progress = delay == null
+              ? 'Synchronisierung unterbrochen.'
+              : 'Telegram begrenzt Anfragen vorübergehend.',
+        );
+    } on Object {
+      if (mounted) setState(() => _progress = 'Synchronisierung unterbrochen.');
+    }
   }
 
   Future<void> _edit(ForumFolderSession session, [StorageTopic? topic]) =>
@@ -178,6 +264,7 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
           if (topic.name != edit.name) await folders.rename(topic, edit.name);
           updated = topic;
         }
+        await session.saveLocal();
         final previous = folders.style(updated.ref.topicId);
         if (session.canWrite &&
             (previous.icon != edit.icon || previous.color != edit.color)) {
@@ -191,34 +278,38 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
         }
       });
 
-  Future<void> _open(ForumFolderSession session, StorageTopic topic) =>
-      _run(() async {
-        final workspace = widget.workspace;
-        final storage = session.folders.storage;
-        if (!_online) {
-          await showOfflineRemoteCatalog(
-            context,
-            widget.vault,
-            topic.ref.scope,
-            workspace: workspace,
-            topicId: topic.ref.topicId,
-          );
-          return;
-        }
-        await showTopicFiles(
-          context,
-          storage,
-          topic,
-          widget.vault,
-          workspace: workspace,
-          canSend: session.group?.canSendDocuments == true,
-          connectivity: workspace.connectivityFor(storage),
-          backupBound: false,
-          canBindBackup: false,
-          bindBackup: workspace.bindBackupTopic,
-          folderSession: session,
-        );
-      });
+  Future<void> _open(ForumFolderSession session, StorageTopic topic) async {
+    final workspace = widget.workspace;
+    if (!_online) {
+      await showOfflineRemoteCatalog(
+        context,
+        widget.vault,
+        topic.ref.scope,
+        workspace: workspace,
+        topicId: topic.ref.topicId,
+        syncVault: sync,
+        catalog: widget.catalog,
+        folders: session.folders,
+      );
+      return;
+    }
+    final storage = session.folders.storage;
+    await showTopicFiles(
+      context,
+      storage,
+      topic,
+      widget.vault,
+      workspace: workspace,
+      canSend: session.group?.canSendDocuments == true,
+      connectivity: workspace.connectivityFor(storage),
+      backupBound: false,
+      canBindBackup: false,
+      bindBackup: workspace.bindBackupTopic,
+      folderSession: session,
+      catalog: widget.catalog,
+      syncVault: sync,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -230,6 +321,7 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
         workspace: widget.workspace,
         parent: null,
         legacyOnly: true,
+        syncVault: sync,
       );
     }
     final visible =
@@ -250,7 +342,8 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
                 IconButton(
                   tooltip: 'Neuer Hauptordner',
                   icon: const Icon(Icons.create_new_folder_outlined),
-                  onPressed: _busy || !_online || _createUncertain
+                  onPressed:
+                      _busy || _syncing != null || !_online || _createUncertain
                       ? null
                       : () => _edit(session),
                 ),
@@ -275,12 +368,19 @@ class _ForumFolderBrowserState extends State<ForumFolderBrowser> {
               IconButton(
                 tooltip: 'Ordner synchronisieren',
                 icon: const Icon(Icons.sync),
-                onPressed: _busy || !_online ? null : _sync,
+                onPressed: sync,
               ),
             ],
           ),
         ),
-        if (_busy) const LinearProgressIndicator(),
+        if (_busy || _syncing != null) const LinearProgressIndicator(),
+        if (_progress case final progress?)
+          Semantics(liveRegion: true, child: Text(progress)),
+        if (_lastSync case final time?)
+          Text(
+            'Zuletzt erfolgreich: ${MaterialLocalizations.of(context).formatShortDate(time.toLocal())} '
+            '${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time.toLocal()))}',
+          ),
         if (_error case final message?)
           Semantics(liveRegion: true, child: Text(message)),
         if (!visible && !_busy)

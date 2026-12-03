@@ -54,10 +54,10 @@ class LocalCatalogView extends StatefulWidget {
   final TelegramWorkspace? telegram;
 
   @override
-  State<LocalCatalogView> createState() => _LocalCatalogViewState();
+  LocalCatalogViewState createState() => LocalCatalogViewState();
 }
 
-class _LocalCatalogViewState extends State<LocalCatalogView> {
+class LocalCatalogViewState extends State<LocalCatalogView> {
   static const _pageSize = 50;
   static const _sortLimit = 1000;
   LocalCatalog? _catalog;
@@ -66,6 +66,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
   final _searchFocus = FocusNode();
   final _rows = <CatalogItem>[];
   Timer? _searchDebounce;
+  final _forumBrowser = GlobalKey<ForumFolderBrowserState>();
   var _searchPending = false;
   var _busy = false;
   var _pageVersion = 0;
@@ -111,6 +112,10 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
       await _load();
     });
   }
+
+  Future<void> startSync() => _catalog == null ? _unlock() : sync();
+
+  Future<void> sync() async => _forumBrowser.currentState?.sync();
 
   Future<void> _act(Future<void> Function() run) async {
     if (_busy) return;
@@ -470,7 +475,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             Offstage(
               offstage: parent != null || _search.text.trim().isNotEmpty,
               child: ForumFolderBrowser(
-                key: ObjectKey(catalog),
+                key: _forumBrowser,
                 catalog: catalog,
                 vault: widget.vault,
                 workspace: widget.telegram!,
@@ -486,6 +491,7 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
               workspace: widget.telegram!,
               parent: parent,
               legacyOnly: true,
+              syncVault: sync,
             ),
           Row(
             children: [

@@ -9,6 +9,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/forum_folders.dart';
+import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/remote_manifest_index.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -73,6 +75,71 @@ void main() {
         temporaryDirectory: () async => staging,
         availableBytes: availableBytes,
       );
+
+  test(
+    'sync uses the unlocked catalog and never downloads file fragments',
+    () async {
+      final catalog = await LocalCatalog.unlock(vault, _password);
+      addTearDown(catalog.close);
+      final ref = storage.manifest;
+      final candidate = storage._documents[ref]!;
+      storage._documents[ref] = StorageDocument(
+        ref: ref,
+        name: candidate.name,
+        size: candidate.size,
+        sentAt: candidate.sentAt,
+        revision: '0:fixture',
+      );
+      final jobs = createJobs();
+      await jobs.syncTopic(
+        catalog: catalog,
+        topic: _topic,
+        isCancelled: () => false,
+      );
+      await jobs.syncTopic(
+        catalog: catalog,
+        topic: _topic,
+        isCancelled: () => false,
+      );
+      expect(storage.released, [ref]);
+      expect((await catalog.cachedManifests(_topic)).items.single.ref, ref);
+
+      final snapshot = await catalog.sealForumSnapshot(
+        _topic.scope,
+        ForumFolders(null, _topic.scope).encodeState(),
+      );
+      final newRoot = await Directory.systemTemp.createTemp(
+        'tevelum-sync-recovery-',
+      );
+      addTearDown(() => newRoot.delete(recursive: true));
+      final recoveredVault = LocalVault(directory: () async => newRoot);
+      await recoveredVault.create(await vault.readWrapper());
+      final recovered = await LocalCatalog.unlock(recoveredVault, _password);
+      addTearDown(recovered.close);
+      await recovered.createFolder('Ungesicherter Ordner');
+      await recovered.openForumSnapshot(
+        _topic.scope,
+        snapshot.name,
+        snapshot.bytes,
+        restore: true,
+      );
+      expect((await recovered.cachedManifests(_topic)).items.single.ref, ref);
+      expect(
+        (await recovered.search('Ungesicherter')).single.name,
+        'Ungesicherter Ordner',
+      );
+
+      storage._documents.remove(ref);
+      await jobs.syncTopic(
+        catalog: catalog,
+        topic: _topic,
+        isCancelled: () => false,
+      );
+      expect((await catalog.cachedManifests(_topic)).items, isEmpty);
+      expect(storage.released, [ref]);
+      expect(storage.deleted, isEmpty);
+    },
+  );
 
   test(
     'keeps transport on its owner isolate and returns verified private output',

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 import 'package:sodium/sodium.dart';
+import 'package:sodium/sodium_sumo.dart' show SodiumSumo;
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/platform/native_telegram_storage.dart';
@@ -54,7 +55,8 @@ typedef _WorkerInput = ({
   String rootPath,
   String? exportPath,
   Uint8List wrapper,
-  String password,
+  String? password,
+  TransferableTypedData? syncKey,
   StorageDocumentRef? manifest,
   bool deepScan,
   _ManifestMutation? mutation,
@@ -107,6 +109,7 @@ final class TelegramRestoreJobs {
       : getTemporaryDirectory();
   final Future<int> Function()? _availableBytes;
   static bool _running = false;
+  static bool _syncRunning = false;
 
   /// When [isCancelled] becomes true, stops requesting encrypted documents
   /// and discards any private output before returning. The callback runs on
@@ -163,6 +166,28 @@ final class TelegramRestoreJobs {
     isCancelled: isCancelled,
   );
 
+  Future<void> syncTopic({
+    required LocalCatalog catalog,
+    required StorageTopicRef topic,
+    required bool Function() isCancelled,
+  }) async {
+    final key = await catalog.syncKey();
+    // Pass the key directly to the worker. If there was a cancellation, zero
+    // the transfer buffer here because no worker will receive it.
+    try {
+      await _run<bool>(syncKey: key, topic: topic, isCancelled: isCancelled);
+    } finally {
+      try {
+        final unused = key.materialize().asUint8List();
+        unused.fillRange(0, unused.length, 0);
+      } on StateError {
+        // The worker took ownership.
+      } on ArgumentError {
+        // The worker took ownership.
+      }
+    }
+  }
+
   /// Rebuilds a bounded batch without clearing previously authenticated data.
   Future<TelegramCatalogRebuildStep> rebuildCatalog({
     required String password,
@@ -210,7 +235,8 @@ final class TelegramRestoreJobs {
   }
 
   Future<T> _run<T>({
-    required String password,
+    String? password,
+    TransferableTypedData? syncKey,
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     bool deepScan = false,
@@ -222,11 +248,16 @@ final class TelegramRestoreJobs {
     RemoteCatalogCursor? cacheCursor,
     bool Function()? isCancelled,
   }) async {
-    if (_running) {
+    final syncing = syncKey != null;
+    if (syncing ? _syncRunning : _running) {
       throw const TvlException(TvlErrorCode.conflict, 'Restore active');
     }
     _checkCancellation(isCancelled);
-    _running = true;
+    if (syncing) {
+      _syncRunning = true;
+    } else {
+      _running = true;
+    }
     final activity = TransferActivity.instance;
     final transfer = manifestRef == null
         ? null
@@ -239,8 +270,8 @@ final class TelegramRestoreJobs {
     TelegramRestoreExportStage? exportStage;
     try {
       final root = await _vault.directory();
-      final cache = readCache ? root : await _temporaryDirectory();
-      final wrapper = await _vault.readWrapper();
+      final cache = readCache || syncing ? root : await _temporaryDirectory();
+      final wrapper = syncing ? Uint8List(0) : await _vault.readWrapper();
       _checkCancellation(isCancelled);
       if (manifestRef != null) {
         exportStage = await TelegramRestoreExportStage.create(cache);
@@ -253,6 +284,7 @@ final class TelegramRestoreJobs {
         exportPath: exportStage?.directory.path,
         wrapper: wrapper,
         password: password,
+        syncKey: syncKey,
         manifest: manifestRef,
         deepScan: deepScan,
         mutation: mutation,
@@ -318,6 +350,9 @@ final class TelegramRestoreJobs {
           case final RemoteManifestFile file:
             _checkCancellation(cancelled);
             return file as T;
+          case true when syncing:
+            _checkCancellation(cancelled);
+            return true as T;
           case final TelegramCatalogRebuildStep step:
             _checkCancellation(cancelled);
             return step as T;
@@ -361,7 +396,11 @@ final class TelegramRestoreJobs {
           }
         }
       } finally {
-        _running = false;
+        if (syncing) {
+          _syncRunning = false;
+        } else {
+          _running = false;
+        }
       }
     }
   }
@@ -468,10 +507,17 @@ final class TelegramRestoreJobs {
 
   static Future<void> _execute(_WorkerInput input) async {
     try {
-      final sodium = await LocalVault.openSodium();
-      final master = TvlVaultCrypto(
-        sodium,
-      ).unwrap(input.wrapper, input.password);
+      final key = input.syncKey?.materialize().asUint8List();
+      final SodiumSumo sodium;
+      final SecureKey master;
+      try {
+        sodium = await LocalVault.openSodium();
+        master = key == null
+            ? TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password!)
+            : sodium.secureCopy(key);
+      } finally {
+        key?.fillRange(0, key.length, 0);
+      }
       final wire = _RestoreWire(input.events);
       final Object result;
       try {
@@ -494,7 +540,10 @@ final class TelegramRestoreJobs {
           final mutation = input.mutation;
           final cached = input.recheck;
           final restartRebuild = input.restartRebuild;
-          if (mutation != null) {
+          if (input.syncKey != null) {
+            await _syncTopic(input, wire, sodium, archive, master);
+            result = true;
+          } else if (mutation != null) {
             result = await _mutateManifest(
               input,
               mutation,
@@ -624,6 +673,63 @@ final class TelegramRestoreJobs {
       Isolate.exit(input.events, error);
     } on Object {
       Isolate.exit(input.events, _workerFailure);
+    }
+  }
+
+  static Future<void> _syncTopic(
+    _WorkerInput input,
+    _RestoreWire wire,
+    Sodium sodium,
+    TvlArchive archive,
+    SecureKey master,
+  ) async {
+    final catalog = await _openCatalog(input, sodium, master);
+    try {
+      final index = RemoteManifestIndex(wire, archive, sodium, input.topic);
+      final seen = <int>{};
+      int? cursor;
+      do {
+        final page = await index.scanPage(
+          masterKey: master,
+          cursor: cursor,
+          alreadyIndexed: (document) {
+            seen.add(document.ref.messageId);
+            return catalog.alreadyIndexed(document);
+          },
+        );
+        final next = page.next;
+        if (cursor != null && next != null && next >= cursor) {
+          throw const StorageTransportException(
+            StorageTransportProblem.malformedResponse,
+          );
+        }
+        await wire.checkCacheWrite();
+        catalog.putPage(page.items);
+        cursor = next;
+      } while (cursor != null);
+
+      // Search pagination is not proof of deletion. Ask for the exact
+      // reference before recording a tombstone in the rebuildable cache.
+      RemoteCatalogCursor? after;
+      do {
+        final page = catalog.readPage(after: after);
+        for (final row in page.items) {
+          if (seen.contains(row.ref.messageId)) continue;
+          try {
+            await wire.inspectDocument(row.ref);
+          } on StorageTransportException catch (error) {
+            if (error.problem != StorageTransportProblem.notFound) rethrow;
+            await wire.checkCacheWrite();
+            catalog.recordVerifiedDeletion(
+              row.ref,
+              expectedFingerprint: row.fingerprint,
+            );
+          }
+        }
+        after = page.next;
+      } while (after != null);
+    } finally {
+      catalog.close();
     }
   }
 

@@ -240,6 +240,8 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
     }
   }
 
+  final _catalogView = GlobalKey<LocalCatalogViewState>();
+
   void _select(int index) {
     setState(() => _section = _Section.values[index]);
   }
@@ -253,12 +255,18 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
       final workspace = widget.telegram;
       Widget pane(_Section section) {
         final onboarding = ios && section == _Section.files && !_hasVault;
-        return SafeArea(
+        final refresh =
+            section == _Section.files &&
+            _hasVault &&
+            workspace?.liveApproved == true;
+        final body = SafeArea(
+          top: !refresh,
           child: Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
+                physics: refresh ? const AlwaysScrollableScrollPhysics() : null,
                 key: PageStorageKey(section),
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
@@ -314,6 +322,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                     _Section.files => [
                       if (_hasVault && widget.vault != null)
                         LocalCatalogView(
+                          key: _catalogView,
                           vault: widget.vault!,
                           telegram: widget.telegram,
                         )
@@ -376,6 +385,34 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
               ),
             ),
           ),
+        );
+        if (!refresh) return body;
+        return Column(
+          children: [
+            SafeArea(
+              bottom: false,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: IconButton(
+                      tooltip: 'Tresor synchronisieren',
+                      icon: const Icon(Icons.sync),
+                      onPressed: () => _catalogView.currentState?.startSync(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: () async => _catalogView.currentState?.sync(),
+                child: body,
+              ),
+            ),
+          ],
         );
       }
 

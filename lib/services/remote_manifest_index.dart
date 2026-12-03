@@ -120,6 +120,7 @@ final class RemoteManifestIndex {
   Future<StoragePage<RemoteManifestFile, int>> scanPage({
     required SecureKey masterKey,
     int? cursor,
+    bool Function(StorageDocument)? alreadyIndexed,
   }) async {
     if (cursor != null && cursor <= 0)
       throw ArgumentError.value(cursor, 'cursor');
@@ -134,13 +135,30 @@ final class RemoteManifestIndex {
       _checkScope(document.ref);
     }
     final rows = <String, RemoteManifestFile>{};
+    final deltaRows = <RemoteManifestFile>[];
     for (final document in page.items) {
       if (_manifestName.stringMatch(document.name) != document.name) continue;
+      if (alreadyIndexed?.call(document) == true) continue;
       final candidate = await _read(document, masterKey);
+      if (alreadyIndexed != null) {
+        if (document.revision != null && candidate.revisions.isNotEmpty) {
+          final current = await _transport.inspectDocument(document.ref);
+          if (current.ref != document.ref ||
+              current.name != document.name ||
+              current.revision != document.revision) {
+            throw _changed;
+          }
+        }
+        deltaRows.add(candidate);
+        continue;
+      }
       final previous = rows[candidate.objectId];
       rows[candidate.objectId] = previous?.merge(candidate) ?? candidate;
     }
-    return StoragePage(List.unmodifiable(rows.values), page.next);
+    return StoragePage(
+      List.unmodifiable(alreadyIndexed == null ? rows.values : deltaRows),
+      page.next,
+    );
   }
 
   /// Recheck a stored manifest reference before showing or using its metadata.

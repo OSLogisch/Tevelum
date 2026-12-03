@@ -37,7 +37,8 @@ final class SqliteRemoteCatalog {
   );
 
   static const _legacySchemaVersion = 1;
-  static const _schemaVersion = 2;
+  static const _checkpointSchemaVersion = 2;
+  static const _schemaVersion = 3;
   // A new SQLite schema must preserve the AEAD domains of existing rows.
   static const _manifestRowVersion = 1;
   static const _checkpointRowVersion = 2;
@@ -137,6 +138,7 @@ final class SqliteRemoteCatalog {
       if (readOnly &&
           (_readApplicationId(db) != _applicationId ||
               (db.userVersion != _legacySchemaVersion &&
+                  db.userVersion != _checkpointSchemaVersion &&
                   db.userVersion != _schemaVersion))) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
@@ -201,7 +203,7 @@ final class SqliteRemoteCatalog {
     final pageRows = page.take(_pageSize + 1).toList(growable: false);
     if (pageRows.length > _pageSize)
       throw ArgumentError('Too many cached rows');
-    final revisions = <CachedRemoteManifest>[];
+    final revisions = <(CachedRemoteManifest, String?)>[];
     for (final item in pageRows) {
       if (item.topic != topic || !_matches(_objectId, item.objectId)) {
         throw ArgumentError('Remote catalog scope mismatch');
@@ -213,20 +215,25 @@ final class SqliteRemoteCatalog {
           throw ArgumentError('Too many cached revisions');
         }
         revisions.add((
-          objectId: item.objectId,
-          ref: ref,
-          metadata: revision.manifest,
-          fingerprint: revision.fingerprint,
+          (
+            objectId: item.objectId,
+            ref: ref,
+            metadata: revision.manifest,
+            fingerprint: revision.fingerprint,
+          ),
+          revision.document.revision,
         ));
       }
     }
     _write(() {
-      for (final evidence in revisions) {
+      for (final (evidence, revision) in revisions) {
         final ref = evidence.ref;
         final existing = _lookup(ref);
         if (existing != null) {
           final current = _decode(existing);
-          if (current == null || current.fingerprint == evidence.fingerprint) {
+          if (current == null ||
+              (current.fingerprint == evidence.fingerprint &&
+                  revision == null)) {
             continue;
           }
         }
@@ -248,11 +255,112 @@ final class SqliteRemoteCatalog {
               evidence.metadata.uploaded.millisecondsSinceEpoch,
               evidence.metadata.modified?.millisecondsSinceEpoch,
               evidence.metadata.partCount,
+              if (revision != null) revision,
             ]),
           ],
         );
       }
     });
+  }
+
+  /// Only an authenticated row with a matching transport revision can skip
+  /// a metadata download. A confirmed tombstone also suppresses stale pages.
+  bool alreadyIndexed(StorageDocument document) {
+    _checkRef(document.ref);
+    final row = _lookup(document.ref);
+    if (row == null) return false;
+    final current = _decode(row);
+    if (current == null) return true;
+    if (document.revision == null ||
+        document.name != '${current.objectId}.tvlm') {
+      return false;
+    }
+    final payload = _unseal(
+      row['payload'],
+      _manifestAd(current.objectId, document.ref.messageId, false),
+    );
+    if (payload case [_, _, _, _, _, _, _, final String revision]) {
+      return revision == document.revision;
+    }
+    return false;
+  }
+
+  List<List<Object?>> snapshotRows({required int limit}) {
+    final rows = _db.select(
+      'SELECT $_rowProjection FROM remote_manifests '
+      'WHERE $_where AND deleted = 0 ORDER BY message_id LIMIT ?',
+      [..._scope, limit + 1],
+    );
+    if (rows.length > limit) throw const CatalogException(CatalogError.limit);
+    return rows.map((row) {
+      final manifest = _decode(row)!;
+      return <Object?>[
+        manifest.ref.messageId,
+        manifest.objectId,
+        _unseal(
+          row['payload'],
+          _manifestAd(manifest.objectId, manifest.ref.messageId, false),
+        ),
+      ];
+    }).toList();
+  }
+
+  /// Import only missing cache evidence. Live writes and tombstones win.
+  void importSnapshotRows(List<Object?> rows) {
+    _write(() {
+      for (final row in rows) {
+        final (id, objectId, metadata) = validateSnapshotRow(row);
+        _db.execute(
+          'INSERT OR IGNORE INTO remote_manifests '
+          '(workspace, account_id, chat_id, topic_id, message_id, object_id, deleted, payload) '
+          'VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+          [
+            ..._scope,
+            id,
+            objectId,
+            _seal(_manifestAd(objectId, id, false), metadata),
+          ],
+        );
+      }
+    });
+  }
+
+  static (int, String, List<Object?>) validateSnapshotRow(Object? row) {
+    if (row case [
+      int id,
+      String objectId,
+      List<Object?> fields,
+    ] when id > 0 && _matches(_objectId, objectId)) {
+      final values = fields.length == 8 && fields.last is String
+          ? fields.sublist(0, 7)
+          : fields;
+      if (values
+          case [
+            String digest,
+            String name,
+            int size,
+            String? mime,
+            int uploaded,
+            int? modified,
+            int count,
+          ]
+          when _matches(_fingerprint, digest) &&
+              size >= 0 &&
+              count > 0 &&
+              name.length <= _maximumPayload &&
+              (mime?.length ?? 0) <= _maximumPayload) {
+        try {
+          DateTime.fromMillisecondsSinceEpoch(uploaded);
+          if (modified != null) DateTime.fromMillisecondsSinceEpoch(modified);
+          if (utf8.encode(jsonEncode(fields)).length <= _maximumPayload) {
+            return (id, objectId, fields);
+          }
+        } on RangeError {
+          throw const FormatException('Invalid snapshot manifest date');
+        }
+      }
+    }
+    throw const FormatException('Invalid snapshot manifest');
   }
 
   StoragePage<CachedRemoteManifest, RemoteCatalogCursor> readPage({
@@ -360,7 +468,7 @@ final class SqliteRemoteCatalog {
     return rows.isEmpty ? null : rows.single;
   }
 
-  CachedRemoteManifest? _decode(Row row) {
+  CachedRemoteManifest? _decode(Map<String, Object?> row) {
     final objectId = row['object_id'];
     final id = row['message_id'];
     final deleted = row['deleted'];
@@ -384,7 +492,11 @@ final class SqliteRemoteCatalog {
         }
         throw _corrupt;
       }
-      if (metadata case [
+      final fields =
+          metadata is List && metadata.length == 8 && metadata.last is String
+          ? metadata.sublist(0, 7)
+          : metadata;
+      if (fields case [
         final String digest,
         final String name,
         final int size,
@@ -506,6 +618,10 @@ final class SqliteRemoteCatalog {
       final applicationId = _readApplicationId(_db);
       if (applicationId == _applicationId) {
         if (version == _schemaVersion) return;
+        if (version == _checkpointSchemaVersion) {
+          _db.userVersion = _schemaVersion;
+          return;
+        }
         if (version == _legacySchemaVersion) {
           _backupBeforeMigration(path);
           _db.execute(_checkpointSchema);

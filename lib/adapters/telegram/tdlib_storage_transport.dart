@@ -485,6 +485,8 @@ final class TdlibStorageTransport
     final id = _integer(message['id']);
     final fileId = _integer(file?['id']);
     final date = _integer(message['date']);
+    final uniqueId = _map(file?['remote'])?['unique_id'];
+    final editDate = message['edit_date'];
     final expectedSize = file?['expected_size'];
     final size =
         file?['size'] == 0 && allowPending && message['sending_state'] != null
@@ -497,6 +499,9 @@ final class TdlibStorageTransport
         name: name,
         size: size is int && size > 0 ? size : null,
         sentAt: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+        revision: uniqueId is String && uniqueId.isNotEmpty && editDate is int
+            ? '$editDate:$uniqueId'
+            : null,
       ),
       fileId: fileId,
     );

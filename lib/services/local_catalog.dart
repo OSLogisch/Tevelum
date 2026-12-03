@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -9,7 +10,9 @@ import 'package:tvl_core/tvl_core.dart';
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/catalog_repository.dart';
 import 'forum_folders.dart';
+import '../adapters/sqlite/remote_catalog.dart';
 import 'local_vault.dart';
+import 'storage_transport.dart';
 
 enum _Action {
   children,
@@ -27,6 +30,15 @@ enum _Action {
   newFolderId,
   removeMissingTopics,
   topicIds,
+  cachedManifests,
+  cachedTopics,
+  sealForumSnapshot,
+  openForumSnapshot,
+  readForumState,
+  writeForumState,
+  syncKey,
+  readSync,
+  recordSync,
   close,
 }
 
@@ -167,6 +179,48 @@ final class LocalCatalog {
         'parent': parent,
       });
 
+  Future<StoragePage<CachedRemoteManifest, RemoteCatalogCursor>>
+  cachedManifests(StorageTopicRef topic, {RemoteCatalogCursor? after}) =>
+      _request(_Action.cachedManifests, {'topic': topic, 'after': after});
+
+  Future<StoragePage<int, int>> cachedTopics(
+    StorageScope scope, {
+    int? after,
+  }) => _request(_Action.cachedTopics, {'scope': scope, 'after': after});
+
+  Future<({String name, Uint8List bytes})> sealForumSnapshot(
+    StorageScope scope,
+    String state,
+  ) => _request(_Action.sealForumSnapshot, {'scope': scope, 'state': state});
+
+  Future<String> openForumSnapshot(
+    StorageScope scope,
+    String name,
+    Uint8List bytes, {
+    bool restore = false,
+  }) => _request(_Action.openForumSnapshot, {
+    'scope': scope,
+    'name': name,
+    'bytes': bytes,
+    'restore': restore,
+  });
+
+  Future<String?> readForumState(StorageScope scope) =>
+      _request(_Action.readForumState, {'scope': scope});
+
+  Future<void> writeForumState(StorageScope scope, String state) =>
+      _request(_Action.writeForumState, {'scope': scope, 'state': state});
+
+  /// Provides a one-use native-memory transfer to an authenticated sync worker.
+  Future<TransferableTypedData> syncKey() =>
+      _request(_Action.syncKey, const {});
+
+  Future<DateTime?> lastSync(StorageScope scope) =>
+      _request(_Action.readSync, {'scope': scope});
+
+  Future<void> recordSync(StorageScope scope, DateTime completedAt) =>
+      _request(_Action.recordSync, {'scope': scope, 'time': completedAt});
+
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -228,6 +282,20 @@ final class LocalCatalog {
       );
       TvlCodec? codec;
       final active = repository;
+      final remotePath = _path(root, 'remote-catalog.sqlite3');
+      SqliteRemoteCatalog remote(
+        StorageTopicRef topic, {
+        bool readOnly = false,
+      }) => SqliteRemoteCatalog.open(
+        path: remotePath,
+        sodium: sodium,
+        masterKey: master,
+        installationId: installation,
+        workspace: workspace,
+        topic: topic,
+        readOnly: readOnly,
+      );
+      const snapshotRowLimit = 100000;
       commands = ReceivePort();
       reply.send(commands.sendPort);
       await for (final request in commands.cast<_Request>()) {
@@ -337,6 +405,140 @@ final class LocalCatalog {
                 codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
                 key: master,
               );
+            case _Action.cachedManifests:
+              if (!File(remotePath).existsSync()) {
+                result =
+                    const StoragePage<
+                      CachedRemoteManifest,
+                      RemoteCatalogCursor
+                    >([], null);
+              } else {
+                final selected = remote(
+                  data['topic'] as StorageTopicRef,
+                  readOnly: true,
+                );
+                try {
+                  result = selected.readPage(
+                    after: data['after'] as RemoteCatalogCursor?,
+                  );
+                } finally {
+                  selected.close();
+                }
+              }
+            case _Action.cachedTopics:
+              result = File(remotePath).existsSync()
+                  ? SqliteRemoteCatalog.readTopics(
+                      path: remotePath,
+                      workspace: workspace,
+                      scope: data['scope'] as StorageScope,
+                      after: data['after'] as int?,
+                    )
+                  : const StoragePage<int, int>([], null);
+            case _Action.sealForumSnapshot:
+              final scope = data['scope'] as StorageScope;
+              final entries = <Object?>[];
+              var remaining = snapshotRowLimit;
+              if (File(remotePath).existsSync()) {
+                int? cursor;
+                do {
+                  final page = SqliteRemoteCatalog.readTopics(
+                    path: remotePath,
+                    workspace: workspace,
+                    scope: scope,
+                    after: cursor,
+                  );
+                  for (final id in page.items) {
+                    final selected = remote((
+                      scope: scope,
+                      topicId: id,
+                    ), readOnly: true);
+                    try {
+                      final rows = selected.snapshotRows(limit: remaining);
+                      remaining -= rows.length;
+                      entries.add([id, rows]);
+                    } finally {
+                      selected.close();
+                    }
+                  }
+                  cursor = page.next;
+                } while (cursor != null);
+              }
+              result = await ForumFolderRecord.sealSnapshot(
+                jsonEncode([data['state'], entries]),
+                chat: scope.chatId,
+                codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                sodium: sodium,
+                key: master,
+              );
+            case _Action.openForumSnapshot:
+              final scope = data['scope'] as StorageScope;
+              final payload = await ForumFolderRecord.openSnapshot(
+                data['name'] as String,
+                data['bytes'] as Uint8List,
+                chat: scope.chatId,
+                codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                key: master,
+              );
+              final parsed = jsonDecode(payload);
+              if (parsed case [String state, List<Object?> entries]) {
+                ForumFolders(null, scope).loadState(state);
+                final topics = <int, List<Object?>>{};
+                var remaining = snapshotRowLimit;
+                for (final entry in entries) {
+                  if (entry case [int id, List<Object?> rows]
+                      when id > 0 &&
+                          !topics.containsKey(id) &&
+                          rows.length <= remaining) {
+                    var last = 0;
+                    for (final row in rows) {
+                      final (message, _, _) =
+                          SqliteRemoteCatalog.validateSnapshotRow(row);
+                      if (message <= last)
+                        throw const FormatException(
+                          'Duplicate snapshot manifest',
+                        );
+                      last = message;
+                    }
+                    topics[id] = rows;
+                    remaining -= rows.length;
+                  } else {
+                    throw const FormatException('Invalid snapshot topic');
+                  }
+                }
+                if (data['restore'] == true) {
+                  for (final entry in topics.entries) {
+                    final selected = remote((scope: scope, topicId: entry.key));
+                    try {
+                      selected.importSnapshotRows(entry.value);
+                    } finally {
+                      selected.close();
+                    }
+                  }
+                }
+                result = state;
+              } else {
+                throw const FormatException('Invalid catalog snapshot');
+              }
+            case _Action.readForumState:
+              result = active.readForumState(data['scope'] as StorageScope);
+            case _Action.writeForumState:
+              active.writeForumState(
+                data['scope'] as StorageScope,
+                data['state'] as String,
+              );
+              result = null;
+            case _Action.syncKey:
+              result = master.runUnlockedSync(
+                (bytes) => TransferableTypedData.fromList([bytes]),
+              );
+            case _Action.readSync:
+              result = active.lastSync(data['scope'] as StorageScope);
+            case _Action.recordSync:
+              active.recordSync(
+                data['scope'] as StorageScope,
+                data['time'] as DateTime,
+              );
+              result = null;
             case _Action.close:
               throw StateError('Catalog has already stopped');
           }

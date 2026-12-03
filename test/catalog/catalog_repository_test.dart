@@ -420,12 +420,42 @@ void main() {
     expect(repository.search('existing').single.id, _id(2));
   });
 
+  test(
+    'persists a scoped encrypted sync time without changing tree revisions',
+    () {
+      const scope = (accountId: 5, chatId: -42);
+      const other = (accountId: 6, chatId: -42);
+      final time = DateTime.utc(2026, 12, 3, 16);
+      final revision = repository.revision;
+      expect(repository.lastSync(scope), isNull);
+      repository.recordSync(scope, time);
+      expect(repository.revision, revision);
+      repository.close();
+
+      final reopened = open();
+      addTearDown(reopened.close);
+      expect(reopened.lastSync(scope), time);
+      expect(reopened.lastSync(other), isNull);
+      final db = sqlite3.open(path);
+      try {
+        expect(
+          db.select('SELECT completed FROM vault_sync').single['completed'],
+          isA<Uint8List>(),
+        );
+      } finally {
+        db.dispose();
+      }
+    },
+  );
+
   test('migrates version one and refuses an unknown schema version', () {
     repository.createFolder(id: _id(3), name: 'Persisted name');
     repository.close();
     final legacy = sqlite3.open(path);
     legacy.execute('DROP TABLE topics');
     legacy.execute('DROP TABLE backup_state');
+    legacy.execute('DROP TABLE vault_sync');
+    legacy.execute('DROP TABLE forum_cache');
     legacy.userVersion = 1;
     legacy.dispose();
     final reopened = open();
@@ -433,7 +463,7 @@ void main() {
     reopened.close();
 
     final inspection = sqlite3.open(path);
-    expect(inspection.userVersion, 2);
+    expect(inspection.userVersion, 3);
     inspection.userVersion = 999;
     inspection.dispose();
     expect(

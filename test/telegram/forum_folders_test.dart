@@ -104,6 +104,65 @@ void main() {
   }, testOn: 'linux');
 
   test(
+    'persists the encrypted forum and restores its snapshot offline',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'tevelum-folder-cache-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final vault = LocalVault(directory: () async => root);
+      const password = 'fixture for an offline forum';
+      await vault.create((await vault.prepare(password)).wrapper);
+      final unlocked = await LocalCatalog.unlock(vault, password);
+      addTearDown(unlocked.close);
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      final id = await unlocked.newFolderId();
+      folders.apply(
+        123,
+        ForumFolderRecord.folder(7, id, null, 'Private test folder', 2, 4),
+      );
+      final state = folders.encodeState();
+      await unlocked.writeForumState(scope, state);
+      final snapshot = await unlocked.sealForumSnapshot(scope, state);
+      expect(
+        latin1.decode(snapshot.bytes),
+        isNot(contains('Private test folder')),
+      );
+      await unlocked.close();
+
+      final reopened = await LocalCatalog.unlock(vault, password);
+      addTearDown(reopened.close);
+      expect(await reopened.readForumState(scope), state);
+      final restored = ForumFolders(null, scope)
+        ..loadState(
+          await reopened.openForumSnapshot(
+            scope,
+            snapshot.name,
+            snapshot.bytes,
+          ),
+        );
+      expect(restored.mainFolders.map((topic) => topic.ref.topicId), [7, 8]);
+      final folder = restored.folder(7, id)!;
+      expect(
+        (folder.name, folder.icon, folder.color),
+        ('Private test folder', 2, 4),
+      );
+      final wrongScope = (accountId: scope.accountId, chatId: -13);
+      await expectLater(
+        reopened.openForumSnapshot(wrongScope, snapshot.name, snapshot.bytes),
+        throwsFormatException,
+      );
+      snapshot.bytes[snapshot.bytes.length - 1] ^= 1;
+      await expectLater(
+        reopened.openForumSnapshot(scope, snapshot.name, snapshot.bytes),
+        throwsA(isA<Exception>()),
+      );
+    },
+    testOn: 'linux',
+  );
+
+  test(
     'skips malformed metadata and caches records after a complete read',
     () async {
       final folders = ForumFolders(_Forum(), scope);
@@ -117,6 +176,13 @@ void main() {
       await sync();
       expect(folders.style(7), (icon: 1, color: 2));
       await sync();
+      final reopened = ForumFolders(null, scope)
+        ..loadState(folders.encodeState());
+      await reopened.readMetadata(
+        transport,
+        (_, _) async => throw StateError('Downloaded existing metadata'),
+      );
+      expect(reopened.style(7), (icon: 1, color: 2));
       expect(transport.downloads, 2);
     },
   );
