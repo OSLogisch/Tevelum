@@ -3,10 +3,12 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/catalog_repository.dart';
+import 'forum_folders.dart';
 import 'local_vault.dart';
 
 enum _Action {
@@ -20,6 +22,11 @@ enum _Action {
   topicPlacements,
   topicsInFolder,
   moveTopics,
+  sealFolder,
+  openFolder,
+  newFolderId,
+  removeMissingTopics,
+  topicIds,
   close,
 }
 
@@ -84,6 +91,36 @@ final class LocalCatalog {
       _request(_Action.move, {'id': id, 'parent': parent, 'order': order});
 
   Future<void> deleteFolder(String id) => _request(_Action.delete, {'id': id});
+
+  Future<List<String>> topicIds(int accountId, String chat) =>
+      _request(_Action.topicIds, {'accountId': accountId, 'chat': chat});
+
+  Future<void> removeMissingTopics({
+    required int accountId,
+    required String chat,
+    required Set<String> present,
+  }) => _request(_Action.removeMissingTopics, {
+    'accountId': accountId,
+    'chat': chat,
+    'present': present,
+  });
+
+  Future<String> newFolderId() => _request(_Action.newFolderId, {});
+
+  Future<({String name, Uint8List bytes})> sealForumFolder(
+    int chat,
+    ForumFolderRecord record,
+  ) => _request(_Action.sealFolder, {'chat': chat, 'record': record});
+
+  Future<ForumFolderRecord> openForumFolder(
+    int chat,
+    String name,
+    Uint8List bytes,
+  ) => _request(_Action.openFolder, {
+    'chat': chat,
+    'name': name,
+    'bytes': bytes,
+  });
 
   Future<Map<String, TopicPlacement>> topicPlacements({
     required int accountId,
@@ -162,34 +199,34 @@ final class LocalCatalog {
     final (root, wrapper, password, reply) = setup;
     CatalogRepository? repository;
     ReceivePort? commands;
+    SecureKey? ownedMaster;
     try {
       final sodium = await LocalVault.openSodium();
-      final master = TvlVaultCrypto(sodium).unwrap(wrapper, password);
-      try {
-        final workspace = _hex(
-          sodium.crypto
-              .genericHash(
-                message: TvlKeyDomains.vault(),
-                key: master,
-                outLen: 32,
-              )
-              .take(16),
-        );
-        final installation = await installationId(
-          Directory(root),
-          sodium.randombytes.buf(16),
-        );
-        configureNativeSqlite();
-        repository = CatalogRepository.open(
-          path: _path(root, 'catalog.sqlite3'),
-          sodium: sodium,
-          masterKey: master,
-          installationId: installation,
-          workspace: workspace,
-        );
-      } finally {
-        master.dispose();
-      }
+      final master = ownedMaster = TvlVaultCrypto(
+        sodium,
+      ).unwrap(wrapper, password);
+      final workspace = _hex(
+        sodium.crypto
+            .genericHash(
+              message: TvlKeyDomains.vault(),
+              key: master,
+              outLen: 32,
+            )
+            .take(16),
+      );
+      final installation = await installationId(
+        Directory(root),
+        sodium.randombytes.buf(16),
+      );
+      configureNativeSqlite();
+      repository = CatalogRepository.open(
+        path: _path(root, 'catalog.sqlite3'),
+        sodium: sodium,
+        masterKey: master,
+        installationId: installation,
+        workspace: workspace,
+      );
+      TvlCodec? codec;
       final active = repository;
       commands = ReceivePort();
       reply.send(commands.sendPort);
@@ -270,10 +307,44 @@ final class LocalCatalog {
                 parent: data['parent'] as String?,
               );
               result = null;
+            case _Action.topicIds:
+              result = active.topicIds(
+                data['accountId']! as int,
+                data['chat']! as String,
+              );
+            case _Action.removeMissingTopics:
+              active.removeMissingTopics(
+                accountId: data['accountId']! as int,
+                chat: data['chat']! as String,
+                present: data['present']! as Set<String>,
+              );
+              result = null;
+            case _Action.newFolderId:
+              result = _hex(sodium.randombytes.buf(16));
+            case _Action.sealFolder:
+              result = await ForumFolderRecord.seal(
+                data['record']! as ForumFolderRecord,
+                chat: data['chat']! as int,
+                codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                sodium: sodium,
+                key: master,
+              );
+            case _Action.openFolder:
+              result = await ForumFolderRecord.open(
+                data['name']! as String,
+                data['bytes']! as Uint8List,
+                chat: data['chat']! as int,
+                codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                key: master,
+              );
             case _Action.close:
               throw StateError('Catalog has already stopped');
           }
           response.send(result);
+        } on FormatException catch (error) {
+          response.send(error);
+        } on TvlException catch (error) {
+          response.send(error);
         } on CatalogException catch (error) {
           response.send(error);
         } on Object {
@@ -294,6 +365,7 @@ final class LocalCatalog {
         const TvlException(TvlErrorCode.ioFailure, 'Catalog unavailable'),
       );
     } finally {
+      ownedMaster?.dispose();
       repository?.close();
       commands?.close();
     }

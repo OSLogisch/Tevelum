@@ -18,12 +18,14 @@ class VirtualTopics extends StatefulWidget {
     required this.vault,
     required this.workspace,
     required this.parent,
+    this.legacyOnly = false,
   });
 
   final LocalCatalog catalog;
   final LocalVault vault;
   final TelegramWorkspace workspace;
   final String? parent;
+  final bool legacyOnly;
 
   @override
   State<VirtualTopics> createState() => _VirtualTopicsState();
@@ -36,6 +38,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
   final _names = <String, StorageTopic>{};
   final _selection = <String>{};
   StorageScope? _scope;
+  StorageTopicRef? _backup;
   CatalogCursor? _localCursor;
   StorageTopicCursor? _onlineCursor;
   var _localMore = false;
@@ -81,9 +84,11 @@ class _VirtualTopicsState extends State<VirtualTopics> {
 
   Future<void> _reload() async {
     final scope = await widget.workspace.readGroup();
+    final backup = await widget.workspace.readBackupTopic();
     if (!mounted) return;
     setState(() {
       _scope = scope;
+      _backup = backup;
       _loaded = true;
       _ids.clear();
       _names.clear();
@@ -97,7 +102,10 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     if (scope == null) return;
     await _loadLocal(scope);
     final storage = _storage(scope);
-    if (mounted && widget.parent == null && storage != null) {
+    if (mounted &&
+        !widget.legacyOnly &&
+        widget.parent == null &&
+        storage != null) {
       await _loadOnline(scope, storage);
     }
   }
@@ -111,7 +119,9 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     );
     if (!mounted) return;
     setState(() {
-      _ids.addAll(rows.map((row) => row.id));
+      _ids.addAll(
+        rows.map((row) => row.id).where((id) => id != "${_backup?.topicId}"),
+      );
       _localCursor = rows.lastOrNull;
       _localMore = rows.length == _pageSize;
     });
@@ -140,7 +150,9 @@ class _VirtualTopicsState extends State<VirtualTopics> {
     setState(() {
       for (final topic in page.items) {
         final id = '${topic.ref.topicId}';
-        if (placements[id]?.parent == null) {
+        if (topic.ref != _backup &&
+            !topic.isGeneral &&
+            placements[id]?.parent == null) {
           _ids.add(id);
           _names[id] = topic;
         }
@@ -315,7 +327,7 @@ class _VirtualTopicsState extends State<VirtualTopics> {
             onPressed: _busy || _selecting ? null : () => _run(_reload),
             child: const Text('Themen aktualisieren'),
           ),
-        if (_ids.isNotEmpty)
+        if (_ids.isNotEmpty && !widget.legacyOnly)
           Wrap(
             spacing: 8,
             children: [

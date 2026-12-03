@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:tvl_core/tvl_core.dart';
 
+import '../../services/forum_folders.dart';
 import '../../services/storage_transport.dart';
 import 'tdlib_client.dart';
 
@@ -23,7 +24,7 @@ final class TdlibStorageTransport
   static final _clientDownloads =
       Expando<Map<StorageDocumentRef, _DownloadLease>>();
   static final _validName = RegExp(
-    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mb])$',
+    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mbo])$',
   );
 
   final TdlibClient _client;
@@ -260,7 +261,7 @@ final class TdlibStorageTransport
     );
     return StoragePage(
       List.unmodifiable(topics),
-      topics.isEmpty || next.topicId == 0 || next == cursor ? null : next,
+      next.topicId == 0 ? null : next,
     );
   });
 
@@ -322,8 +323,18 @@ final class TdlibStorageTransport
 
   @override
   Future<StorageTopic> inspectTopic(StorageTopicRef ref) => _mapped(() async {
-    await _loadGroup(ref.scope);
-    return _readTopic(ref);
+    try {
+      await _loadGroup(ref.scope);
+    } on TdlibRequestError catch (error) {
+      if (error.code != 404) rethrow;
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    try {
+      return await _readTopic(ref);
+    } on TdlibRequestError {
+      _requireReady();
+      rethrow;
+    }
   });
 
   Future<StorageTopic> _readTopic(StorageTopicRef ref) async {
@@ -498,6 +509,9 @@ final class TdlibStorageTransport
         final info = await _readTopic(topic);
         _permit(group.canSendDocuments && !info.isClosed && !info.isHidden);
         final stagedInfo = await _staged(staged);
+        if (stagedInfo.name.endsWith(folderRecordExtension)) {
+          _permit(group.autoDelete == Duration.zero && info.isGeneral);
+        }
         final watch = _SendWatch(
           _client.updates,
           topic,
@@ -959,7 +973,13 @@ final class TdlibStorageTransport
       }
       final name = file.uri.pathSegments.last;
       final header = TvlHeader.decode(await input.read(TvlHeader.length));
-      if (header.fileName != name) {
+      final canonicalName = header.fileName;
+      final isFolderRecord =
+          header.kind == TvlKind.backup &&
+          size <= folderRecordMaxBytes &&
+          folderRecordName.stringMatch(name) == name &&
+          canonicalName.substring(0, 32) == name.substring(0, 32);
+      if (canonicalName != name && !isFolderRecord) {
         throw const StorageTransportException(
           StorageTransportProblem.invalidDocument,
         );

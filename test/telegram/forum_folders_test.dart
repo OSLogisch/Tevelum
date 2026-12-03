@@ -1,0 +1,171 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/services/forum_folders.dart';
+import 'package:tevelum/services/local_catalog.dart';
+import 'package:tevelum/services/local_vault.dart';
+import 'package:tevelum/services/storage_transport.dart';
+
+const scope = (accountId: 42, chatId: -12);
+
+StorageTopic topic(int id, {String name = 'Fotos'}) => StorageTopic(
+  ref: (scope: scope, topicId: id),
+  name: name,
+  isGeneral: id == 1,
+  isClosed: false,
+  isHidden: false,
+  isOwned: false,
+);
+
+void main() {
+  test('keeps the last complete topic list when pagination fails', () async {
+    final storage = _Forum();
+    final folders = ForumFolders(storage, scope);
+    await folders.refresh();
+    expect(folders.mainFolders.map((topic) => topic.ref.topicId), [7, 8]);
+
+    storage.topics = [topic(1), topic(7, name: 'Neu')];
+    storage.failSecondPage = true;
+    await expectLater(
+      folders.refresh(),
+      throwsA(isA<StorageTransportException>()),
+    );
+    expect(folders.mainFolders.map((topic) => topic.ref.topicId), [7, 8]);
+    expect(folders.mainFolders.first.name, 'Fotos');
+
+    storage.failSecondPage = false;
+    await folders.refresh();
+    expect(folders.mainFolders.single.ref.topicId, 7);
+    expect(folders.mainFolders.single.name, 'Neu');
+    expect(storage.creations, 0);
+  });
+
+  test('confirms disappeared topic IDs before removing a folder', () async {
+    final storage = _Forum();
+    final folders = ForumFolders(storage, scope);
+    await folders.refresh();
+    storage.topics.removeLast();
+    storage.lookup = topic(8, name: 'Umbenannt');
+    await folders.refresh();
+    expect(folders.mainFolders.last.name, 'Umbenannt');
+
+    storage.lookup = null;
+    storage.lookupProblem = StorageTransportProblem.unavailable;
+    await expectLater(
+      folders.refresh(),
+      throwsA(isA<StorageTransportException>()),
+    );
+    expect(folders.mainFolders.last.ref.topicId, 8);
+
+    storage.lookupProblem = StorageTransportProblem.notFound;
+    await folders.refresh();
+    expect(folders.mainFolders.single.ref.topicId, 7);
+  });
+
+  test('binds encrypted metadata to its group and envelope', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'tevelum-folder-record-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final vault = LocalVault(directory: () async => root);
+    const password = 'synthetic test passphrase for folders';
+    await vault.create((await vault.prepare(password)).wrapper);
+    final one = await LocalCatalog.unlock(vault, password);
+    addTearDown(one.close);
+    const label = 'Vertraulicher Ordnername';
+    final id = await one.newFolderId();
+    final sealed = await one.sealForumFolder(
+      scope.chatId,
+      ForumFolderRecord.folder(7, id, null, label, 2, 4),
+    );
+    expect(latin1.decode(sealed.bytes), isNot(contains(label)));
+
+    final two = await LocalCatalog.unlock(vault, password);
+    addTearDown(two.close);
+    final record = await two.openForumFolder(
+      scope.chatId,
+      sealed.name,
+      sealed.bytes,
+    );
+    expect(
+      (record.id, record.name, record.icon, record.color),
+      (id, label, 2, 4),
+    );
+    await expectLater(
+      two.openForumFolder(-13, sealed.name, sealed.bytes),
+      throwsFormatException,
+    );
+    await expectLater(
+      two.openForumFolder(scope.chatId, '${'f' * 32}.tvlo', sealed.bytes),
+      throwsFormatException,
+    );
+  }, testOn: 'linux');
+
+  test(
+    'projects nested folders and file assignments by topic and object ID',
+    () {
+      final folders = ForumFolders(_Forum(), scope);
+      const parent = '11111111111111111111111111111111';
+      const child = '22222222222222222222222222222222';
+      const file = '33333333333333333333333333333333';
+      folders.apply(1, ForumFolderRecord.folder(7, parent, null, '2026', 0, 0));
+      folders.apply(
+        2,
+        ForumFolderRecord.folder(7, child, parent, 'Juni', 0, 0),
+      );
+      folders.apply(3, ForumFolderRecord.file(7, file, child));
+      folders.apply(4, ForumFolderRecord.file(8, file, child));
+      expect(folders.children(7, parent).single.id, child);
+      expect(folders.fileParent(7, file), child);
+      expect(folders.fileParent(8, file), isNull);
+      folders.apply(4, const ForumFolderRecord.layout(true));
+      expect(folders.compact, isTrue);
+      folders.apply(
+        5,
+        ForumFolderRecord.folder(7, child, parent, 'Juli', 2, 3),
+      );
+      expect(folders.children(7, parent).single.name, 'Juli');
+      expect(folders.fileParent(7, file), child);
+    },
+  );
+}
+
+final class _Forum implements StorageTransport, StorageTopicLookup {
+  var topics = [topic(1), topic(7), topic(8)];
+  var failSecondPage = false;
+  var creations = 0;
+  StorageTopic? lookup;
+  var lookupProblem = StorageTransportProblem.notFound;
+
+  @override
+  Future<StorageTopic> inspectTopic(StorageTopicRef ref) async {
+    final value = lookup;
+    if (value?.ref == ref) return value!;
+    throw StorageTransportException(lookupProblem);
+  }
+
+  @override
+  Future<StoragePage<StorageTopic, StorageTopicCursor>> listTopics(
+    StorageScope requested, {
+    StorageTopicCursor? cursor,
+  }) async {
+    if (failSecondPage && cursor != null) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+    return cursor == null
+        ? StoragePage(topics, (date: 1, messageId: 2, topicId: 3))
+        : const StoragePage([], null);
+  }
+
+  @override
+  Future<StorageTopic> createTopic(StorageScope scope, String name) async {
+    creations++;
+    return topic(99, name: name);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}

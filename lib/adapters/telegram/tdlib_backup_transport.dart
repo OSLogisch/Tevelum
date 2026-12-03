@@ -4,17 +4,24 @@ import 'dart:math';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/backup_service.dart';
+import '../../services/forum_folders.dart';
 import '../../services/storage_transport.dart';
 
 /// Backup access for one explicitly bound Telegram topic. The scratch root
 /// must be private to the application and excluded from device backup.
 final class TdlibBackupTransport implements BackupTransport {
-  TdlibBackupTransport(this._storage, this._topic, this._scratch);
-  TdlibBackupTransport.readOnly(this._storage, this._topic) : _scratch = null;
+  TdlibBackupTransport(this._storage, this._topic, this._scratch)
+    : _folderRecords = false;
+  TdlibBackupTransport.readOnly(this._storage, this._topic)
+    : _scratch = null,
+      _folderRecords = false;
+  TdlibBackupTransport.folderRecords(this._storage, this._topic, this._scratch)
+    : _folderRecords = true;
 
   final StorageTransport _storage;
   final StorageTopicRef _topic;
   final Directory? _scratch;
+  final bool _folderRecords;
 
   static final _name = RegExp(r'^[0-9a-f]{32}\.tvlb$');
   static const _outgoingLimit =
@@ -73,15 +80,18 @@ final class TdlibBackupTransport implements BackupTransport {
     final remote = await _storage.inspectDocument(ref);
     if (remote.ref != ref || remote.name != document.name) throw _invalid;
     final size = remote.size;
+    final incomingLimit = _folderRecords
+        ? folderRecordMaxBytes
+        : _incomingLimit;
     if (size != null &&
-        (size < TvlHeader.length + 26 || size > _incomingLimit)) {
+        (size < TvlHeader.length + 26 || size > incomingLimit)) {
       throw const TvlException(
         TvlErrorCode.limitExceeded,
         'Backup size invalid',
       );
     }
     final maxBytes =
-        downloadBudget?.call(size, _incomingLimit) ?? size ?? _incomingLimit;
+        downloadBudget?.call(size, incomingLimit) ?? size ?? incomingLimit;
     final file = await downloadStorageDocument(
       _storage,
       ref,
@@ -129,9 +139,12 @@ final class TdlibBackupTransport implements BackupTransport {
       final staged = File('${directory.path}${Platform.pathSeparator}$name');
       final output = await staged.open(mode: FileMode.writeOnly);
       var length = 0;
+      final outgoingLimit = _folderRecords
+          ? folderRecordMaxBytes
+          : _outgoingLimit;
       try {
         await for (final bytes in ciphertext) {
-          if (bytes.length > _outgoingLimit - length) {
+          if (bytes.length > outgoingLimit - length) {
             throw const TvlException(
               TvlErrorCode.limitExceeded,
               'Backup exceeds size limit',
@@ -163,7 +176,8 @@ final class TdlibBackupTransport implements BackupTransport {
     }
   }
 
-  static bool _validName(String name) => _name.stringMatch(name) == name;
+  bool _validName(String name) =>
+      (_folderRecords ? folderRecordName : _name).stringMatch(name) == name;
   static const _invalid = TvlException(
     TvlErrorCode.ioFailure,
     'Invalid backup document',

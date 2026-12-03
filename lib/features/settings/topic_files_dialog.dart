@@ -10,6 +10,8 @@ import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
 import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
+import '../../services/forum_folder_session.dart';
+import '../../services/forum_folders.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
 import '../../services/remote_manifest_updates.dart';
@@ -22,6 +24,7 @@ import '../../services/telegram_upload_jobs.dart';
 import '../../services/transfer_activity.dart';
 import '../../services/upload_coordinator.dart';
 import '../files/vault_password_dialog.dart';
+import '../files/forum_folder_controls.dart';
 import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
 import 'telegram_group_dialog.dart';
@@ -37,6 +40,7 @@ Future<void> showTopicFiles(
   required bool backupBound,
   required bool canBindBackup,
   required Future<void> Function(StorageTopicRef) bindBackup,
+  ForumFolderSession? folderSession,
 }) => showTelegramGroupDialog(
   context,
   workspace,
@@ -51,6 +55,7 @@ Future<void> showTopicFiles(
     backupBound: backupBound,
     canBindBackup: canBindBackup,
     bindBackup: bindBackup,
+    folderSession: folderSession,
   ),
 );
 
@@ -65,6 +70,7 @@ class _TopicFilesDialog extends StatefulWidget {
     required this.backupBound,
     required this.canBindBackup,
     required this.bindBackup,
+    required this.folderSession,
   });
 
   final StorageTransport storage;
@@ -76,6 +82,7 @@ class _TopicFilesDialog extends StatefulWidget {
   final bool backupBound;
   final bool canBindBackup;
   final Future<void> Function(StorageTopicRef) bindBackup;
+  final ForumFolderSession? folderSession;
 
   @override
   State<_TopicFilesDialog> createState() => _TopicFilesState();
@@ -117,6 +124,140 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   var _pauseRebuild = false;
   var _rebuildStarted = false;
   TelegramCatalogRebuildStep? _rebuildStep;
+
+  final _folderPath = <String>[];
+  int get _topicId => widget.topic.ref.topicId;
+  String? get _folderParent => _folderPath.lastOrNull;
+  bool get _canEditFolders => _online && widget.folderSession?.canWrite == true;
+
+  bool _shownInFolder(String id) =>
+      widget.folderSession?.folders.fileParent(_topicId, id) == _folderParent;
+
+  Future<void> _editSubfolder([ForumFolderRecord? record]) => _run(() async {
+    final session = widget.folderSession;
+    if (session == null || !_canEditFolders) return;
+    final edit = await showForumFolderEdit(
+      context,
+      title: record == null ? 'Neuer Unterordner' : 'Unterordner anpassen',
+      name: record?.name ?? '',
+      style: (icon: record?.icon ?? 0, color: record?.color ?? 0),
+    );
+    if (edit == null || !mounted) return;
+    final id = record?.id ?? await session.catalog.newFolderId();
+    await session.publish(
+      ForumFolderRecord.folder(
+        _topicId,
+        id,
+        record == null ? _folderParent : record.parent,
+        edit.name,
+        edit.icon,
+        edit.color,
+      ),
+    );
+  });
+
+  Future<void> _assignFile(String id) => _run(() async {
+    final session = widget.folderSession;
+    if (session == null || !_canEditFolders) return;
+    final path = <ForumFolderRecord>[];
+    final target = await showDialog<({String? parent})>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => SimpleDialog(
+          title: Text(path.lastOrNull?.name ?? widget.topic.name),
+          children: [
+            if (path.isNotEmpty)
+              SimpleDialogOption(
+                onPressed: () => update(path.removeLast),
+                child: const Text('Eine Ebene nach oben'),
+              ),
+            for (final child in session.folders.children(
+              _topicId,
+              path.lastOrNull?.id,
+            ))
+              SimpleDialogOption(
+                onPressed: () => update(() => path.add(child)),
+                child: Row(
+                  children: [
+                    forumFolderIcon(context, (
+                      icon: child.icon,
+                      color: child.color,
+                    )),
+                    const SizedBox(width: 8),
+                    Flexible(child: Text(child.name!)),
+                  ],
+                ),
+              ),
+            SimpleDialogOption(
+              onPressed: () =>
+                  Navigator.pop(context, (parent: path.lastOrNull?.id)),
+              child: const Text('Hierher verschieben'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (target == null ||
+        !mounted ||
+        target.parent == session.folders.fileParent(_topicId, id))
+      return;
+    await session.publish(ForumFolderRecord.file(_topicId, id, target.parent));
+  });
+
+  Widget _folderNavigation(ForumFolderSession session) {
+    final folders = session.folders;
+    return Column(
+      children: [
+        Row(
+          children: [
+            if (_folderPath.isNotEmpty)
+              IconButton(
+                tooltip: 'Eine Ebene nach oben',
+                onPressed: _busy
+                    ? null
+                    : () => setState(_folderPath.removeLast),
+                icon: const Icon(Icons.chevron_left),
+              ),
+            Expanded(
+              child: Text(
+                _folderPath
+                    .map((id) => folders.folder(_topicId, id)?.name ?? '')
+                    .join(' / '),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (!widget.topic.isGeneral)
+              IconButton(
+                tooltip: 'Neuer Unterordner',
+                onPressed: _busy || !_canEditFolders
+                    ? null
+                    : () => _editSubfolder(),
+                icon: const Icon(Icons.create_new_folder_outlined),
+              ),
+          ],
+        ),
+        for (final folder in folders.children(_topicId, _folderParent))
+          ListTile(
+            dense: folders.compact,
+            leading: forumFolderIcon(context, (
+              icon: folder.icon,
+              color: folder.color,
+            )),
+            title: Text(folder.name!),
+            onTap: _busy
+                ? null
+                : () => setState(() => _folderPath.add(folder.id!)),
+            trailing: IconButton(
+              tooltip: 'Unterordner anpassen',
+              onPressed: _busy || !_canEditFolders
+                  ? null
+                  : () => _editSubfolder(folder),
+              icon: const Icon(Icons.more_horiz),
+            ),
+          ),
+      ],
+    );
+  }
 
   bool get _mobile => Platform.isAndroid || Platform.isIOS;
 
@@ -267,6 +408,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       return;
     }
     final newUpload = resume == null && !loadPending;
+    final folder = _folderParent;
+    final folderSession = widget.folderSession;
+    if (newUpload && folder != null && !_canEditFolders) {
+      setState(
+        () =>
+            _status = 'Die Ordnerzuordnung ist vorübergehend nicht verfügbar.',
+      );
+      return;
+    }
     final selected = newUpload && !_mobile ? await openFile() : null;
     final documents = _mobile
         ? await const NativeDocumentSources().pick(multiple: false)
@@ -346,6 +496,21 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       await _closeDocuments(documents);
     }
     if (!mounted) return;
+    Object? folderError;
+    if (newUpload &&
+        folder != null &&
+        folderSession != null &&
+        result.status != UploadResult.conflict &&
+        result.status != UploadResult.busy) {
+      try {
+        await folderSession.publish(
+          ForumFolderRecord.file(_topicId, result.fileId, folder),
+        );
+      } on Object catch (error) {
+        folderError = error;
+      }
+    }
+    if (!mounted) return;
     if (result.status == UploadResult.done) {
       setState(() {
         _job = null;
@@ -363,7 +528,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       setState(
         () => _status = switch (result.status) {
           UploadResult.done =>
-            'Alle TVL-Dokumente wurden von Telegram bestätigt.',
+            folderError == null
+                ? 'Alle TVL-Dokumente wurden von Telegram bestätigt.'
+                : 'Upload bestätigt. Die Datei liegt im Hauptordner, da die Unterordnerzuordnung fehlgeschlagen ist.',
           UploadResult.waitingRetry =>
             'Telegram verlangt eine Wartezeit. Der Upload bleibt gespeichert.',
           UploadResult.paused => 'Upload pausiert. Du kannst ihn fortsetzen.',
@@ -778,17 +945,33 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final localizations = MaterialLocalizations.of(context);
     const extraGiB =
         TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
+    final cached = _cached.values.where((row) => _shownInFolder(row.objectId));
+    final logical = _logicalFiles.entries
+        .where((entry) => _shownInFolder(entry.key))
+        .map((entry) => entry.value);
+    final documents = _files.values.where(
+      (document) => _shownInFolder(document.name.substring(0, 32)),
+    );
     return PopScope(
       canPop: !_busy,
       child: AlertDialog(
         scrollable: true,
-        title: Text(widget.topic.name),
+        title: Text(
+          _folderParent == null
+              ? widget.topic.name
+              : widget.folderSession?.folders
+                        .folder(_topicId, _folderParent!)
+                        ?.name ??
+                    widget.topic.name,
+        ),
         content: SizedBox(
           width: 460,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (_busy) const LinearProgressIndicator(),
+              if (widget.folderSession case final session?)
+                _folderNavigation(session),
               if (_verified case final verified?)
                 FilledButton.icon(
                   onPressed: _busy ? null : () => _export(verified),
@@ -921,8 +1104,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ),
                 ),
               if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
-                if (_cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in _cached.values) _cachedEntry(row),
+                if (cached.isEmpty) const Text('Keine gespeicherten Namen.'),
+                for (final row in cached) _cachedEntry(row),
               ],
               if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
@@ -944,7 +1127,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   child: const Text('Manifeste neu laden'),
                 ),
               if (_logicalFiles.isNotEmpty && (_online || !_showCache))
-                for (final row in _logicalFiles.values)
+                for (final row in logical)
                   if (row.revisions.isEmpty)
                     ListTile(
                       title: const Text('Verschlüsseltes Manifest'),
@@ -973,19 +1156,29 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                             ? null
                             : () => _restore(revision.document),
                         trailing: _canRestore
-                            ? PopupMenuButton<bool>(
+                            ? PopupMenuButton<String>(
                                 enabled:
                                     !_busy && _online && !widget.topic.isClosed,
                                 tooltip: 'Dateiaktionen',
-                                onSelected: (remove) =>
-                                    _changeManifest(revision, remove: remove),
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(
-                                    value: false,
+                                onSelected: (action) => action == 'folder'
+                                    ? _assignFile(row.objectId)
+                                    : _changeManifest(
+                                        revision,
+                                        remove: action == 'delete',
+                                      ),
+                                itemBuilder: (_) => [
+                                  if (_canEditFolders &&
+                                      !widget.topic.isGeneral)
+                                    const PopupMenuItem(
+                                      value: 'folder',
+                                      child: Text('In Ordner verschieben'),
+                                    ),
+                                  const PopupMenuItem(
+                                    value: 'rename',
                                     child: Text('Umbenennen'),
                                   ),
-                                  PopupMenuItem(
-                                    value: true,
+                                  const PopupMenuItem(
+                                    value: 'delete',
                                     child: Text('Manifest löschen'),
                                   ),
                                 ],
@@ -998,7 +1191,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   !_busy)
                 const Text('Keine TVL-Dateien gefunden.'),
               if (_logicalFiles.isEmpty)
-                for (final document in _files.values)
+                for (final document in documents)
                   ListTile(
                     leading: const Icon(Icons.insert_drive_file_outlined),
                     title: const Text('Verschlüsselte Datei'),

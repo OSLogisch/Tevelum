@@ -1,0 +1,421 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:sodium/sodium.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+import 'backup_service.dart';
+import 'storage_transport.dart';
+
+const forumRootTopicId = 1;
+const folderRecordExtension = '.tvlo';
+const folderRecordMaxBytes = 4096;
+final _objectId = RegExp(r'^[0-9a-f]{32}$');
+final folderRecordName = RegExp(r'^[0-9a-f]{32}\.tvlo$');
+
+enum ForumFolderAction { folder, appearance, file, system, layout }
+
+/// A single authenticated change. Telegram message order resolves concurrent
+/// edits to the same object, while edits to distinct objects are independent.
+final class ForumFolderRecord {
+  const ForumFolderRecord.folder(
+    this.topic,
+    String id,
+    this.parent,
+    String name,
+    this.icon,
+    this.color,
+  ) : action = ForumFolderAction.folder,
+      id = id,
+      name = name;
+  const ForumFolderRecord.appearance(this.topic, this.icon, this.color)
+    : action = ForumFolderAction.appearance,
+      id = null,
+      parent = null,
+      name = null;
+  const ForumFolderRecord.file(this.topic, String id, this.parent)
+    : action = ForumFolderAction.file,
+      id = id,
+      icon = 0,
+      color = 0,
+      name = null;
+  const ForumFolderRecord.system(this.topic)
+    : action = ForumFolderAction.system,
+      id = null,
+      parent = null,
+      name = null,
+      icon = 0,
+      color = 0;
+
+  const ForumFolderRecord.layout(bool compact)
+    : action = ForumFolderAction.layout,
+      topic = forumRootTopicId,
+      id = null,
+      parent = null,
+      name = null,
+      icon = compact ? 1 : 0,
+      color = 0;
+
+  final ForumFolderAction action;
+  final int topic;
+  final String? id;
+  final String? parent;
+  final String? name;
+  final int icon;
+  final int color;
+
+  static bool validName(String name) =>
+      name.isNotEmpty && name.trim() == name && name.runes.length <= 128;
+
+  static bool _validId(Object? id) =>
+      id is String && _objectId.stringMatch(id) == id;
+
+  static bool _validStyle(Object? icon, Object? color) =>
+      icon is int &&
+      icon >= 0 &&
+      icon <= 3 &&
+      color is int &&
+      color >= 0 &&
+      color <= 4;
+
+  List<Object?> _json(int chat) => [
+    'tevelum-forum-folders-v1',
+    chat,
+    action.name,
+    topic,
+    id,
+    parent,
+    name,
+    icon,
+    color,
+  ];
+
+  static ForumFolderRecord _parse(Object? json, int chat) {
+    if (json case [
+      'tevelum-forum-folders-v1',
+      int group,
+      String action,
+      int topic,
+      final id,
+      final parent,
+      final name,
+      final icon,
+      final color,
+    ] when group == chat && topic > 0 && topic <= 0x7fffffff) {
+      switch (action) {
+        case 'folder':
+          if (_validId(id) &&
+              (parent == null || _validId(parent)) &&
+              parent != id &&
+              name is String &&
+              validName(name) &&
+              _validStyle(icon, color)) {
+            return ForumFolderRecord.folder(
+              topic,
+              id as String,
+              parent as String?,
+              name,
+              icon as int,
+              color as int,
+            );
+          }
+        case 'file':
+          if (_validId(id) && (parent == null || _validId(parent))) {
+            return ForumFolderRecord.file(
+              topic,
+              id as String,
+              parent as String?,
+            );
+          }
+        case 'appearance':
+          if (_validStyle(icon, color)) {
+            return ForumFolderRecord.appearance(
+              topic,
+              icon as int,
+              color as int,
+            );
+          }
+        case 'layout':
+          if (topic == forumRootTopicId && (icon == 0 || icon == 1)) {
+            return ForumFolderRecord.layout(icon == 1);
+          }
+        case 'system':
+          if (topic != forumRootTopicId) return ForumFolderRecord.system(topic);
+      }
+    }
+    throw const FormatException('Invalid folder metadata');
+  }
+
+  static Future<({String name, Uint8List bytes})> seal(
+    ForumFolderRecord record, {
+    required int chat,
+    required TvlCodec codec,
+    required Sodium sodium,
+    required SecureKey key,
+  }) async {
+    final json = record._json(chat);
+    _parse(json, chat);
+    final id = sodium.randombytes.buf(16);
+    final clear = Uint8List.fromList(utf8.encode(jsonEncode(json)));
+    final bytes = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in codec.encode(
+        Stream.value(clear),
+        masterKey: key,
+        kind: TvlKind.backup,
+        objectId: id,
+      )) {
+        bytes.add(chunk);
+      }
+      return (
+        name: '${_hex(id)}$folderRecordExtension',
+        bytes: bytes.takeBytes(),
+      );
+    } finally {
+      clear.fillRange(0, clear.length, 0);
+    }
+  }
+
+  static Future<ForumFolderRecord> open(
+    String name,
+    Uint8List bytes, {
+    required int chat,
+    required TvlCodec codec,
+    required SecureKey key,
+  }) async {
+    if (folderRecordName.stringMatch(name) != name ||
+        bytes.length > folderRecordMaxBytes) {
+      throw const FormatException('Invalid folder metadata envelope');
+    }
+    final chunks = BytesBuilder();
+    try {
+      await for (final chunk in codec.decode(
+        Stream.value(bytes),
+        masterKey: key,
+        expectedKind: TvlKind.backup,
+        plaintextLimit: folderRecordMaxBytes,
+        onAuthenticatedHeader: (header) {
+          if ('${_hex(header.objectId)}$folderRecordExtension' != name) {
+            throw const FormatException('Invalid folder metadata identity');
+          }
+        },
+      )) {
+        chunks.add(chunk);
+      }
+      final clear = chunks.takeBytes();
+      try {
+        return _parse(jsonDecode(utf8.decode(clear)), chat);
+      } finally {
+        clear.fillRange(0, clear.length, 0);
+      }
+    } finally {
+      final partial = chunks.takeBytes();
+      partial.fillRange(0, partial.length, 0);
+    }
+  }
+
+  static String _hex(Uint8List bytes) =>
+      bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+}
+
+typedef ForumFolderStyle = ({int icon, int color});
+
+final class ForumFolders {
+  ForumFolders(this.storage, this.scope);
+
+  final StorageTransport storage;
+  final StorageScope scope;
+  Map<int, StorageTopic> _topics = {};
+  final _systems = <int>{};
+  final _registeredSystems = <int>{};
+  final _records =
+      <(ForumFolderAction, int, String?), (int, ForumFolderRecord)>{};
+  final _seen = <int, String>{};
+  final _deleted = <int>{};
+
+  StorageTopic? get root => _topics[forumRootTopicId];
+
+  Iterable<int> get topicIds => _topics.keys;
+
+  Iterable<StorageTopic> get mainFolders => _topics.values.where(
+    (topic) => !topic.isGeneral && !_systems.contains(topic.ref.topicId),
+  );
+
+  void hideSystemTopic(int id) => _systems.add(id);
+  bool isSystemTopic(int id) => _systems.contains(id);
+  bool isRegisteredSystemTopic(int id) => _registeredSystems.contains(id);
+
+  Future<void> refresh({Iterable<int> known = const []}) async {
+    final nextTopics = <int, StorageTopic>{};
+    final cursors = <StorageTopicCursor>{};
+    StorageTopicCursor? cursor;
+    do {
+      final page = await storage.listTopics(scope, cursor: cursor);
+      for (final topic in page.items) {
+        if (topic.ref.scope != scope ||
+            topic.ref.topicId <= 0 ||
+            topic.isGeneral != (topic.ref.topicId == forumRootTopicId)) {
+          throw const StorageTransportException(
+            StorageTransportProblem.malformedResponse,
+          );
+        }
+        nextTopics[topic.ref.topicId] = topic;
+      }
+      cursor = page.next;
+      if (cursor != null && !cursors.add(cursor)) {
+        throw const StorageTransportException(
+          StorageTransportProblem.malformedResponse,
+        );
+      }
+    } while (cursor != null);
+    final missing = {..._topics.keys, ...known}
+      ..remove(forumRootTopicId)
+      ..remove(0)
+      ..removeAll(nextTopics.keys);
+    final removed = <int>{};
+    final lookup = storage;
+    for (final id in missing) {
+      if (lookup is StorageTopicLookup) {
+        final ref = (scope: scope, topicId: id);
+        try {
+          final topic = await (lookup as StorageTopicLookup).inspectTopic(ref);
+          if (topic.ref != ref || topic.isGeneral) {
+            throw const StorageTransportException(
+              StorageTransportProblem.malformedResponse,
+            );
+          }
+          nextTopics[id] = topic;
+          continue;
+        } on StorageTransportException catch (error) {
+          if (error.problem != StorageTransportProblem.notFound) rethrow;
+        }
+      }
+      removed.add(id);
+    }
+    _topics = nextTopics;
+    _deleted.addAll(removed);
+    _records.removeWhere((key, _) => removed.contains(key.$2));
+  }
+
+  Future<StorageTopic> create(String name) async {
+    if (!ForumFolderRecord.validName(name)) throw ArgumentError.value(name);
+    final created = await storage.createTopic(scope, name);
+    if (created.ref.scope != scope ||
+        created.ref.topicId <= forumRootTopicId ||
+        created.isGeneral ||
+        _topics.containsKey(created.ref.topicId)) {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
+    _topics[created.ref.topicId] = created;
+    return created;
+  }
+
+  Future<void> rename(StorageTopic topic, String name) async {
+    if (!ForumFolderRecord.validName(name)) throw ArgumentError.value(name);
+    final id = topic.ref.topicId;
+    final active = _topics[id];
+    if (active == null ||
+        active.ref != topic.ref ||
+        id == forumRootTopicId ||
+        isSystemTopic(id)) {
+      throw const StorageTransportException(StorageTransportProblem.outOfScope);
+    }
+    await storage.renameTopic(active.ref, name);
+    _topics[id] = StorageTopic(
+      ref: active.ref,
+      name: name,
+      isGeneral: false,
+      isClosed: active.isClosed,
+      isHidden: active.isHidden,
+      isOwned: active.isOwned,
+    );
+  }
+
+  void apply(int message, ForumFolderRecord record) {
+    if (_deleted.contains(record.topic)) return;
+    if (record.action == ForumFolderAction.system) {
+      hideSystemTopic(record.topic);
+      _registeredSystems.add(record.topic);
+      return;
+    }
+    final key = (record.action, record.topic, record.id);
+    final previous = _records[key];
+    if (previous != null && previous.$1 >= message) return;
+    _records[key] = (message, record);
+  }
+
+  ForumFolderRecord? folder(int topic, String id) =>
+      _records[(ForumFolderAction.folder, topic, id)]?.$2;
+
+  Iterable<ForumFolderRecord> children(int topic, String? parent) => _records
+      .values
+      .map((entry) => entry.$2)
+      .where(
+        (record) =>
+            record.action == ForumFolderAction.folder &&
+            record.topic == topic &&
+            record.parent == parent,
+      );
+
+  String? fileParent(int topic, String id) {
+    final parent = _records[(ForumFolderAction.file, topic, id)]?.$2.parent;
+    return parent != null && folder(topic, parent) != null ? parent : null;
+  }
+
+  bool get compact =>
+      _records[(ForumFolderAction.layout, forumRootTopicId, null)]?.$2.icon ==
+      1;
+
+  ForumFolderStyle style(int topic) {
+    final record = _records[(ForumFolderAction.appearance, topic, null)]?.$2;
+    return (icon: record?.icon ?? 0, color: record?.color ?? 0);
+  }
+
+  Future<void> readMetadata(
+    BackupTransport transport,
+    Future<ForumFolderRecord> Function(String, Uint8List) decode,
+  ) async {
+    final pending = <(int, String, ForumFolderRecord?)>[];
+    await for (final document in transport.listNewestFirst()) {
+      final id = int.parse(document.id);
+      if (_seen[id] == document.name) continue;
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in transport.open(document)) {
+        if (bytes.length + chunk.length > folderRecordMaxBytes) {
+          throw const FormatException('Folder metadata too large');
+        }
+        bytes.add(chunk);
+      }
+      ForumFolderRecord? record;
+      try {
+        record = await decode(document.name, bytes.takeBytes());
+      } on FormatException {
+        // A user-created document may advertise a folder record filename.
+      } on TvlException catch (error) {
+        if (error.code == TvlErrorCode.ioFailure) rethrow;
+      }
+      pending.add((id, document.name, record));
+    }
+    for (final (id, name, record) in pending) {
+      _seen[id] = name;
+      if (record != null) apply(id, record);
+    }
+  }
+
+  Future<void> publish(
+    BackupTransport transport,
+    ForumFolderRecord record,
+    Future<({String name, Uint8List bytes})> Function(ForumFolderRecord) encode,
+  ) async {
+    final sealed = await encode(record);
+    final confirmed = await transport.sendConfirmed(
+      sealed.name,
+      Stream.value(sealed.bytes),
+    );
+    final id = int.parse(confirmed.id);
+    _seen[id] = confirmed.name;
+    apply(id, record);
+  }
+}

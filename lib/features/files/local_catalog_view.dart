@@ -11,6 +11,7 @@ import '../../services/local_vault.dart';
 import '../../services/telegram_workspace.dart';
 import 'change_vault_password_dialog.dart';
 import 'folder_destination_dialog.dart';
+import 'forum_folder_browser.dart';
 import 'local_file_actions.dart';
 import 'vault_password_dialog.dart';
 import 'virtual_topics.dart';
@@ -465,6 +466,27 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
             },
           ),
           const SizedBox(height: 8),
+          if (widget.telegram?.liveApproved == true)
+            Offstage(
+              offstage: parent != null || _search.text.trim().isNotEmpty,
+              child: ForumFolderBrowser(
+                key: ObjectKey(catalog),
+                catalog: catalog,
+                vault: widget.vault,
+                workspace: widget.telegram!,
+              ),
+            ),
+          if (parent != null &&
+              _search.text.trim().isEmpty &&
+              widget.telegram?.liveApproved == true)
+            VirtualTopics(
+              key: ValueKey(parent),
+              catalog: catalog,
+              vault: widget.vault,
+              workspace: widget.telegram!,
+              parent: parent,
+              legacyOnly: true,
+            ),
           Row(
             children: [
               if (_folders.isNotEmpty)
@@ -612,15 +634,6 @@ class _LocalCatalogViewState extends State<LocalCatalogView> {
                   ? null
                   : () => _act(() => _load(next: true)),
               child: const Text('Weitere Einträge'),
-            ),
-          if (_search.text.trim().isEmpty &&
-              widget.telegram?.liveApproved == true)
-            VirtualTopics(
-              key: ValueKey(parent),
-              catalog: catalog,
-              vault: widget.vault,
-              workspace: widget.telegram!,
-              parent: parent,
             ),
         ],
       ],

@@ -356,6 +356,48 @@ final class CatalogRepository {
     );
   }
 
+  List<String> topicIds(int accountId, String chat) {
+    _validateScope(accountId, chat);
+    return _db
+        .select(
+          'SELECT id FROM topics WHERE workspace = ? AND account_id = ? AND chat = ?',
+          [workspace, accountId, chat],
+        )
+        .map((row) => row['id'] as String)
+        .toList();
+  }
+
+  /// Drops stale placements after a complete forum listing. Local files and
+  /// folders are independent of these references.
+  void removeMissingTopics({
+    required int accountId,
+    required String chat,
+    required Set<String> present,
+  }) {
+    _validateScope(accountId, chat);
+    _write(() {
+      final rows = _db.select(
+        'SELECT id FROM topics WHERE workspace = ? AND account_id = ? AND chat = ?',
+        [workspace, accountId, chat],
+      );
+      final removed = rows
+          .map((row) => row['id'] as String)
+          .where((id) => id != '0' && id != '1' && !present.contains(id));
+      if (removed.isEmpty) return;
+      final delete = _db.prepare(
+        'DELETE FROM topics WHERE workspace = ? AND account_id = ? AND chat = ? AND id = ?',
+      );
+      try {
+        for (final id in removed) {
+          delete.execute([workspace, accountId, chat, id]);
+        }
+      } finally {
+        delete.dispose();
+      }
+      _bumpRevision();
+    });
+  }
+
   /// Appends up to 500 changed refs to [parent] in one transaction, in input order.
   void moveTopics({
     required int accountId,
