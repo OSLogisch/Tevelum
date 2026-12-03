@@ -34,7 +34,11 @@ Color cloudInk(Color color) =>
 
 const cloudButtonHeight = 48.0;
 const _cloudButtonPadding = EdgeInsets.symmetric(horizontal: 14, vertical: 10);
-const _cloudButtonTextStyle = TextStyle(fontWeight: FontWeight.w600);
+const _cloudButtonTextStyle = TextStyle(
+  fontFamily: 'Inter',
+  fontSize: 14,
+  fontWeight: FontWeight.w600,
+);
 final _cloudButtonShape = RoundedRectangleBorder(
   borderRadius: BorderRadius.circular(16),
 );
