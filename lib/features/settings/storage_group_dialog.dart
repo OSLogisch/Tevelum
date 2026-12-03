@@ -4,34 +4,48 @@ import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import 'telegram_group_dialog.dart';
 
-Future<StorageScope?> showStorageGroups(
+typedef StorageGroupChoice = ({StorageScope? existing});
+
+Future<StorageGroupChoice?> showStorageGroups(
   BuildContext context,
   StorageTransport storage,
   TelegramWorkspace workspace,
-  Object authorization,
-) => showTelegramAuthorizationDialog<StorageScope>(
+  Object authorization, {
+  bool offerNewGroup = false,
+  Set<StorageScope> excluded = const {},
+}) => showTelegramAuthorizationDialog<StorageGroupChoice>(
   context,
   workspace,
   authorization,
-  (_) => _StorageGroupDialog(
+  (_) => StorageGroupDialog(
     storage: storage,
+    offerNewGroup: offerNewGroup,
+    excluded: excluded,
     canConfirm: () =>
         workspace.auth.state.onlineReady &&
         identical(workspace.auth.readyAuthorization, authorization),
   ),
 );
 
-class _StorageGroupDialog extends StatefulWidget {
-  const _StorageGroupDialog({required this.storage, required this.canConfirm});
+class StorageGroupDialog extends StatefulWidget {
+  const StorageGroupDialog({
+    super.key,
+    required this.storage,
+    required this.canConfirm,
+    this.offerNewGroup = false,
+    this.excluded = const {},
+  });
 
   final StorageTransport storage;
   final bool Function() canConfirm;
+  final bool offerNewGroup;
+  final Set<StorageScope> excluded;
 
   @override
-  State<_StorageGroupDialog> createState() => _StorageGroupDialogState();
+  State<StorageGroupDialog> createState() => _StorageGroupDialogState();
 }
 
-class _StorageGroupDialogState extends State<_StorageGroupDialog> {
+class _StorageGroupDialogState extends State<StorageGroupDialog> {
   final _groups = <StorageGroup>[];
   StorageGroupCursor? _cursor;
   StorageGroup? _detail;
@@ -52,7 +66,12 @@ class _StorageGroupDialogState extends State<_StorageGroupDialog> {
       if (!mounted) return;
       setState(() {
         final known = _groups.map((group) => group.scope).toSet();
-        _groups.addAll(page.items.where((item) => known.add(item.scope)));
+        _groups.addAll(
+          page.items.where(
+            (item) =>
+                !widget.excluded.contains(item.scope) && known.add(item.scope),
+          ),
+        );
         if (page.next != null && page.next == _cursor) {
           _finished = true;
           _error = 'Die Gruppenliste konnte nicht weiter geladen werden.';
@@ -143,6 +162,18 @@ class _StorageGroupDialogState extends State<_StorageGroupDialog> {
                   onPressed: _loading ? null : _next,
                   child: const Text('Weitere Gruppen laden'),
                 ),
+              if (widget.offerNewGroup) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: widget.canConfirm()
+                      ? () => Navigator.pop<StorageGroupChoice>(context, (
+                          existing: null,
+                        ))
+                      : null,
+                  icon: const Icon(Icons.add_rounded),
+                  label: const Text('Neue private Gruppe erstellen'),
+                ),
+              ],
             ],
           ],
         ),
@@ -158,7 +189,9 @@ class _StorageGroupDialogState extends State<_StorageGroupDialog> {
                 ? null
                 : () {
                     if (widget.canConfirm())
-                      Navigator.pop(context, detail.scope);
+                      Navigator.pop<StorageGroupChoice>(context, (
+                        existing: detail.scope,
+                      ));
                   },
             child: const Text('Auswählen'),
           ),

@@ -14,6 +14,7 @@ class CloudVaultCards extends StatelessWidget {
     required this.onSettings,
     required this.onRefresh,
     this.onQuickAccess,
+    this.onGroup,
     this.notice,
     this.busy = false,
   });
@@ -23,6 +24,7 @@ class CloudVaultCards extends StatelessWidget {
   final ValueChanged<CloudVaultRecord> onOpen;
   final ValueChanged<CloudVaultRecord> onFaceId;
   final ValueChanged<CloudVaultRecord>? onQuickAccess;
+  final ValueChanged<CloudVaultRecord>? onGroup;
   final VoidCallback onAdd;
   final VoidCallback onSettings;
   final Future<void> Function() onRefresh;
@@ -83,6 +85,7 @@ class CloudVaultCards extends StatelessWidget {
               unlocked: unlocked.contains(record.id),
               onOpen: busy ? null : () => onOpen(record),
               onFaceId: busy ? null : () => onFaceId(record),
+              onGroup: onGroup == null || busy ? null : () => onGroup!(record),
               onQuickAccess: onQuickAccess == null || busy
                   ? null
                   : () => onQuickAccess!(record),
@@ -117,6 +120,7 @@ class _VaultCard extends StatelessWidget {
     required this.onOpen,
     required this.onFaceId,
     required this.onQuickAccess,
+    required this.onGroup,
   });
 
   final CloudVaultRecord record;
@@ -124,6 +128,7 @@ class _VaultCard extends StatelessWidget {
   final VoidCallback? onOpen;
   final VoidCallback? onFaceId;
   final VoidCallback? onQuickAccess;
+  final VoidCallback? onGroup;
 
   @override
   Widget build(BuildContext context) {
@@ -180,20 +185,27 @@ class _VaultCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (onQuickAccess != null)
+                  if (onQuickAccess != null || onGroup != null)
                     PopupMenuButton<String>(
                       tooltip: 'Tresoroptionen',
                       icon: const Icon(Icons.more_horiz),
-                      onSelected: (_) => onQuickAccess!(),
+                      onSelected: (value) =>
+                          (value == 'group' ? onGroup : onQuickAccess)?.call(),
                       itemBuilder: (_) => [
-                        PopupMenuItem(
-                          value: 'biometric',
-                          child: Text(
-                            record.quickAccess
-                                ? 'Face ID entfernen'
-                                : 'Face ID einrichten',
+                        if (onGroup != null)
+                          const PopupMenuItem(
+                            value: 'group',
+                            child: Text('Zugeordnete Telegram-Gruppe'),
                           ),
-                        ),
+                        if (onQuickAccess != null)
+                          PopupMenuItem(
+                            value: 'biometric',
+                            child: Text(
+                              record.quickAccess
+                                  ? 'Face ID entfernen'
+                                  : 'Face ID einrichten',
+                            ),
+                          ),
                       ],
                     ),
                 ],
@@ -218,7 +230,6 @@ class _VaultCard extends StatelessWidget {
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
                         backgroundColor: cloudPanel,
-                        minimumSize: const Size(0, 44),
                       ),
                       icon: const Icon(Icons.key_outlined, size: 21),
                       label: const Text('Passwort'),
@@ -231,7 +242,6 @@ class _VaultCard extends StatelessWidget {
                       style: FilledButton.styleFrom(
                         backgroundColor: color,
                         foregroundColor: cloudInk(color),
-                        minimumSize: const Size(0, 44),
                       ),
                       icon: const Icon(
                         Icons.face_retouching_natural_outlined,
