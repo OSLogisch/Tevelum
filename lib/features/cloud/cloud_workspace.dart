@@ -16,7 +16,10 @@ import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import '../files/vault_password_dialog.dart';
 import '../files/vault_setup_dialog.dart';
+import '../settings/offline_remote_catalog_dialog.dart';
 import '../settings/storage_group_dialog.dart';
+import '../settings/storage_topics_dialog.dart';
+import '../settings/telegram_group_dialog.dart';
 import '../settings/telegram_settings.dart';
 import '../transfers/transfer_list.dart';
 import 'cloud_dialogs.dart';
@@ -320,40 +323,37 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       );
       return;
     }
-    final mode = await showDialog<_AttachMode>(
-      context: context,
-      builder: (dialog) => SimpleDialog(
-        title: const Text('Tresor hinzufügen'),
-        children: [
-          for (final mode in _AttachMode.values)
-            if (mode != _AttachMode.legacy || _hasLegacy)
-              SimpleDialogOption(
-                onPressed: () => Navigator.pop(dialog, mode),
-                child: Text(mode.label),
-              ),
-        ],
-      ),
-    );
-    if (!mounted || mode == null) return;
-    final provision =
-        mode == _AttachMode.create && storage is CloudGroupProvisioning;
-    final selectedScope = provision
-        ? null
-        : await showStorageGroups(
-            context,
-            storage,
-            widget.telegram,
-            authorization,
-          );
+    final mode = await showCloudVaultActions(context, hasLegacy: _hasLegacy);
     if (!mounted ||
-        !provision && selectedScope == null ||
-        !identical(authorization, _authorization))
+        mode == null ||
+        !identical(authorization, widget.telegram.auth.readyAuthorization)) {
       return;
+    }
+    final provisioner = switch (storage) {
+      CloudGroupProvisioning available => available,
+      _ => null,
+    };
+    final choice = await showStorageGroups(
+      context,
+      storage,
+      widget.telegram,
+      authorization,
+      offerNewGroup: mode == CloudVaultAction.create && provisioner != null,
+      excluded: mode == CloudVaultAction.legacy
+          ? const {}
+          : {for (final record in _records) record.topic.scope},
+    );
+    if (!mounted ||
+        choice == null ||
+        !identical(authorization, widget.telegram.auth.readyAuthorization)) {
+      return;
+    }
+    final selectedScope = choice.existing;
     final existing = _records
         .where((record) => record.topic.scope == selectedScope)
         .firstOrNull;
     if (existing != null) {
-      if (mode == _AttachMode.legacy &&
+      if (mode == CloudVaultAction.legacy &&
           await _store.usesLegacyWrapper(existing)) {
         if (!mounted) return;
         final password = await showLocalVaultPassword(context);
@@ -368,7 +368,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     }
 
     CloudVaultProfile? profile;
-    if (mode != _AttachMode.recover) {
+    if (mode != CloudVaultAction.recover) {
       final appearance = await showCloudAppearance(
         context,
         title: 'Neuer Tresor',
@@ -384,7 +384,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
 
     final String password;
     final VaultSetup setup;
-    if (mode == _AttachMode.legacy) {
+    if (mode == CloudVaultAction.legacy) {
       final entered = await showLocalVaultPassword(context);
       if (!mounted || entered == null) return;
       password = entered;
@@ -392,7 +392,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     } else {
       final credentials = await showCloudCredentials(
         context,
-        recover: mode == _AttachMode.recover,
+        recover: mode == CloudVaultAction.recover,
       );
       if (!mounted || credentials == null) return;
       password = credentials.password;
@@ -401,8 +401,11 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
         recoveryCode: credentials.recovery,
       );
       if (!mounted) return;
-      if (mode == _AttachMode.create &&
-          !await _confirmRecovery(setup.recoveryCode))
+      if (mode == CloudVaultAction.create &&
+          !await _confirmRecovery(
+            setup.recoveryCode,
+            createsGroup: selectedScope == null,
+          ))
         return;
     }
     if (!mounted) return;
@@ -414,26 +417,34 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       );
       return;
     }
-    final suffix = setup.wrapper
-        .skip(4)
-        .take(4)
-        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-        .join();
     var scope = selectedScope;
     if (scope == null) {
+      if (mode != CloudVaultAction.create || provisioner == null) return;
+      final suffix = setup.wrapper
+          .skip(4)
+          .take(4)
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+          .join();
       try {
-        final group = await (storage as CloudGroupProvisioning)
-            .createStorageGroup('Tevelum $suffix');
+        final group = await provisioner.createStorageGroup('Tevelum $suffix');
         scope = group.scope;
       } on StorageTransportException catch (error) {
         if (mounted) {
           setState(
-            () => _notice =
-                'Telegram-Gruppe „Tevelum $suffix“: ${_storageNotice(error)}',
+            () => _notice = error.problem == StorageTransportProblem.forbidden
+                ? 'Telegram erlaubt diesem Konto keine neue Gruppe. Wähle eine bestehende private Forengruppe.'
+                : 'Telegram-Gruppe „Tevelum $suffix“: ${_storageNotice(error)}',
           );
         }
         return;
       }
+    }
+    if (!mounted ||
+        !identical(authorization, widget.telegram.auth.readyAuthorization) ||
+        !_connected) {
+      if (mounted)
+        setState(() => _notice = 'Die Telegram-Verbindung hat sich geändert.');
+      return;
     }
     final record = await _store.attach(
       storage,
@@ -443,8 +454,79 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       initialProfile: profile,
     );
     await _reload();
-    if (mode == _AttachMode.legacy && mounted) await _migrate(record, password);
+    if (mode == CloudVaultAction.legacy && mounted)
+      await _migrate(record, password);
   });
+
+  Future<void> _showVaultGroup(CloudVaultRecord record) async {
+    final workspace = widget.telegram;
+    final scope = record.topic.scope;
+    final storage = workspace.storage;
+    if (!workspace.canReadGroup(scope)) return;
+    Future<StorageGroup>? details;
+    await showTelegramGroupDialog<void>(
+      context,
+      workspace,
+      scope,
+      (dialog) => AlertDialog(
+        title: Text(record.name),
+        content: FutureBuilder<StorageGroup>(
+          future: details ??= storage?.inspectGroup(scope),
+          builder: (context, snapshot) =>
+              Text(snapshot.data?.title ?? 'Telegram-Gruppe ${scope.chatId}'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('Schließen'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _legacyBackups() async {
+    final workspace = widget.telegram;
+    final storage = workspace.storage;
+    final authorization = workspace.auth.readyAuthorization;
+    var scope = await workspace.readGroup();
+    if (!mounted) return;
+    if (scope == null && storage != null && authorization != null) {
+      final choice = await showStorageGroups(
+        context,
+        storage,
+        workspace,
+        authorization,
+      );
+      if (!mounted || choice?.existing == null) return;
+      final group = choice!.existing!;
+      await workspace.selectGroup(group, authorization: authorization);
+      scope = group;
+    }
+    if (!mounted) return;
+    if (scope == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Verbinde Telegram, um die bisherige TVL-Backupgruppe auszuwählen.',
+          ),
+        ),
+      );
+      return;
+    }
+    if (storage != null &&
+        workspace.auth.state.onlineReady &&
+        identical(workspace.auth.readyAuthorization, authorization)) {
+      await showStorageTopics(context, storage, scope, widget.local, workspace);
+    } else {
+      await showOfflineRemoteCatalog(
+        context,
+        widget.local,
+        scope,
+        workspace: workspace,
+      );
+    }
+  }
 
   Future<void> _migrate(CloudVaultRecord record, String password) async {
     final session = await _unlock(record, password: password);
@@ -467,7 +549,10 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     }
   }
 
-  Future<bool> _confirmRecovery(String code) async {
+  Future<bool> _confirmRecovery(
+    String code, {
+    required bool createsGroup,
+  }) async {
     var entered = '';
     return await showDialog<bool>(
           context: context,
@@ -482,6 +567,12 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                   const Text(
                     'Bewahre den Code getrennt von deinem Telegram-Konto auf.',
                   ),
+                  if (createsGroup) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Beim Erstellen wird eine neue private Telegram-Gruppe angelegt.',
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   SelectableText(code),
                   const SizedBox(height: 12),
@@ -504,7 +595,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                   onPressed: entered == code
                       ? () => Navigator.pop(dialog, true)
                       : null,
-                  child: const Text('Weiter'),
+                  child: const Text('Tresor erstellen'),
                 ),
               ],
             ),
@@ -648,6 +739,8 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                           onQuickAccess: _ios
                               ? (record) => unawaited(_quickAccess(record))
                               : null,
+                          onGroup: (record) =>
+                              unawaited(_showVaultGroup(record)),
                           onAdd: () => unawaited(_attach()),
                           onSettings: () => _select(3),
                           onRefresh: _reload,
@@ -710,25 +803,55 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
                         title: 'Einstellungen',
                         child: Column(
                           children: [
-                            TelegramSettings(
-                              workspace: widget.telegram,
-                              vault: widget.local,
-                            ),
-                            if (!_hasLegacy)
-                              ListTile(
-                                leading: const Icon(Icons.restore),
-                                title: const Text(
-                                  'Lokale TVL-Wiederherstellung',
+                            if (_notice case final notice?)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Semantics(
+                                  liveRegion: true,
+                                  child: Text(notice),
                                 ),
-                                onTap: () async {
-                                  await showVaultSetup(
-                                    context,
-                                    widget.local,
-                                    VaultSetupMode.recover,
-                                  );
-                                  await _reload();
-                                },
                               ),
+                            TelegramSettings(workspace: widget.telegram),
+                            const SizedBox(height: 8),
+                            Card(
+                              child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Text(
+                                      'Bisheriger TVL-Tresor',
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.titleLarge,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    if (_hasLegacy)
+                                      CloudActionButton(
+                                        label: 'Gespeicherte TVL-Backups',
+                                        icon: Icons.inventory_2_outlined,
+                                        onPressed: () =>
+                                            unawaited(_run(_legacyBackups)),
+                                      )
+                                    else
+                                      CloudActionButton(
+                                        label:
+                                            'Lokalen TVL-Tresor wiederherstellen',
+                                        icon: Icons.restore_rounded,
+                                        onPressed: () async {
+                                          await showVaultSetup(
+                                            context,
+                                            widget.local,
+                                            VaultSetupMode.recover,
+                                          );
+                                          await _reload();
+                                        },
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -750,15 +873,6 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       ),
     );
   }
-}
-
-enum _AttachMode {
-  create('Neuen Cloud-Tresor erstellen'),
-  recover('Cloud-Tresor wiederherstellen'),
-  legacy('Bisherigen Tresorschlüssel übernehmen');
-
-  const _AttachMode(this.label);
-  final String label;
 }
 
 class _CloudPage extends StatelessWidget {

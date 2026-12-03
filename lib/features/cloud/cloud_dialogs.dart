@@ -4,6 +4,53 @@ import '../../services/cloud_tree.dart';
 import '../files/vault_secret_field.dart';
 import 'cloud_style.dart';
 
+enum CloudVaultAction {
+  create('Tresor erstellen', Icons.add_rounded),
+  recover('Tresor wiederherstellen', Icons.cloud_download_outlined),
+  legacy('TVL-Tresor übernehmen', Icons.key_outlined);
+
+  const CloudVaultAction(this.label, this.icon);
+  final String label;
+  final IconData icon;
+}
+
+Future<CloudVaultAction?> showCloudVaultActions(
+  BuildContext context, {
+  required bool hasLegacy,
+}) => showDialog<CloudVaultAction>(
+  context: context,
+  builder: (dialog) => AlertDialog(
+    title: const Text('Tresor hinzufügen'),
+    scrollable: true,
+    content: SizedBox(
+      width: 350,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final action in CloudVaultAction.values)
+            if (action != CloudVaultAction.legacy || hasLegacy)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: CloudActionButton(
+                  icon: action.icon,
+                  label: action.label,
+                  primary: action == CloudVaultAction.create,
+                  onPressed: () => Navigator.pop(dialog, action),
+                ),
+              ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(dialog),
+        child: const Text('Abbrechen'),
+      ),
+    ],
+  ),
+);
+
 typedef CloudAppearance = ({String name, int icon, int color});
 
 Future<CloudAppearance?> showCloudAppearance(

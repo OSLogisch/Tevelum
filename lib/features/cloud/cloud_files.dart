@@ -598,7 +598,6 @@ class _CloudFilesState extends State<CloudFiles> {
                       style: FilledButton.styleFrom(
                         backgroundColor: color,
                         foregroundColor: cloudInk(color),
-                        minimumSize: const Size(0, 46),
                       ),
                       onPressed: _busy || !widget.connected ? null : _upload,
                       icon: const Icon(Icons.add),

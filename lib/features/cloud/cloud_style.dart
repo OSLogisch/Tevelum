@@ -32,6 +32,17 @@ IconData cloudIcon(int index) => index >= 0 && index < cloudIcons.length
 Color cloudInk(Color color) =>
     color.computeLuminance() > 0.3 ? Colors.black : Colors.white;
 
+const cloudButtonHeight = 48.0;
+const _cloudButtonPadding = EdgeInsets.symmetric(horizontal: 14, vertical: 10);
+const _cloudButtonTextStyle = TextStyle(
+  fontFamily: 'Inter',
+  fontSize: 14,
+  fontWeight: FontWeight.w600,
+);
+final _cloudButtonShape = RoundedRectangleBorder(
+  borderRadius: BorderRadius.circular(16),
+);
+
 ThemeData cloudTheme() => ThemeData(
   brightness: Brightness.dark,
   useMaterial3: true,
@@ -44,6 +55,47 @@ ThemeData cloudTheme() => ThemeData(
     onSurface: Colors.white,
     onSurfaceVariant: cloudMuted,
     outline: cloudLine,
+  ),
+  cardTheme: CardThemeData(
+    color: cloudPanel,
+    margin: EdgeInsets.zero,
+    elevation: 0,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(20),
+      side: const BorderSide(color: cloudLine),
+    ),
+  ),
+  filledButtonTheme: FilledButtonThemeData(
+    style: FilledButton.styleFrom(
+      minimumSize: const Size(0, cloudButtonHeight),
+      padding: _cloudButtonPadding,
+      shape: _cloudButtonShape,
+      iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
+    ),
+  ),
+  outlinedButtonTheme: OutlinedButtonThemeData(
+    style: OutlinedButton.styleFrom(
+      minimumSize: const Size(0, cloudButtonHeight),
+      padding: _cloudButtonPadding,
+      shape: _cloudButtonShape,
+      iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
+    ),
+  ),
+  textButtonTheme: TextButtonThemeData(
+    style: TextButton.styleFrom(
+      minimumSize: const Size(0, cloudButtonHeight),
+      padding: _cloudButtonPadding,
+      shape: _cloudButtonShape,
+      iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
+    ),
+  ),
+  navigationBarTheme: const NavigationBarThemeData(
+    labelTextStyle: WidgetStatePropertyAll(
+      TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+    ),
   ),
   inputDecorationTheme: InputDecorationThemeData(
     filled: true,
@@ -196,4 +248,35 @@ class CloudNavigationBar extends StatelessWidget {
       ),
     ),
   );
+}
+
+class CloudActionButton extends StatelessWidget {
+  const CloudActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+    this.primary = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onPressed;
+  final bool primary;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = Row(
+      children: [
+        Icon(icon, size: 21),
+        const SizedBox(width: 12),
+        Expanded(child: Text(label)),
+        const SizedBox(width: 8),
+        const Icon(Icons.chevron_right_rounded, size: 20),
+      ],
+    );
+    return primary
+        ? FilledButton(onPressed: onPressed, child: content)
+        : OutlinedButton(onPressed: onPressed, child: content);
+  }
 }

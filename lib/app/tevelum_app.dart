@@ -380,10 +380,7 @@ class _WorkspaceState extends State<_Workspace> with WidgetsBindingObserver {
                     ],
                     _Section.transfers => [const TransferList()],
                     _Section.settings => [
-                      TelegramSettings(
-                        workspace: widget.telegram,
-                        vault: widget.vault,
-                      ),
+                      TelegramSettings(workspace: widget.telegram),
                       const SizedBox(height: 12),
                       if (ios)
                         const Card(child: _AboutTevelum())

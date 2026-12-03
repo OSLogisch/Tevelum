@@ -8,11 +8,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/features/cloud/cloud_dialogs.dart';
 import 'package:tevelum/features/cloud/cloud_files.dart';
 import 'package:tevelum/features/cloud/cloud_gallery.dart';
 import 'package:tevelum/features/cloud/cloud_style.dart';
 import 'package:tevelum/features/cloud/cloud_vault_cards.dart';
 import 'package:tevelum/features/cloud/cloud_workspace.dart';
+import 'package:tevelum/features/settings/storage_group_dialog.dart';
 import 'package:tevelum/services/cloud_metadata.dart';
 import 'package:tevelum/services/cloud_sync.dart';
 import 'package:tevelum/services/cloud_tree.dart';
@@ -23,7 +25,8 @@ import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_workspace.dart';
 import 'package:tvl_core/tvl_core.dart';
 
-const _topic = (scope: (accountId: 1, chatId: -100123), topicId: 3);
+const _scope = (accountId: 1, chatId: -100123);
+const _topic = (scope: _scope, topicId: 3);
 const _capture = String.fromEnvironment('TEVELUM_CAPTURE_DIRECTORY');
 const _record = CloudVaultRecord(
   id: 'fixture',
@@ -88,6 +91,88 @@ void main() {
     await _snapshot(tester, 'tresore');
     await tester.tap(find.text('Face ID').first);
     expect(pressed, _record);
+  });
+
+  testWidgets('vault creation and recovery use distinct action buttons', (
+    tester,
+  ) async {
+    CloudVaultAction? selected;
+    await _pump(
+      tester,
+      Builder(
+        builder: (context) => TextButton(
+          onPressed: () async {
+            selected = await showCloudVaultActions(context, hasLegacy: true);
+          },
+          child: const Text('Tresor hinzufügen'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Tresor hinzufügen'));
+    await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(FilledButton, 'Tresor erstellen'),
+      findsOneWidget,
+    );
+    expect(
+      find.widgetWithText(OutlinedButton, 'Tresor wiederherstellen'),
+      findsOneWidget,
+    );
+
+    final create = find.widgetWithText(FilledButton, 'Tresor erstellen');
+    final recover = find.widgetWithText(
+      OutlinedButton,
+      'Tresor wiederherstellen',
+    );
+    expect(tester.getSize(create).height, tester.getSize(recover).height);
+    expect(find.byIcon(Icons.chevron_right_rounded), findsNWidgets(3));
+    await _snapshot(tester, 'tresor-hinzufuegen');
+    await tester.tap(find.text('Tresor wiederherstellen'));
+    await tester.pumpAndSettle();
+    expect(selected, CloudVaultAction.recover);
+  });
+
+  testWidgets('selects an existing private forum without creating a group', (
+    tester,
+  ) async {
+    final storage = _FixtureStorage();
+    StorageGroupChoice? selected;
+    await _pump(
+      tester,
+      Builder(
+        builder: (context) => TextButton(
+          onPressed: () async {
+            selected = await showDialog<StorageGroupChoice>(
+              context: context,
+              builder: (_) => StorageGroupDialog(
+                storage: storage,
+                canConfirm: () => true,
+                offerNewGroup: true,
+              ),
+            );
+          },
+          child: const Text('Gruppenauswahl'),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Gruppenauswahl'));
+    await tester.pumpAndSettle();
+    expect(find.text('Neue private Gruppe erstellen'), findsOneWidget);
+    await _snapshot(tester, 'telegram-gruppenauswahl');
+    await tester.tap(find.text('Privates Forum'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Auswählen'));
+    await tester.pumpAndSettle();
+    expect(selected?.existing, _topic.scope);
+    expect(storage.groupCreates, 0);
+
+    await tester.tap(find.text('Gruppenauswahl'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Neue private Gruppe erstellen'));
+    await tester.pumpAndSettle();
+    expect(selected, isNotNull);
+    expect(selected?.existing, isNull);
+    expect(storage.groupCreates, 0);
   });
 
   testWidgets('folder navigation, filtering and view mode preserve scope', (
@@ -172,6 +257,13 @@ void main() {
     expect(find.text('Galerie entsperren'), findsOneWidget);
     expect(find.text('Aufnahme.jpg'), findsNothing);
     expect(find.byTooltip('Neue Galerie'), findsNothing);
+    await tester.tap(find.text('Einstellungen').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Telegram-Verbindung'), findsOneWidget);
+    expect(find.text('Bisheriger TVL-Tresor'), findsOneWidget);
+    expect(find.text('Offline arbeiten'), findsNothing);
+    expect(find.text('Speichergruppe auswählen'), findsNothing);
+    await _snapshot(tester, 'einstellungen');
   });
 }
 
@@ -291,7 +383,35 @@ Future<void> _snapshot(WidgetTester tester, String filename) async {
   });
 }
 
-final class _FixtureStorage implements StorageTransport, CloudMetadataHistory {
+final class _FixtureStorage
+    implements StorageTransport, CloudMetadataHistory, CloudGroupProvisioning {
+  int groupCreates = 0;
+
+  static const _group = StorageGroup(
+    scope: _scope,
+    title: 'Privates Forum',
+    memberCount: 1,
+    autoDelete: Duration.zero,
+    canSendDocuments: true,
+    canCreateTopics: true,
+    canManageTopics: true,
+    canDeleteMessages: true,
+  );
+
+  @override
+  Future<StoragePage<StorageGroup, StorageGroupCursor>> listGroups({
+    StorageGroupCursor? cursor,
+  }) async => const StoragePage([_group], null);
+
+  @override
+  Future<StorageGroup> inspectGroup(StorageScope scope) async => _group;
+
+  @override
+  Future<StorageGroup> createStorageGroup(String title) async {
+    groupCreates++;
+    return _group;
+  }
+
   @override
   Future<StoragePage<StorageDocument, int>> listMetadata(
     StorageTopicRef topic, {

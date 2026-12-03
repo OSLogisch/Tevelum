@@ -6,18 +6,12 @@ import '../../adapters/platform/device_secret_store.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../adapters/telegram/telegram_profile_store.dart';
-import '../../services/local_vault.dart';
-import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
-import 'offline_remote_catalog_dialog.dart';
-import 'storage_group_dialog.dart';
-import 'storage_topics_dialog.dart';
 
 class TelegramSettings extends StatefulWidget {
-  const TelegramSettings({super.key, required this.workspace, this.vault});
+  const TelegramSettings({super.key, required this.workspace});
 
   final TelegramWorkspace? workspace;
-  final LocalVault? vault;
 
   @override
   State<TelegramSettings> createState() => _TelegramSettingsState();
@@ -32,7 +26,6 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   var _cancellingLogin = false;
   var _configured = false;
   String? _error;
-  StorageScope? _scope;
   TelegramAuthStep? _changePhoneFrom;
 
   @override
@@ -44,12 +37,10 @@ class _TelegramSettingsState extends State<TelegramSettings> {
   Future<void> _refreshProfile() async {
     try {
       final autoOpen = await widget.workspace?.autoOpen();
-      final group = await widget.workspace?.readGroup();
       if (mounted) {
         setState(() {
           _configured = autoOpen != null;
           if (autoOpen != null) _autoOpen = autoOpen;
-          _scope = group;
         });
       }
     } on Object {
@@ -84,9 +75,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _cancelLogin(TelegramWorkspace workspace) async {
     if (_cancellingLogin) return;
-    setState(() => _cancellingLogin = true);
+    _input.clear();
+    setState(() {
+      _cancellingLogin = true;
+      _changePhoneFrom = null;
+    });
     try {
-      await workspace.workOffline();
+      await workspace.auth.close();
       await _refreshProfile();
     } on Object catch (error) {
       if (mounted) setState(() => _error = _setupError(error));
@@ -119,23 +114,6 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     );
     if (confirmed == true && mounted) {
       await _run(() => workspace.removeLocalSession(forgetConfiguration: true));
-    }
-  }
-
-  Future<void> _selectGroup(TelegramWorkspace workspace) async {
-    final storage = workspace.storage;
-    final authorization = workspace.auth.readyAuthorization;
-    if (storage == null || authorization == null) return;
-    final scope = await showStorageGroups(
-      context,
-      storage,
-      workspace,
-      authorization,
-    );
-    if (scope != null && mounted) {
-      await _run(
-        () => workspace.selectGroup(scope, authorization: authorization),
-      );
     }
   }
 
@@ -258,36 +236,6 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               else
                 Text(
                   'Konto ${state.accountId ?? ''} · ${state.onlineReady ? 'Online' : 'Offline'}',
-                ),
-              if (isIOS && state.onlineReady) ...[
-                const SizedBox(height: 16),
-                Text('Dateiablage', style: theme.textTheme.titleMedium),
-              ],
-              if (state.onlineReady)
-                OutlinedButton(
-                  onPressed: working ? null : () => _selectGroup(workspace),
-                  child: Text(
-                    _scope?.accountId == state.accountId
-                        ? 'Andere Speichergruppe auswählen'
-                        : 'Speichergruppe auswählen',
-                  ),
-                ),
-              if (state.onlineReady && _scope?.accountId == state.accountId)
-                OutlinedButton(
-                  onPressed: working
-                      ? null
-                      : () {
-                          final active = workspace.storage;
-                          if (active != null)
-                            showStorageTopics(
-                              context,
-                              active,
-                              _scope!,
-                              widget.vault,
-                              workspace,
-                            );
-                        },
-                  child: const Text('Themen der Speichergruppe'),
                 ),
             ] else if (step == TelegramAuthStep.qr) ...[
               const Text(
@@ -489,68 +437,61 @@ class _TelegramSettingsState extends State<TelegramSettings> {
                 }
               },
             ),
-            if (_configured) ...[
-              const SizedBox(height: 12),
-              if (isIOS) ...[
-                const Divider(),
-                const SizedBox(height: 8),
-                Text('Sitzung', style: theme.textTheme.titleMedium),
-              ],
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                value: _autoOpen,
-                onChanged: working
-                    ? null
-                    : (value) => _run(() => workspace.setAutoOpen(value)),
-                title: const Text('Telegram beim Start öffnen'),
-              ),
+            if (auth.phoneRequestPending ||
+                step == TelegramAuthStep.opening ||
+                step == TelegramAuthStep.phone ||
+                step == TelegramAuthStep.qr ||
+                step == TelegramAuthStep.code ||
+                step == TelegramAuthStep.password ||
+                step == TelegramAuthStep.extraVerification)
               OutlinedButton(
                 onPressed: _cancellingLogin
                     ? null
-                    : auth.phoneRequestPending
-                    ? () => _cancelLogin(workspace)
-                    : working
-                    ? null
-                    : () => _run(workspace.workOffline),
-                child: const Text('Offline arbeiten'),
+                    : () => _cancelLogin(workspace),
+                child: const Text('Anmeldung abbrechen'),
               ),
-              if (step == TelegramAuthStep.ready)
-                OutlinedButton(
-                  onPressed: working ? null : () => _run(auth.logout),
-                  child: const Text('Von Telegram abmelden'),
-                ),
-              TextButton(
-                onPressed: working ? null : () => _remove(workspace),
-                child: const Text('Nur von diesem Gerät entfernen'),
-              ),
-            ],
-            if (_scope case final scope? when workspace.canReadGroup(scope))
-              if (widget.vault case final vault?)
-                OutlinedButton.icon(
-                  onPressed: working
-                      ? null
-                      : () => showOfflineRemoteCatalog(
-                          context,
-                          vault,
-                          scope,
-                          workspace: workspace,
-                        ),
-                  icon: const Icon(Icons.inventory_2_outlined),
-                  label: const Text('Gespeicherten Telegram-Katalog öffnen'),
-                ),
           ],
         );
-        if (!isIOS) return connection;
-        return Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: InputDecorationTheme(
-              data: theme.inputDecorationTheme.copyWith(
-                fillColor: colors.surfaceContainerLow,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: connection,
               ),
-              child: connection,
             ),
-          ),
+            if (_configured)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text('Sitzung', style: theme.textTheme.titleLarge),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        value: _autoOpen,
+                        onChanged: working
+                            ? null
+                            : (value) =>
+                                  _run(() => workspace.setAutoOpen(value)),
+                        title: const Text('Telegram beim Start öffnen'),
+                      ),
+                      if (step == TelegramAuthStep.ready)
+                        OutlinedButton(
+                          onPressed: working ? null : () => _run(auth.logout),
+                          child: const Text('Von Telegram abmelden'),
+                        ),
+                      TextButton(
+                        onPressed: working ? null : () => _remove(workspace),
+                        child: const Text('Nur von diesem Gerät entfernen'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
         );
       },
     );
