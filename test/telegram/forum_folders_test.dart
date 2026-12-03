@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/services/backup_service.dart';
 import 'package:tevelum/services/forum_folders.dart';
 import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
@@ -103,6 +104,24 @@ void main() {
   }, testOn: 'linux');
 
   test(
+    'skips malformed metadata and caches records after a complete read',
+    () async {
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      final transport = _FolderDocuments();
+      Future<void> sync() => folders.readMetadata(
+        transport,
+        (name, _) async => ForumFolderRecord.appearance(7, 1, 2),
+      );
+
+      await sync();
+      expect(folders.style(7), (icon: 1, color: 2));
+      await sync();
+      expect(transport.downloads, 2);
+    },
+  );
+
+  test(
     'projects nested folders and file assignments by topic and object ID',
     () {
       final folders = ForumFolders(_Forum(), scope);
@@ -168,4 +187,31 @@ final class _Forum implements StorageTransport, StorageTopicLookup {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FolderDocuments implements BackupTransport {
+  int downloads = 0;
+
+  @override
+  Stream<BackupDocument> listNewestFirst() => Stream.fromIterable([
+    BackupDocument(id: '2', name: '${'2' * 32}.tvlo'),
+    BackupDocument(id: '1', name: '${'1' * 32}.tvlo'),
+  ]);
+
+  @override
+  Stream<List<int>> open(BackupDocument document) async* {
+    downloads++;
+    if (document.id == '2') {
+      throw const StorageTransportException(
+        StorageTransportProblem.invalidDocument,
+      );
+    }
+    yield [1, 2, 3];
+  }
+
+  @override
+  Future<BackupDocument> sendConfirmed(
+    String name,
+    Stream<List<int>> ciphertext,
+  ) => throw UnimplementedError();
 }

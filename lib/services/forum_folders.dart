@@ -244,6 +244,7 @@ final class ForumFolders {
   void hideSystemTopic(int id) {
     if (id != forumRootTopicId) _systems.add(id);
   }
+
   bool isSystemTopic(int id) => _systems.contains(id);
   bool isRegisteredSystemTopic(int id) => _registeredSystems.contains(id);
 
@@ -383,20 +384,22 @@ final class ForumFolders {
     await for (final document in transport.listNewestFirst()) {
       final id = int.parse(document.id);
       if (_seen[id] == document.name) continue;
-      final bytes = BytesBuilder(copy: false);
-      await for (final chunk in transport.open(document)) {
-        if (bytes.length + chunk.length > folderRecordMaxBytes) {
-          throw const FormatException('Folder metadata too large');
-        }
-        bytes.add(chunk);
-      }
       ForumFolderRecord? record;
       try {
+        final bytes = BytesBuilder(copy: false);
+        await for (final chunk in transport.open(document)) {
+          if (bytes.length + chunk.length > folderRecordMaxBytes) {
+            throw const FormatException('Folder metadata too large');
+          }
+          bytes.add(chunk);
+        }
         record = await decode(document.name, bytes.takeBytes());
       } on FormatException {
         // A user-created document may advertise a folder record filename.
       } on TvlException catch (error) {
         if (error.code == TvlErrorCode.ioFailure) rethrow;
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.invalidDocument) rethrow;
       }
       pending.add((id, document.name, record));
     }
