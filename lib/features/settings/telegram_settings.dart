@@ -75,7 +75,11 @@ class _TelegramSettingsState extends State<TelegramSettings> {
 
   Future<void> _cancelLogin(TelegramWorkspace workspace) async {
     if (_cancellingLogin) return;
-    setState(() => _cancellingLogin = true);
+    _input.clear();
+    setState(() {
+      _cancellingLogin = true;
+      _changePhoneFrom = null;
+    });
     try {
       await workspace.auth.close();
       await _refreshProfile();
