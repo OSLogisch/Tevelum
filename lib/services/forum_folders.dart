@@ -241,7 +241,9 @@ final class ForumFolders {
     (topic) => !topic.isGeneral && !_systems.contains(topic.ref.topicId),
   );
 
-  void hideSystemTopic(int id) => _systems.add(id);
+  void hideSystemTopic(int id) {
+    if (id != forumRootTopicId) _systems.add(id);
+  }
   bool isSystemTopic(int id) => _systems.contains(id);
   bool isRegisteredSystemTopic(int id) => _registeredSystems.contains(id);
 

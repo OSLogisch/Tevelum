@@ -36,6 +36,10 @@ on:
         description: Build a separate SideStore IPA for official Telegram test DCs
         type: boolean
         default: false
+      include_telegram_production_test:
+        description: Build a SideStore IPA with production Telegram enabled for controlled use
+        type: boolean
+        default: false
 
 concurrency:
   group: native-ios-${{ github.ref }}-${{ (inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')) && 'test-dc' || 'public' }}
@@ -122,9 +126,13 @@ jobs:
           (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
       - name: Build and verify the unsigned device packages
         env:
+          BUILD_TELEGRAM_PRODUCTION_TEST: ${{ inputs.include_telegram_production_test }}
           BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
         run: |
           variants=(public)
+          if [ "$BUILD_TELEGRAM_PRODUCTION_TEST" = true ]; then
+            variants=(telegram-production-test)
+          fi
           if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
             variants+=(telegram-test)
           fi
@@ -139,6 +147,9 @@ jobs:
               args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
               package=build/tevelum-ios-telegram-test-dc
               ipa=Tevelum-Telegram-Test.ipa
+            elif [ "$variant" = telegram-production-test ]; then
+              args+=(--dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
+              package=build/tevelum-ios-telegram-production-test
             fi
             flutter build ios "${args[@]}"
             git diff --exit-code -- pubspec.lock
@@ -165,6 +176,7 @@ jobs:
               toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!inputs.include_telegram_production_test"
         with:
           name: tevelum-ios-arm64-unsigned
           path: build/tevelum-ios-arm64-unsigned/
@@ -175,6 +187,13 @@ jobs:
         with:
           name: tevelum-ios-telegram-test-dc
           path: build/tevelum-ios-telegram-test-dc/
+          if-no-files-found: error
+          compression-level: 6
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.include_telegram_production_test
+        with:
+          name: tevelum-ios-telegram-production-test
+          path: build/tevelum-ios-telegram-production-test/
           if-no-files-found: error
           compression-level: 6
   ios-storage-simulator:
