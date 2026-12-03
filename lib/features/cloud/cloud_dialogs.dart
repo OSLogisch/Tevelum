@@ -5,9 +5,9 @@ import '../files/vault_secret_field.dart';
 import 'cloud_style.dart';
 
 enum CloudVaultAction {
-  create('Neuen Cloud-Tresor erstellen', Icons.add_rounded),
-  recover('Cloud-Tresor wiederherstellen', Icons.cloud_download_outlined),
-  legacy('Bisherigen Tresorschlüssel übernehmen', Icons.key_outlined);
+  create('Tresor erstellen', Icons.add_rounded),
+  recover('Tresor wiederherstellen', Icons.cloud_download_outlined),
+  legacy('TVL-Tresor übernehmen', Icons.key_outlined);
 
   const CloudVaultAction(this.label, this.icon);
   final String label;

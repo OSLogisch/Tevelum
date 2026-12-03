@@ -34,6 +34,7 @@ Color cloudInk(Color color) =>
 
 const cloudButtonHeight = 48.0;
 const _cloudButtonPadding = EdgeInsets.symmetric(horizontal: 14, vertical: 10);
+const _cloudButtonTextStyle = TextStyle(fontWeight: FontWeight.w600);
 final _cloudButtonShape = RoundedRectangleBorder(
   borderRadius: BorderRadius.circular(16),
 );
@@ -66,6 +67,7 @@ ThemeData cloudTheme() => ThemeData(
       padding: _cloudButtonPadding,
       shape: _cloudButtonShape,
       iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
     ),
   ),
   outlinedButtonTheme: OutlinedButtonThemeData(
@@ -74,6 +76,7 @@ ThemeData cloudTheme() => ThemeData(
       padding: _cloudButtonPadding,
       shape: _cloudButtonShape,
       iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
     ),
   ),
   textButtonTheme: TextButtonThemeData(
@@ -82,6 +85,12 @@ ThemeData cloudTheme() => ThemeData(
       padding: _cloudButtonPadding,
       shape: _cloudButtonShape,
       iconSize: 21,
+      textStyle: _cloudButtonTextStyle,
+    ),
+  ),
+  navigationBarTheme: const NavigationBarThemeData(
+    labelTextStyle: WidgetStatePropertyAll(
+      TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
     ),
   ),
   inputDecorationTheme: InputDecorationThemeData(

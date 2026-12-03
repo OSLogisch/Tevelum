@@ -111,16 +111,23 @@ void main() {
     await tester.tap(find.text('Tresor hinzufügen'));
     await tester.pumpAndSettle();
     expect(
-      find.widgetWithText(FilledButton, 'Neuen Cloud-Tresor erstellen'),
+      find.widgetWithText(FilledButton, 'Tresor erstellen'),
       findsOneWidget,
     );
     expect(
-      find.widgetWithText(OutlinedButton, 'Cloud-Tresor wiederherstellen'),
+      find.widgetWithText(OutlinedButton, 'Tresor wiederherstellen'),
       findsOneWidget,
     );
+
+    final create = find.widgetWithText(FilledButton, 'Tresor erstellen');
+    final recover = find.widgetWithText(
+      OutlinedButton,
+      'Tresor wiederherstellen',
+    );
+    expect(tester.getSize(create).height, tester.getSize(recover).height);
     expect(find.byIcon(Icons.chevron_right_rounded), findsNWidgets(3));
     await _snapshot(tester, 'tresor-hinzufuegen');
-    await tester.tap(find.text('Cloud-Tresor wiederherstellen'));
+    await tester.tap(find.text('Tresor wiederherstellen'));
     await tester.pumpAndSettle();
     expect(selected, CloudVaultAction.recover);
   });
