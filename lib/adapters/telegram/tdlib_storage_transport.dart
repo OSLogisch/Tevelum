@@ -608,8 +608,11 @@ final class TdlibStorageTransport
     final fileId = await _reusableFileId(source);
     return _sendDocument(target, source.name, source.size!, {
       '@type': 'inputMessageDocument',
-      'document': {'@type': 'inputFileId', 'id': fileId},
-      'disable_content_type_detection': true,
+      'document': {
+        '@type': 'inputDocument',
+        'document': {'@type': 'inputFileId', 'id': fileId},
+        'disable_content_type_detection': true,
+      },
     });
   });
 

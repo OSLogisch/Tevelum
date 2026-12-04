@@ -200,7 +200,9 @@ void main() {
       };
       wire.responders['sendMessage'] = (request) {
         final content = request['input_message_content'] as TdlibJson;
-        expect(content['document'], {'@type': 'inputFileId', 'id': 9});
+        final document = content['document'] as TdlibJson;
+        expect(document['@type'], 'inputDocument');
+        expect(document['document'], {'@type': 'inputFileId', 'id': 9});
         return shared(30, 12);
       };
       final source = await transport.inspectDocument((
