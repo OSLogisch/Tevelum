@@ -338,7 +338,7 @@ void main() {
         name: null,
         deleted: true,
       ));
-      expect(cache.lookupTrashFile('0' * 32), (name: null, deleted: false));
+      expect(cache.lookupTrashFile('f' * 32), (name: null, deleted: false));
       cache.close();
 
       final reopen = openCache(path);
