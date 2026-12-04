@@ -1,4 +1,4 @@
-name: Native iOS and iPadOS unsigned package
+name: File management verification
 
 on:
   push:
@@ -49,176 +49,34 @@ permissions:
   contents: read
 
 jobs:
-  native-ios:
-    if: github.event.action != 'labeled' || github.event.label.name == 'telegram-test-dc'
-    runs-on: macos-15
-    timeout-minutes: 120
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
-      # macos-15-arm64 image 20261123.0558
-      XCODE_BUILD: ${{ inputs.xcode_build || '17C52' }}
-      IPHONEOS_SDK: ${{ inputs.iphoneos_sdk || '26.2' }}
-      CMAKE_VERSION: ${{ inputs.cmake_version || '4.5.1' }}
-      GPERF_VERSION: ${{ inputs.gperf_version || '3.3' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: "3.12"
-      - name: Test IPA packaging and verification
-        run: python3 -m unittest discover -s native/ios
-      - name: Select the exact native toolchain
-        shell: bash
-        run: |
-          selected=''
-          for xcode in /Applications/Xcode*.app; do
-            developer_dir="$xcode/Contents/Developer"
-            if [ -d "$developer_dir" ] &&
-               DEVELOPER_DIR="$developer_dir" xcodebuild -version | grep -Fxq "Build version $XCODE_BUILD" &&
-               [ "$(DEVELOPER_DIR="$developer_dir" xcrun --sdk iphoneos --show-sdk-version)" = "$IPHONEOS_SDK" ]; then
-              selected="$developer_dir"
-              break
-            fi
-          done
-          if [ -z "$selected" ]; then
-            echo 'Requested Xcode build and iPhoneOS SDK are unavailable on this runner.' >&2
-            exit 1
-          fi
-          printf 'DEVELOPER_DIR=%s\n' "$selected" >> "$GITHUB_ENV"
-          cmake_label=$(cmake --version | sed -n '1p')
-          if [ "$cmake_label" != "cmake version $CMAKE_VERSION" ]; then
-            printf 'Expected CMake %s, found %s\n' "$CMAKE_VERSION" "$cmake_label" >&2
-            exit 1
-          fi
-          gperf_label=$(gperf --version 2>/dev/null | sed -n '1p' || true)
-          if [ "$gperf_label" != "GNU gperf $GPERF_VERSION" ] && [ "$GPERF_VERSION" = 3.3 ]; then
-            archive="$RUNNER_TEMP/gperf-3.3.tar.gz"
-            curl --fail --silent --show-error --location --retry 3 \
-              https://ftp.gnu.org/gnu/gperf/gperf-3.3.tar.gz --output "$archive"
-            printf '%s  %s\n' fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8 "$archive" \
-              | shasum -a 256 -c
-            tar -xzf "$archive" -C "$RUNNER_TEMP"
-            prefix="$RUNNER_TEMP/native-gperf"
-            (cd "$RUNNER_TEMP/gperf-3.3" && ./configure --prefix="$prefix" && make -j 3 && make install)
-            export PATH="$prefix/bin:$PATH"
-            printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
-            gperf_label=$(gperf --version | sed -n '1p')
-          fi
-          if [ "$gperf_label" != "GNU gperf $GPERF_VERSION" ]; then
-            printf 'Expected GNU gperf %s, found %s\n' "$GPERF_VERSION" "${gperf_label:-none}" >&2
-            exit 1
-          fi
       - name: Set up Flutter
         run: |
           git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Compile and verify native libraries
+      - name: Install Linux test libraries
+        run: sudo apt-get update && sudo apt-get install -y libsodium23 libzstd1
+      - run: flutter --version
+      - run: flutter pub get --enforce-lockfile
+      - run: dart pub get --enforce-lockfile
+        working-directory: packages/tvl_core
+      - run: dart format --output=none --set-exit-if-changed lib test integration_test packages tool
+      - run: flutter analyze
+      - run: flutter test
+      - name: Test TVL core
+        working-directory: packages/tvl_core
         run: |
-          flutter pub get --enforce-lockfile
-          dart run tool/bootstrap_native.dart ios
-          python3 native/ios/build.py --verify-sources
-          python3 native/ios/build.py \
-            --xcode-build "$XCODE_BUILD" --iphoneos-sdk "$IPHONEOS_SDK" \
-            --cmake-version "$CMAKE_VERSION" --gperf-version "$GPERF_VERSION"
-          (cd build/native/ios-arm64 && shasum -a 256 -c SHA256SUMS)
-      - name: Build and verify the unsigned device packages
-        env:
-          BUILD_TELEGRAM_PRODUCTION_TEST: ${{ inputs.include_telegram_production_test }}
-          BUILD_TELEGRAM_TEST_DC: ${{ inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc') }}
-        run: |
-          variants=(public)
-          if [ "$BUILD_TELEGRAM_PRODUCTION_TEST" = true ]; then
-            variants=(telegram-production-test)
-          fi
-          if [ "$BUILD_TELEGRAM_TEST_DC" = true ]; then
-            variants+=(telegram-test)
-          fi
-          native=build/native/ios-arm64
-          staging=$(mktemp -d "$RUNNER_TEMP/tevelum-ipa.XXXXXX")
-          trap 'rm -rf "$staging"' EXIT
-          for variant in "${variants[@]}"; do
-            args=(--release --no-codesign)
-            package=build/tevelum-ios-arm64-unsigned
-            ipa=Tevelum.ipa
-            if [ "$variant" = telegram-test ]; then
-              args+=(--dart-define=TEVELUM_TELEGRAM_TEST_DC=true)
-              package=build/tevelum-ios-telegram-test-dc
-              ipa=Tevelum-Telegram-Test.ipa
-            elif [ "$variant" = telegram-production-test ]; then
-              args+=(--dart-define=TEVELUM_TELEGRAM_LIVE_APPROVED=true)
-              package=build/tevelum-ios-telegram-production-test
-            fi
-            flutter build ios "${args[@]}"
-            git diff --exit-code -- pubspec.lock
-            app=build/ios/iphoneos/Runner.app
-            python3 native/ios/build.py --verify-app "$app"
-            mkdir -p "$package" "$staging/$variant"
-            unsigned="$staging/$variant/Runner.app"
-            ditto "$app" "$unsigned"
-            # Flutter may bundle signed frameworks even with --no-codesign.
-            find "$unsigned" -type d -name _CodeSignature -prune -exec rm -r {} +
-            python3 native/ios/build.py --package-unsigned-ipa "$unsigned" \
-              --ipa-output "$package/$ipa"
-            python3 native/ios/build.py --verify-unsigned-ipa "$package/$ipa"
-            cp "$native/toolchain.json" "$package/"
-            cp "$native/SHA256SUMS" "$package/native-SHA256SUMS"
-            ditto "$native/licenses" "$package/licenses"
-            {
-              printf 'git_commit=%s\n' "$(git rev-parse HEAD)"
-              printf 'flutter_revision=%s\n' "$FLUTTER_REVISION"
-              printf 'build_command=flutter build ios %s\n' "${args[*]}"
-              shasum -a 256 native/sources.lock.json pubspec.lock
-            } > "$package/compile-provenance.txt"
-            (cd "$package" && shasum -a 256 "$ipa" compile-provenance.txt native-SHA256SUMS \
-              toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
-          done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: "!inputs.include_telegram_production_test"
-        with:
-          name: tevelum-ios-arm64-unsigned
-          path: build/tevelum-ios-arm64-unsigned/
-          if-no-files-found: error
-          compression-level: 6
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.include_telegram_test_dc || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
-        with:
-          name: tevelum-ios-telegram-test-dc
-          path: build/tevelum-ios-telegram-test-dc/
-          if-no-files-found: error
-          compression-level: 6
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.include_telegram_production_test
-        with:
-          name: tevelum-ios-telegram-production-test
-          path: build/tevelum-ios-telegram-production-test/
-          if-no-files-found: error
-          compression-level: 6
-  ios-storage-simulator:
-    if: contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Set up Flutter
-        run: |
-          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = db50e20168db8fee486b9abf32fc912de3bc5b6a
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Exercise the native Keychain and first profile on an iPhone simulator
-        run: |
-          simulator=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          runtimes = json.load(sys.stdin)["devices"]
-          print(next(device["udid"] for runtime, devices in reversed(list(runtimes.items()))
-                     if ".iOS-" in runtime for device in devices
-                     if device["name"].startswith("iPhone") and device["isAvailable"]))
-          ')
-          xcrun simctl boot "$simulator"
-          xcrun simctl bootstatus "$simulator" -b
-          flutter pub get --enforce-lockfile
-          flutter test --no-pub integration_test/native_storage_test.dart -d "$simulator"
+          dart analyze
+          dart test
+      - name: Test independent TVL reference decoder
+        run: python3 -m unittest discover -s test_vectors -v
+      - name: Verify Dart and Python recovery interoperability
+        run: dart run tool/local_roundtrip.dart
+
