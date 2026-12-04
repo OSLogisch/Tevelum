@@ -28,6 +28,7 @@ final class ForumArchiveOperations {
   );
 
   static bool _busy = false;
+  static final _retryUntil = <StorageScope, DateTime>{};
 
   Future<void> purge(
     Iterable<ForumFolderRecord> items, {
@@ -532,11 +533,28 @@ final class ForumArchiveOperations {
     await _placeFile(manifest.ref.topic.topicId, id, null);
   }
 
-  static Future<void> _exclusive(Future<void> Function() action) async {
+  Future<void> _exclusive(Future<void> Function() action) async {
     if (_busy) throw archiveChanged;
+    final scope = _folders.scope;
+    final now = DateTime.now();
+    final until = _retryUntil[scope];
+    if (until != null && until.isAfter(now)) {
+      throw StorageTransportException(
+        StorageTransportProblem.rateLimited,
+        retryAfter: until.difference(now),
+      );
+    }
+    _retryUntil.remove(scope);
     _busy = true;
     try {
       await action();
+    } on StorageTransportException catch (error) {
+      if (error.problem == StorageTransportProblem.rateLimited) {
+        _retryUntil[scope] = DateTime.now().add(
+          error.retryAfter ?? const Duration(seconds: 30),
+        );
+      }
+      rethrow;
     } finally {
       _busy = false;
     }

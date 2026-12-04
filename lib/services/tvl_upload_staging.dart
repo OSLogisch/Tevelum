@@ -351,14 +351,20 @@ final class TvlUploadStaging implements UploadStaging {
     TvlCompression mode,
     DateTime uploaded,
   ) async* {
+    final source = _documentSource;
+    final archive = source is ArchiveUploadSource ? source : null;
+    final created = archive?.created;
+    final modified = archive?.modified;
     final header = jsonEncode({
       'version': 1,
       'id': plan.fileId,
       'name': _resolve(plan.sourceRef).name,
       'size': '${plan.sourceBytes}',
-      'mime': null,
-      'created': null,
-      'modified': isDocumentReference(plan.sourceRef)
+      'mime': archive?.mime,
+      'created': created == null ? null : _time(created.millisecondsSinceEpoch),
+      'modified': modified != null
+          ? _time(modified.millisecondsSinceEpoch)
+          : isDocumentReference(plan.sourceRef)
           ? null
           : _time(plan.modifiedEpochMs),
       'uploaded': _time(uploaded.millisecondsSinceEpoch),

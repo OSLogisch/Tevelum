@@ -14,13 +14,23 @@ abstract interface class DocumentSource {
 
 /// Reopens a verified, privately leased restore in the upload worker.
 final class ArchiveUploadSource implements DocumentSource {
-  ArchiveUploadSource(this.file, this.name, this.size);
+  ArchiveUploadSource(
+    this.file,
+    this.name,
+    this.size, {
+    this.mime,
+    this.created,
+    this.modified,
+  });
 
   final File file;
   @override
   final String name;
   @override
   final int size;
+  final String? mime;
+  final DateTime? created;
+  final DateTime? modified;
   RandomAccessFile? _input;
 
   @override

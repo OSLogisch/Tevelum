@@ -356,7 +356,12 @@ final class TdlibStorageTransport
         );
       }
       final content = _map(value['content']);
-      if (content?['@type'] == 'messageForumTopicCreated') continue;
+      if (const {
+        'messageForumTopicCreated',
+        'messageForumTopicEdited',
+        'messageForumTopicIsClosedToggled',
+      }.contains(content?['@type']))
+        continue;
       final doc = _document(topic, value, includeNonstandardName: true);
       documents.add(
         doc?.document ??
@@ -381,7 +386,17 @@ final class TdlibStorageTransport
       _permit(page.items.isEmpty);
       cursor = page.next;
     } while (cursor != null);
-    await deleteTopic(topic, confirmed: true);
+    await _mapped(() async {
+      final group = (await _loadGroup(topic.scope)).group;
+      final current = await _readTopic(topic);
+      _permit(
+        group.canDeleteMessages && !current.isGeneral && current.isClosed,
+      );
+      // Inspect the head again after the permission and closed-state checks.
+      final latest = await listTopicHistory(topic);
+      _permit(latest.items.isEmpty);
+      await _request('deleteForumTopic', _topicIds(topic), expects: 'ok');
+    });
   }
 
   @override
@@ -571,13 +586,16 @@ final class TdlibStorageTransport
   }
 
   @override
-  Future<StorageSendReceipt> sendDocument(
-    StorageTopicRef topic,
-    File staged,
-  ) async {
-    final info = await _staged(staged);
-    return _sendDocument(topic, info.name, info.size, _inputDocument(staged));
-  }
+  Future<StorageSendReceipt> sendDocument(StorageTopicRef topic, File staged) =>
+      _mapped(() async {
+        final info = await _staged(staged);
+        return _sendDocument(
+          topic,
+          info.name,
+          info.size,
+          _inputDocument(staged),
+        );
+      });
 
   @override
   Future<StorageSendReceipt> reuseDocument(
