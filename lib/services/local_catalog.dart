@@ -28,6 +28,7 @@ enum _Action {
   sealFolder,
   openFolder,
   newFolderId,
+  deriveTransferId,
   removeMissingTopics,
   topicIds,
   cachedManifests,
@@ -119,6 +120,11 @@ final class LocalCatalog {
   });
 
   Future<String> newFolderId() => _request(_Action.newFolderId, {});
+
+  Future<String> deriveTransferId(String operation, String object) => _request(
+    _Action.deriveTransferId,
+    {'operation': operation, 'object': object},
+  );
 
   Future<({String name, Uint8List bytes})> sealForumFolder(
     int chat,
@@ -395,6 +401,17 @@ final class LocalCatalog {
               result = null;
             case _Action.newFolderId:
               result = _hex(sodium.randombytes.buf(16));
+            case _Action.deriveTransferId:
+              result = _hex(
+                sodium.crypto.genericHash(
+                  message: Uint8List.fromList(
+                    utf8.encode(
+                      'tevelum-transfer-v1/${data['operation']}/${data['object']}',
+                    ),
+                  ),
+                  outLen: 16,
+                ),
+              );
             case _Action.sealFolder:
               result = await ForumFolderRecord.seal(
                 data['record']! as ForumFolderRecord,

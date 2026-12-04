@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
 
@@ -8,6 +10,31 @@ abstract interface class DocumentSource {
   Future<Uint8List> read(int maxBytes);
   Future<void> rewind();
   Future<void> close();
+}
+
+/// Reopens a verified, privately leased restore in the upload worker.
+final class ArchiveUploadSource implements DocumentSource {
+  ArchiveUploadSource(this.file, this.name, this.size);
+
+  final File file;
+  @override
+  final String name;
+  @override
+  final int size;
+  RandomAccessFile? _input;
+
+  @override
+  Future<Uint8List> read(int maxBytes) async =>
+      (_input ??= await file.open()).read(maxBytes);
+
+  @override
+  Future<void> rewind() async => (_input ??= await file.open()).setPosition(0);
+
+  @override
+  Future<void> close() async {
+    await _input?.close();
+    _input = null;
+  }
 }
 
 /// User-selected Android SAF and Apple document-provider files. Reads managed by a background

@@ -10,7 +10,12 @@ import 'tdlib_client.dart';
 /// Uses one authenticated TDLib client. The account predicate must cover the
 /// selected session, authorization, connectivity, and the external live gate.
 final class TdlibStorageTransport
-    implements StorageTransport, StorageTopicLookup, BoundedStorageDownloads {
+    implements
+        StorageTransport,
+        StorageTopicLookup,
+        BoundedStorageDownloads,
+        StorageTopicHistory,
+        StorageDocumentReuse {
   TdlibStorageTransport(
     this._client, {
     required this.accountId,
@@ -322,6 +327,59 @@ final class TdlibStorageTransport
       });
 
   @override
+  Future<StoragePage<StorageDocument, int>> listTopicHistory(
+    StorageTopicRef topic, {
+    int? cursor,
+  }) => _mapped(() async {
+    await _loadGroup(topic.scope);
+    final response = await _request('getForumTopicHistory', {
+      ..._topicIds(topic),
+      'from_message_id': cursor ?? 0,
+      'offset': 0,
+      'limit': _pageSize,
+    }, expects: 'messages');
+    final documents = <StorageDocument>[];
+    int? oldest;
+    for (final raw in _list(response['messages'])) {
+      final value = _map(raw) ?? _malformed();
+      final id = _integer(value['id']);
+      if (value['chat_id'] != topic.scope.chatId ||
+          _map(value['topic_id'])?['forum_topic_id'] != topic.topicId ||
+          id <= 0) {
+        _malformed();
+      }
+      if (cursor != null && id >= cursor) continue;
+      if (oldest == null || id < oldest) oldest = id;
+      final content = _map(value['content']);
+      if (content?['@type'] == 'messageForumTopicCreated') continue;
+      final doc = _document(topic, value, includeNonstandardName: true);
+      documents.add(
+        doc?.document ??
+            StorageDocument(
+              ref: (topic: topic, messageId: id),
+              name: '',
+              size: null,
+              sentAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+            ),
+      );
+    }
+    return StoragePage(documents, oldest);
+  });
+
+  @override
+  Future<void> deleteEmptyTopic(StorageTopicRef topic) async {
+    final info = await inspectTopic(topic);
+    _permit(!info.isGeneral && info.isClosed);
+    int? cursor;
+    do {
+      final page = await listTopicHistory(topic, cursor: cursor);
+      _permit(page.items.isEmpty);
+      cursor = page.next;
+    } while (cursor != null);
+    await deleteTopic(topic, confirmed: true);
+  }
+
+  @override
   Future<StorageTopic> inspectTopic(StorageTopicRef ref) => _mapped(() async {
     try {
       await _loadGroup(ref.scope);
@@ -508,87 +566,134 @@ final class TdlibStorageTransport
   }
 
   @override
-  Future<StorageSendReceipt> sendDocument(StorageTopicRef topic, File staged) =>
-      _mapped(() async {
-        final group = (await _loadGroup(topic.scope)).group;
-        final info = await _readTopic(topic);
-        _permit(group.canSendDocuments && !info.isClosed && !info.isHidden);
-        final stagedInfo = await _staged(staged);
-        if (stagedInfo.name.endsWith(folderRecordExtension)) {
-          _permit(group.autoDelete == Duration.zero && info.isGeneral);
-        }
-        final watch = _SendWatch(
-          _client.updates,
-          topic,
-          stagedInfo.name,
-          stagedInfo.size,
-          confirmationTimeout,
-          _isAccountReady,
+  Future<StorageSendReceipt> sendDocument(
+    StorageTopicRef topic,
+    File staged,
+  ) async {
+    final info = await _staged(staged);
+    return _sendDocument(topic, info.name, info.size, _inputDocument(staged));
+  }
+
+  @override
+  Future<StorageSendReceipt> reuseDocument(
+    StorageDocument source,
+    StorageTopicRef target,
+  ) => _mapped(() async {
+    _permit(
+      source.ref.topic.scope == target.scope && source.ref.topic != target,
+    );
+    await _loadGroup(target.scope);
+    final chat = await _request('getChat', {
+      'chat_id': target.scope.chatId,
+    }, expects: 'chat');
+    _permit(chat['has_protected_content'] == false);
+    final current = await _loadDocument(source.ref, false, exact: true);
+    _permit(
+      current.document.name == source.name &&
+          current.document.size == source.size &&
+          source.revision != null &&
+          current.document.revision == source.revision,
+    );
+    final props = await _request('getMessageProperties', {
+      'chat_id': target.scope.chatId,
+      'message_id': source.ref.messageId,
+    }, expects: 'messageProperties');
+    _permit(
+      props['can_be_forwarded'] == true &&
+          props['has_protected_content_by_current_user'] == false &&
+          props['has_protected_content_by_other_user'] == false,
+    );
+    return _sendDocument(target, source.name, source.size!, {
+      '@type': 'inputMessageDocument',
+      'document': {'@type': 'inputFileId', 'id': current.fileId},
+      'disable_content_type_detection': true,
+    });
+  });
+
+  Future<StorageSendReceipt> _sendDocument(
+    StorageTopicRef topic,
+    String name,
+    int size,
+    TdlibJson content,
+  ) => _mapped(() async {
+    final group = (await _loadGroup(topic.scope)).group;
+    final info = await _readTopic(topic);
+    _permit(group.canSendDocuments && !info.isClosed && !info.isHidden);
+    if (name.endsWith(folderRecordExtension)) {
+      _permit(group.autoDelete == Duration.zero && info.isGeneral);
+    }
+    final watch = _SendWatch(
+      _client.updates,
+      topic,
+      name,
+      size,
+      confirmationTimeout,
+      _isAccountReady,
+    );
+    var awaitingConfirmation = false;
+    try {
+      final message = await _request('sendMessage', {
+        'chat_id': topic.scope.chatId,
+        'topic_id': _messageTopic(topic),
+        'options': {
+          '@type': 'messageSendOptions',
+          'disable_notification': true,
+          'allow_paid_broadcast': false,
+          'paid_message_star_count': 0,
+        },
+        'input_message_content': content,
+      }, expects: 'message');
+      final document = watch.requireMatch(message);
+      final state = _map(message['sending_state']);
+      if (state == null) {
+        return StorageSendReceipt(
+          null,
+          Future.value(document),
+          alreadyConfirmed: document,
         );
-        var awaitingConfirmation = false;
-        try {
-          final message = await _request('sendMessage', {
-            'chat_id': topic.scope.chatId,
-            'topic_id': _messageTopic(topic),
-            'options': {
-              '@type': 'messageSendOptions',
-              'disable_notification': true,
-              'allow_paid_broadcast': false,
-              'paid_message_star_count': 0,
-            },
-            'input_message_content': _inputDocument(staged),
-          }, expects: 'message');
-          final document = watch.requireMatch(message);
-          final state = _map(message['sending_state']);
-          if (state == null) {
-            return StorageSendReceipt(
-              null,
-              Future.value(document),
-              alreadyConfirmed: document,
-            );
-          }
-          if (state['@type'] == 'messageSendingStateFailed') {
-            throw _sendFailure(_map(state['error']), state);
-          }
-          if (state['@type'] != 'messageSendingStatePending') _malformed();
-          final pending = (
-            topic: topic,
-            temporaryMessageId: document.ref.messageId,
-            fileName: stagedInfo.name,
-            size: stagedInfo.size,
-          );
-          awaitingConfirmation = true;
-          return StorageSendReceipt(
-            pending,
-            watch.forId(pending.temporaryMessageId),
-          );
-        } on TdlibRequestError catch (error) {
-          if (error.code == 429) {
-            throw StorageTransportException.sendRateLimited(
-              retryAfter: error.retryAfter,
-            );
-          }
-          rethrow;
-        } on TimeoutException {
-          throw const StorageTransportException(
-            StorageTransportProblem.outcomeUnknown,
-          );
-        } on TdlibUnavailable {
-          throw const StorageTransportException(
-            StorageTransportProblem.outcomeUnknown,
-          );
-        } on StorageTransportException catch (error) {
-          if (error.problem == StorageTransportProblem.unavailable ||
-              error.problem == StorageTransportProblem.malformedResponse) {
-            throw const StorageTransportException(
-              StorageTransportProblem.outcomeUnknown,
-            );
-          }
-          rethrow;
-        } finally {
-          if (!awaitingConfirmation) await watch.dispose();
-        }
-      });
+      }
+      if (state['@type'] == 'messageSendingStateFailed') {
+        throw _sendFailure(_map(state['error']), state);
+      }
+      if (state['@type'] != 'messageSendingStatePending') _malformed();
+      final pending = (
+        topic: topic,
+        temporaryMessageId: document.ref.messageId,
+        fileName: name,
+        size: size,
+      );
+      awaitingConfirmation = true;
+      return StorageSendReceipt(
+        pending,
+        watch.forId(pending.temporaryMessageId),
+      );
+    } on TdlibRequestError catch (error) {
+      if (error.code == 429) {
+        throw StorageTransportException.sendRateLimited(
+          retryAfter: error.retryAfter,
+        );
+      }
+      rethrow;
+    } on TimeoutException {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    } on TdlibUnavailable {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    } on StorageTransportException catch (error) {
+      if (error.problem == StorageTransportProblem.unavailable ||
+          error.problem == StorageTransportProblem.malformedResponse) {
+        throw const StorageTransportException(
+          StorageTransportProblem.outcomeUnknown,
+        );
+      }
+      rethrow;
+    } finally {
+      if (!awaitingConfirmation) await watch.dispose();
+    }
+  });
 
   @override
   Future<StorageDocument> replaceManifest(

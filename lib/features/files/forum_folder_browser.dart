@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/forum_folder_session.dart';
+import '../../services/forum_archive_operations.dart';
+import 'vault_password_dialog.dart';
 import '../../services/forum_folders.dart';
 import '../../services/local_catalog.dart';
 import '../../services/local_vault.dart';
@@ -13,6 +16,9 @@ import '../../services/telegram_restore_jobs.dart';
 import '../settings/offline_remote_catalog_dialog.dart';
 import '../settings/topic_files_dialog.dart';
 import 'forum_folder_controls.dart';
+import 'forum_transfer_dialog.dart';
+import '../../adapters/platform/document_sources.dart';
+import '../../adapters/platform/windows_disk_space.dart';
 import 'virtual_topics.dart';
 
 class ForumFolderBrowser extends StatefulWidget {
@@ -336,12 +342,13 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           (item) =>
               item.action == ForumFolderAction.trashFile &&
               item.topic == entry.key &&
+              item.purgePhase == 0 &&
               items[item.id]?.deleted == true,
         );
       }
     });
     if (!mounted || !identical(_session, session)) return;
-    final restored = await showDialog<ForumFolderRecord>(
+    final selected = await showDialog<({ForumFolderRecord? item, bool purge})>(
       context: context,
       builder: (dialog) {
         final local = MaterialLocalizations.of(dialog);
@@ -380,19 +387,40 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                           'Zuerst den übergeordneten Ordner wiederherstellen',
                       ].join(' · '),
                     ),
-                    trailing: IconButton(
-                      tooltip: 'Wiederherstellen',
-                      icon: const Icon(Icons.restore),
-                      onPressed:
-                          !_online ||
-                              !session.canWrite ||
-                              (item.action != ForumFolderAction.trashTopic &&
-                                  folders.isFolderHidden(
-                                    item.topic,
-                                    item.parent,
-                                  ))
-                          ? null
-                          : () => Navigator.pop(dialog, item),
+                    trailing: Wrap(
+                      children: [
+                        IconButton(
+                          tooltip: 'Wiederherstellen',
+                          icon: const Icon(Icons.restore),
+                          onPressed:
+                              !_online ||
+                                  !session.canWrite ||
+                                  item.purgePhase != 0 ||
+                                  (item.action !=
+                                          ForumFolderAction.trashTopic &&
+                                      folders.isFolderHidden(
+                                        item.topic,
+                                        item.parent,
+                                      ))
+                              ? null
+                              : () => Navigator.pop(dialog, (
+                                  item: item,
+                                  purge: false,
+                                )),
+                        ),
+                        IconButton(
+                          tooltip: item.purgePhase == 1
+                              ? 'Löschung fortsetzen'
+                              : 'Endgültig löschen',
+                          icon: const Icon(Icons.delete_forever_outlined),
+                          onPressed: !_online || !session.canWrite
+                              ? null
+                              : () => Navigator.pop(dialog, (
+                                  item: item,
+                                  purge: true,
+                                )),
+                        ),
+                      ],
                     ),
                   ),
               ],
@@ -403,14 +431,119 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
               onPressed: () => Navigator.pop(dialog),
               child: const Text('Schließen'),
             ),
+            TextButton(
+              onPressed: !_online || !session.canWrite || entries.isEmpty
+                  ? null
+                  : () => Navigator.pop(dialog, (item: null, purge: true)),
+              child: const Text('Papierkorb leeren'),
+            ),
           ],
         );
       },
     );
-    if (mounted && restored != null && identical(_session, session)) {
-      await _run(() => session.restoreTrash(restored));
+    if (!mounted || selected == null || !identical(_session, session)) return;
+    if (!selected.purge) {
+      await _run(() => session.restoreTrash(selected.item!));
+      return;
     }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(
+          selected.item == null ? 'Papierkorb leeren?' : 'Endgültig löschen?',
+        ),
+        content: const Text(
+          'Die ausgewählten Dateien werden aus Telegram entfernt. Eine Wiederherstellung ist danach nicht möglich.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Endgültig löschen'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || !identical(_session, session)) return;
+    await _run(() async {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null || !identical(_session, session)) return;
+      try {
+        await ForumArchiveOperations(session, password).purge(
+          selected.item == null ? entries : [selected.item!],
+          progress: (done, total) {
+            if (mounted)
+              setState(() => _progress = 'Löschen · ${done + 1} von $total');
+          },
+        );
+      } finally {
+        if (mounted) setState(() => _progress = null);
+      }
+    });
   }
+
+  Future<void> _transferTopic(
+    ForumFolderSession session,
+    StorageTopic topic,
+    bool copy,
+  ) async {
+    final target = await showForumTransferDestination(
+      context,
+      session.folders,
+      sourceTopic: topic.ref.topicId,
+      kind: ForumTransferKind.topic,
+      copy: copy,
+    );
+    if (!mounted || target == null || !identical(_session, session)) return;
+    await _operate(
+      session,
+      copy,
+      (jobs, progress) => jobs.transfer(
+        sourceTopic: topic.ref.topicId,
+        kind: ForumTransferKind.topic,
+        sources: const [null],
+        target: target,
+        copy: copy,
+        progress: progress,
+      ),
+    );
+  }
+
+  Future<void> _operate(
+    ForumFolderSession session,
+    bool copy,
+    Future<void> Function(ForumArchiveOperations, void Function(int, int)) run,
+  ) => _run(() async {
+    final password = await showLocalVaultPassword(context);
+    if (!mounted || password == null || !identical(_session, session)) return;
+    try {
+      await run(
+        ForumArchiveOperations(
+          session,
+          password,
+          availableBytes: Platform.isIOS || Platform.isAndroid
+              ? const NativeDocumentSources().availableCacheBytes
+              : Platform.isWindows
+              ? () async =>
+                    windowsAvailableBytes(await session.vault.directory())
+              : null,
+        ),
+        (done, total) {
+          if (mounted)
+            setState(
+              () => _progress =
+                  '${copy ? "Kopieren" : "Verschieben"} · ${done + 1} von $total',
+            );
+        },
+      );
+      _refreshPending = true;
+    } finally {
+      if (mounted) setState(() => _progress = null);
+    }
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -494,7 +627,25 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
             title: const Text('Papierkorb'),
             onTap: _busy || _syncing != null ? null : () => _openTrash(session),
           ),
-          if (folders!.root case final root?)
+          for (final operation in folders!.pendingTransfers)
+            ListTile(
+              leading: const Icon(Icons.sync),
+              title: Text(
+                operation.transfer.copy
+                    ? 'Kopie fortsetzen'
+                    : 'Verschieben fortsetzen',
+              ),
+              subtitle: Text(folders.topic(operation.topic)?.name ?? 'Tresor'),
+              onTap: _busy || _syncing != null || !_online || !session.canWrite
+                  ? null
+                  : () => _operate(
+                      session,
+                      operation.transfer.copy,
+                      (jobs, progress) =>
+                          jobs.resume(operation, progress: progress),
+                    ),
+            ),
+          if (folders.root case final root?)
             if (!folders.isSystemTopic(root.ref.topicId))
               ListTile(
                 leading: const Icon(Icons.insert_drive_file_outlined),
@@ -523,6 +674,8 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                 onSelected: (action) {
                   if (action == 'edit') {
                     _edit(session, topic);
+                  } else if (action == 'copy' || action == 'move') {
+                    _transferTopic(session, topic, action == 'copy');
                   } else {
                     _run(
                       () => session.trashItems([
@@ -539,11 +692,17 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(value: 'edit', child: Text('Anpassen')),
-                  if (session.canWrite)
+                  if (session.canWrite) ...[
+                    const PopupMenuItem(value: 'copy', child: Text('Kopieren')),
+                    const PopupMenuItem(
+                      value: 'move',
+                      child: Text('Verschieben'),
+                    ),
                     const PopupMenuItem(
                       value: 'trash',
                       child: Text('In den Papierkorb'),
                     ),
+                  ],
                 ],
               ),
             ),
