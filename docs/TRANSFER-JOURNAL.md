@@ -1,0 +1,11 @@
+# Telegram-Transferjournal
+
+Neue Uploads, nachträgliche Verschlüsselungen und Archivtransfers verwenden ein verschlüsseltes, versioniertes Journal im Hauptthema des gebundenen Forums. Die Nachrichten verwenden den vorhandenen TVL-Container für `.tvlo`-Dokumente. Einträge enthalten die Transfer-ID, das Ziel, nach Möglichkeit die Telegram-Quelle und pro Fragment die bestätigte Nachricht samt Prüfsumme. Lokale Pfade, native temporäre Nachrichten-IDs, Schlüssel und Dateiinhalt werden nicht synchronisiert. Die Datei- und Ordnersicherung verwendet ihr bisheriges Format.
+
+Bei konkurrierenden Fortsetzungen entscheidet die Reihenfolge bestätigter Telegram-Nachrichten über den Sendeversuch pro Fragment. Ein bestätigter Sendeversuch wird anhand der gespeicherten Nachricht übernommen. Nach verlorener Bestätigung ist eine Fortsetzung möglich, sobald das Fragment eindeutig über seine Prüfsumme in Telegram wiedergefunden wird. Wenn Telegram das Ergebnis nicht belegen kann, bleibt der Versuch offen. Ein zweiter Versand oder eine automatische Löschung findet dann nicht statt. Ein eindeutig abgewiesener Versuch kann nach der Wartezeit erneut beansprucht werden.
+
+Unter **Gespeicherte Uploads** lassen sich offene Jobs finden und nach Auswahl derselben unveränderten Quelle fortsetzen. Eine bestätigte Bereinigung prüft jede zu löschende Nachricht anhand des Journals und lässt das Original unberührt. Bereits vor der Umstellung begonnene Uploads behalten ihren lokalen Wiederaufnahmeweg. Das Journal setzt ein beschreibbares Hauptthema ohne automatische Löschung voraus. Bei unvollständiger Historie, entfernten Journaleinträgen oder fehlender Quelle kann die Wiederaufnahme eine erneute Prüfung erfordern.
+
+## Geräteabnahme
+
+Die automatisierten Tests verwenden simulierte Telegram-Transporte und prüfen unter anderem zwei unabhängige lokale Tresorinstallationen, konkurrierende Fortsetzung, verlorene Bestätigung, fehlende Quelle, geänderte Container, Fremdschlüssel und den regulären Abschluss. Eine Live-Abnahme auf physischen iPhones und iPads, einschließlich SideStore-Signierung, geschützter Telegram-Inhalte und Cachebereinigung nach einem abrupten App-Abbruch, erfordert entsprechend eingerichtete Testgeräte und Telegram-Konten. Sie wurde in der Cloud-Umgebung nicht ausgeführt.

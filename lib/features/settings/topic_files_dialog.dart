@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -18,7 +19,9 @@ import '../../services/local_catalog.dart';
 import '../../services/provider_archive.dart';
 import '../../services/remote_manifest_index.dart';
 import '../../services/remote_manifest_updates.dart';
+import '../../services/telegram_direct_files.dart';
 import '../../services/telegram_restore.dart';
+import '../../services/telegram_restore_export_stage.dart';
 import '../../services/telegram_restore_jobs.dart';
 import '../../services/telegram_workspace.dart';
 import '../../services/windows_verified_export.dart';
@@ -104,6 +107,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   static const _cacheReserve = 16 * 1024 * 1024;
 
   final _files = <StorageDocumentRef, StorageDocument>{};
+  final _directFiles = <StorageDocumentRef, StorageDocument>{};
+  final _selectedDirect = <StorageDocumentRef>{};
+  final _checkedDirect = <StorageDocumentRef>{};
+  final _fileIssues = <StorageDocumentRef, String>{};
+  final _contentVerified = <StorageDocumentRef>{};
   int? _cursor;
   RemoteCatalogCursor? _cacheCursor;
   bool _cacheEnd = false;
@@ -431,6 +439,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   bool _hasVisibleMessage(int id) =>
       _files.containsKey((topic: widget.topic.ref, messageId: id)) ||
+      _directFiles.containsKey((topic: widget.topic.ref, messageId: id)) ||
       _indexedMessages.contains(id);
 
   void _setOnline(bool online) {
@@ -458,7 +467,47 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _rechecked.remove((topic: widget.topic.ref, messageId: id));
         }
       }
+      for (final id in update.messageIds) {
+        final ref = (topic: widget.topic.ref, messageId: id);
+        _fileIssues.remove(ref);
+        _checkedDirect.remove(ref);
+        _contentVerified.remove(ref);
+      }
     });
+    if (widget.storage is StorageDirectFiles && _online) {
+      unawaited(_updateDirectFiles(update, _changeSequence));
+    }
+  }
+
+  Future<void> _updateDirectFiles(
+    RemoteManifestInvalidation update,
+    int sequence,
+  ) async {
+    if (update.reloadRequired || update.messageIds.length > 8) return;
+    for (final id in update.messageIds) {
+      final ref = (topic: widget.topic.ref, messageId: id);
+      StorageDocument? document;
+      try {
+        final item = await widget.storage.inspectDocument(
+          ref,
+          includeNonstandardName: true,
+        );
+        if (item.ref == ref) document = item;
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.notFound &&
+            error.problem != StorageTransportProblem.invalidDocument)
+          return;
+      }
+      if (!mounted || !_online || sequence != _changeSequence) return;
+      setState(() {
+        if (document != null && TelegramDirectFiles.visible(document)) {
+          _directFiles[ref] = document;
+        } else {
+          _directFiles.remove(ref);
+          _selectedDirect.remove(ref);
+        }
+      });
+    }
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -516,24 +565,230 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   }
 
   Future<void> _page() async {
-    final page = await widget.storage.listDocuments(
-      widget.topic.ref,
-      cursor: _cursor,
-    );
+    final storage = widget.storage;
+    final page = storage is StorageDirectFiles && storage is StorageTopicHistory
+        ? await (storage as StorageTopicHistory).listTopicHistory(
+            widget.topic.ref,
+            cursor: _cursor,
+          )
+        : await storage.listDocuments(widget.topic.ref, cursor: _cursor);
     if (!mounted) return;
     setState(() {
       for (final item in page.items) {
         if (_manifestName.stringMatch(item.name) == item.name)
           _files[item.ref] = item;
+        else if (TelegramDirectFiles.visible(item))
+          _directFiles[item.ref] = item;
       }
       _finished = page.next == null || page.next == _cursor;
       _cursor = page.next;
     });
   }
 
+  Future<int> _freeBytes() async => _mobile
+      ? const NativeDocumentSources().availableCacheBytes()
+      : windowsAvailableBytes(await widget.vault!.directory());
+
+  Future<void> _directFileAction(
+    StorageDocument document, {
+    required bool export,
+  }) => _run(() async {
+    final direct = TelegramDirectFiles(
+      widget.storage,
+      availableBytes: _freeBytes,
+    );
+    await direct.use(document, (file) async {
+      if (!mounted) return;
+      setState(() => _checkedDirect.add(document.ref));
+      if (export) {
+        TvlManifest.checkName(document.name);
+        if (Platform.isWindows) {
+          final target = await getDirectoryPath(
+            confirmButtonText: 'Zielordner auswählen',
+          );
+          if (target == null || !mounted) return;
+          await exportVerifiedWindowsFile(
+            source: file,
+            destination: target,
+            name: document.name,
+          );
+        } else {
+          final stage = await TelegramRestoreExportStage.create(
+            await TelegramRestoreJobs.restoreScratchDirectory(),
+          );
+          try {
+            final copy = await file.copy(
+              '${stage.directory.path}${Platform.pathSeparator}${document.name}',
+            );
+            if (!await const NativeDocumentSources().export([copy.path]))
+              return;
+          } finally {
+            await stage.discard();
+          }
+        }
+        if (mounted) setState(() => _status = 'Datei exportiert.');
+        return;
+      }
+      final mime = document.mimeType ?? '';
+      final image =
+          document.mediaKind == StorageMediaKind.photo ||
+          const {
+            'image/jpeg',
+            'image/png',
+            'image/gif',
+            'image/webp',
+          }.contains(mime);
+      final text = mime.startsWith('text/');
+      if (!image && !text) {
+        setState(
+          () => _status = 'Für diesen Dateityp ist der Export verfügbar.',
+        );
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      final provider = image
+          ? ResizeImage(
+              MemoryImage(bytes),
+              width: 1024,
+              height: 1024,
+              policy: ResizeImagePolicy.fit,
+              allowUpscaling: false,
+            )
+          : null;
+      try {
+        await showDialog<void>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: Text(document.name),
+            scrollable: true,
+            content: provider == null
+                ? SelectableText(utf8.decode(bytes, allowMalformed: true))
+                : Image(
+                    image: provider,
+                    errorBuilder: (_, _, _) => const Text(
+                      'Diese Vorschau konnte nicht geöffnet werden.',
+                    ),
+                  ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('Schließen'),
+              ),
+            ],
+          ),
+        );
+      } finally {
+        await provider?.evict();
+      }
+    }, maximum: export ? null : 8 * 1024 * 1024);
+  });
+
+  Future<void> _encryptDirect(List<StorageDocument> originals) =>
+      _run(() => _encryptSelected(originals));
+
+  Future<void> _encryptSelected(
+    List<StorageDocument> originals, {
+    String? unlocked,
+  }) async {
+    final vault = widget.vault;
+    final catalog = widget.catalog;
+    if (vault == null || catalog == null || !_canUpload || originals.isEmpty)
+      return;
+    final password = unlocked ?? await showLocalVaultPassword(context);
+    if (password == null || !mounted) return;
+    final direct = TelegramDirectFiles(
+      widget.storage,
+      availableBytes: _freeBytes,
+    );
+    final completed = <(StorageDocument, StorageDocument)>[];
+    _markUploadStarted();
+    try {
+      for (final original in originals) {
+        final free = await _freeBytes();
+        final capacity = min(
+          TvlArchive.defaultFragmentBytes,
+          free - _cacheReserve - (original.size ?? free),
+        );
+        if (capacity < 1024) throw const ProviderSpaceException();
+        final encrypted = await direct.encrypt(
+          original: original,
+          vault: vault,
+          catalog: catalog,
+          password: password,
+          fragmentBytes: capacity,
+        );
+        if (encrypted == null) break;
+        completed.add((original, encrypted));
+        if (!mounted || _pauseRequested) return;
+      }
+    } finally {
+      if (mounted) setState(() => _uploadInProgress = false);
+    }
+    if (!mounted) return;
+    if (completed.length != originals.length) {
+      setState(
+        () => _status =
+            'Der Transfer ist unterbrochen. Wähle dieselbe Datei erneut, um ihn fortzusetzen. Die Originale bleiben erhalten.',
+      );
+      return;
+    }
+    final remove = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Originale in Telegram entfernen?'),
+        content: Text(
+          '${completed.length} verschlüsselte Dateien wurden vollständig geprüft. Sollen die ursprünglichen Telegram-Nachrichten für alle gelöscht werden?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Originale behalten'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Originale entfernen'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (remove == true) {
+      await direct.removeOriginals(
+        verified: completed,
+        vault: vault,
+        password: password,
+        confirmed: true,
+      );
+      if (mounted)
+        setState(() {
+          for (final (original, _) in completed) {
+            _directFiles.remove(original.ref);
+            _checkedDirect.remove(original.ref);
+          }
+        });
+    }
+    if (!mounted) return;
+    setState(() {
+      _selectedDirect.clear();
+      _logicalFiles.clear();
+      _indexedMessages.clear();
+      _manifestCursor = null;
+      _manifestEnd = false;
+      _files.clear();
+      _cursor = null;
+      _finished = false;
+      _status = remove == true
+          ? 'Verschlüsselte Dateien bestätigt. Originale entfernt.'
+          : 'Verschlüsselte Dateien bestätigt. Originale bleiben erhalten.';
+    });
+    await _page();
+  }
+
   Future<void> _upload({
     String? resume,
     bool loadPending = false,
+    bool chooseSource = false,
   }) => _run(() async {
     final vault = widget.vault;
     if (!_canUpload || vault == null) return;
@@ -543,8 +798,28 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       return;
     }
     final newUpload = resume == null && !loadPending;
-    final folder = _folderParent;
+    final folder = newUpload ? _folderParent : null;
     final folderSession = widget.folderSession;
+    Future<void> placeFolder(String id, String folder) async {
+      if (folderSession == null)
+        throw const TvlException(
+          TvlErrorCode.conflict,
+          'Folder metadata unavailable',
+        );
+      await folderSession.recheckWritable();
+      if (folderSession.folders.isFolderHidden(_topicId, folder)) {
+        throw const TvlException(
+          TvlErrorCode.conflict,
+          'Upload folder unavailable',
+        );
+      }
+      if (folderSession.folders.fileParent(_topicId, id) != folder) {
+        await folderSession.publish(
+          ForumFolderRecord.file(_topicId, id, folder),
+        );
+      }
+    }
+
     if (newUpload && folder != null && !_canEditFolders) {
       setState(
         () =>
@@ -552,35 +827,158 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       );
       return;
     }
-    final selected = newUpload && !_mobile ? await openFile() : null;
-    final documents = _mobile
+    final picking = newUpload || chooseSource;
+    final selected = picking && !_mobile ? await openFile() : null;
+    final documents = !picking
+        ? const <DocumentSource>[]
+        : _mobile
         ? await const NativeDocumentSources().pick(multiple: false)
-        : const <DocumentSource>[];
-    if (!mounted ||
-        (_mobile ? documents.isEmpty : newUpload && selected == null)) {
+        : [
+            if (selected != null)
+              FileDocumentSource(
+                File(selected.path),
+                selected.name,
+                await selected.length(),
+              ),
+          ];
+    if (!mounted || (picking && documents.isEmpty)) {
       await _closeDocuments(documents);
       return;
     }
     final TelegramUploadResult result;
+    String? password;
     try {
-      final password = await showLocalVaultPassword(context);
+      password = await showLocalVaultPassword(context);
       if (!mounted || password == null) return;
       final service = TelegramUploadJobs(vault, widget.storage);
       final document = documents.singleOrNull;
       if (loadPending) {
-        _markUploadStarted();
-        final pending = await service.resumePending(
+        final jobs = await service.pending(
           password: password,
           topic: widget.topic.ref,
-          document: document,
         );
-        if (pending == null) {
-          if (mounted)
-            setState(() => _status = 'Für dieses Thema wartet kein Upload.');
-          return;
+        if (!mounted) return;
+        if (jobs.isNotEmpty) {
+          final choice = await showDialog<({String id, bool cancel})>(
+            context: context,
+            builder: (dialog) => SimpleDialog(
+              title: const Text('Gespeicherte Uploads'),
+              children: [
+                for (final job in jobs)
+                  ListTile(
+                    title: Text(job.name),
+                    subtitle: Text(
+                      '${job.confirmed} von ${job.fragments} Fragmenten bestätigt',
+                    ),
+                    onTap: job.cancelled
+                        ? null
+                        : () => Navigator.pop(dialog, (
+                            id: job.id,
+                            cancel: false,
+                          )),
+                    trailing: IconButton(
+                      tooltip: job.cancelled
+                          ? 'Bereinigung wiederholen'
+                          : 'Upload abbrechen',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () =>
+                          Navigator.pop(dialog, (id: job.id, cancel: true)),
+                    ),
+                  ),
+              ],
+            ),
+          );
+          if (!mounted || choice == null) return;
+          if (choice.cancel) {
+            final confirmed = await showDialog<bool>(
+              context: context,
+              builder: (dialog) => AlertDialog(
+                title: const Text('Upload abbrechen?'),
+                content: const Text(
+                  'Nur eindeutig bestätigte Fragmente dieses Uploads werden aus Telegram entfernt. Die Quelldatei bleibt erhalten.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialog, false),
+                    child: const Text('Zurück'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(dialog, true),
+                    child: const Text('Upload abbrechen'),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed != true || !mounted) return;
+            final cancelled = await service.cancel(
+              password: password,
+              topic: widget.topic.ref,
+              fileId: choice.id,
+            );
+            if (mounted)
+              setState(() {
+                if (cancelled.status == UploadResult.cancelled &&
+                    _job == choice.id)
+                  _job = null;
+                _status = cancelled.status == UploadResult.cancelled
+                    ? 'Upload abgebrochen und bestätigte Fragmente bereinigt.'
+                    : 'Der Upload ist abgeschlossen oder enthält einen ungeklärten Sendeversuch. Es wurde nichts entfernt.';
+              });
+            return;
+          }
+          final job = jobs.firstWhere((job) => job.id == choice.id);
+          if (job.directSource case final ref?) {
+            try {
+              final original = await widget.storage.inspectDocument(
+                ref,
+                includeNonstandardName: true,
+              );
+              if (original.revision != job.sourceRevision) {
+                if (mounted)
+                  setState(
+                    () => _status =
+                        'Die ursprüngliche Telegram-Datei wurde geändert.',
+                  );
+                return;
+              }
+              if (mounted)
+                await _encryptSelected([original], unlocked: password);
+            } on StorageTransportException catch (error) {
+              if (error.problem != StorageTransportProblem.notFound &&
+                  error.problem != StorageTransportProblem.invalidDocument)
+                rethrow;
+              if (mounted)
+                setState(
+                  () => _status =
+                      'Die ursprüngliche Telegram-Datei ist nicht mehr verfügbar.',
+                );
+            }
+            return;
+          }
+          _markUploadStarted();
+          result = await service.resume(
+            password: password,
+            topic: widget.topic.ref,
+            fileId: choice.id,
+            placeFolder: placeFolder,
+          );
+          if (mounted) setState(() => _job = choice.id);
+        } else {
+          _markUploadStarted();
+          final pending = await service.resumePending(
+            password: password,
+            topic: widget.topic.ref,
+            document: document,
+            placeFolder: placeFolder,
+          );
+          if (pending == null) {
+            if (mounted)
+              setState(() => _status = 'Für dieses Thema wartet kein Upload.');
+            return;
+          }
+          result = pending;
+          if (mounted) setState(() => _job = pending.fileId);
         }
-        result = pending;
-        if (mounted) setState(() => _job = pending.fileId);
       } else if (resume != null) {
         _markUploadStarted();
         result = await service.resume(
@@ -588,6 +986,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           topic: widget.topic.ref,
           fileId: resume,
           document: document,
+          placeFolder: placeFolder,
         );
       } else {
         final free = _mobile
@@ -610,40 +1009,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         }
 
         _markUploadStarted();
-        result = document == null
-            ? await service.start(
-                password: password,
-                source: selected!.path,
-                topic: widget.topic.ref,
-                effectiveFragmentBytes: capacity,
-                onCreated: created,
-              )
-            : await service.startDocument(
-                password: password,
-                document: document,
-                topic: widget.topic.ref,
-                effectiveFragmentBytes: capacity,
-                onCreated: created,
-              );
+        result = await service.startDocument(
+          password: password,
+          document: document!,
+          topic: widget.topic.ref,
+          effectiveFragmentBytes: capacity,
+          onCreated: created,
+          folder: folder,
+          placeFolder: placeFolder,
+        );
       }
     } finally {
       if (mounted) setState(() => _uploadInProgress = false);
       await _closeDocuments(documents);
-    }
-    if (!mounted) return;
-    Object? folderError;
-    if (newUpload &&
-        folder != null &&
-        folderSession != null &&
-        result.status != UploadResult.conflict &&
-        result.status != UploadResult.busy) {
-      try {
-        await folderSession.publish(
-          ForumFolderRecord.file(_topicId, result.fileId, folder),
-        );
-      } on Object catch (error) {
-        folderError = error;
-      }
     }
     if (!mounted) return;
     if (result.status == UploadResult.done) {
@@ -663,14 +1041,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       setState(
         () => _status = switch (result.status) {
           UploadResult.done =>
-            folderError == null
-                ? 'Alle TVL-Dokumente wurden von Telegram bestätigt.'
-                : 'Upload bestätigt. Die Datei liegt im Hauptordner, da die Unterordnerzuordnung fehlgeschlagen ist.',
+            'Alle TVL-Dokumente wurden von Telegram bestätigt.',
           UploadResult.waitingRetry =>
             'Telegram verlangt eine Wartezeit. Der Upload bleibt gespeichert.',
           UploadResult.paused => 'Upload pausiert. Du kannst ihn fortsetzen.',
+          UploadResult.cancelled => 'Upload abgebrochen.',
           UploadResult.needsSource =>
-            'Die ursprüngliche Quelldatei ist nicht mehr unverändert verfügbar.',
+            'Wähle die unveränderte Quelldatei, um auf diesem Gerät fortzusetzen.',
           UploadResult.uncertain =>
             'Die Sendebestätigung fehlt. Beim Fortsetzen wird der Status abgeglichen.',
           UploadResult.conflict =>
@@ -914,6 +1291,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         deepScan: _deepScan,
         isCancelled: () => !mounted || _restoreCancelled,
       );
+    } on TvlException catch (error) {
+      final issue = switch (error.code) {
+        TvlErrorCode.missingPart => 'Mindestens ein Fragment fehlt',
+        TvlErrorCode.invalidFormat => 'Beschädigt oder unvollständig',
+        TvlErrorCode.authenticationFailed => 'Entschlüsselung fehlgeschlagen',
+        _ => null,
+      };
+      if (mounted && issue != null)
+        setState(() {
+          _fileIssues[document.ref] = issue;
+          _contentVerified.remove(document.ref);
+        });
+      rethrow;
     } on TelegramRestoreCancelled {
       if (mounted) setState(() => _status = 'Wiederherstellung abgebrochen.');
       return;
@@ -937,6 +1327,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final previous = _verified;
     setState(() {
       _verified = verified;
+      _fileIssues.remove(document.ref);
+      _contentVerified.add(document.ref);
       _status =
           '„${verified.manifest.name}“ ist verifiziert und bereit zum Export.';
     });
@@ -1236,14 +1628,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                         : 'Upload pausieren',
                   ),
                 ),
-              if (_canUpload && _job == null)
+              if (_canUpload && _job != null)
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => _upload(resume: _job, chooseSource: true),
+                  child: const Text('Quelldatei erneut wählen'),
+                ),
+              if (_canUpload)
                 TextButton(
                   onPressed: _busy ? null : () => _upload(loadPending: true),
-                  child: Text(
-                    _mobile
-                        ? 'Quelldatei für gespeicherten Upload erneut wählen'
-                        : 'Gespeicherten Upload fortsetzen',
-                  ),
+                  child: const Text('Gespeicherte Uploads'),
                 ),
               if (_canRestore && !_cacheEnd)
                 TextButton(
@@ -1317,17 +1712,24 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 for (final row in logical)
                   if (row.revisions.isEmpty)
                     ListTile(
+                      leading: const Icon(Icons.lock_outline),
                       title: const Text('Verschlüsseltes Manifest'),
                       subtitle: Text(
                         row.status == RemoteManifestStatus.missing
-                            ? 'Nachricht fehlt'
-                            : 'Manifest nicht verifiziert',
+                            ? 'Manifest fehlt'
+                            : switch (row.failure) {
+                                RemoteManifestFailure.malformed =>
+                                  'Beschädigt oder unvollständig',
+                                RemoteManifestFailure.authentication =>
+                                  'Entschlüsselung fehlgeschlagen',
+                                _ => 'Dateistatus ungeprüft',
+                              },
                       ),
                     )
                   else
                     for (final revision in row.revisions)
                       ListTile(
-                        leading: const Icon(Icons.insert_drive_file_outlined),
+                        leading: const Icon(Icons.lock_outline),
                         title: Text(revision.manifest.name),
                         subtitle: Text(
                           _recheckAll ||
@@ -1337,7 +1739,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                               ? 'Neuprüfung erforderlich'
                               : row.status == RemoteManifestStatus.conflict
                               ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
-                              : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
+                              : _fileIssues[revision.document.ref] ??
+                                    '${revision.manifest.size} Bytes · ${_contentVerified.contains(revision.document.ref) ? 'Entschlüsselbar' : 'Manifest entschlüsselt'}',
                         ),
                         selected:
                             _selecting && _selectedFiles.contains(row.objectId),
@@ -1412,11 +1815,91 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                               )
                             : null,
                       ),
+              if (_folderParent == null && _directFiles.isNotEmpty) ...[
+                if (_selectedDirect.isNotEmpty &&
+                    _canUpload &&
+                    widget.catalog != null)
+                  TextButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _encryptDirect([
+                            for (final ref in _selectedDirect)
+                              if (_directFiles[ref] case final file?) file,
+                          ]),
+                    icon: const Icon(Icons.lock_outline),
+                    label: Text(
+                      '${_selectedDirect.length} Dateien verschlüsseln',
+                    ),
+                  ),
+                for (final file in _directFiles.values)
+                  ListTile(
+                    leading: Icon(switch (file.mediaKind) {
+                      StorageMediaKind.photo => Icons.image_outlined,
+                      StorageMediaKind.video => Icons.movie_outlined,
+                      StorageMediaKind.document =>
+                        Icons.insert_drive_file_outlined,
+                    }),
+                    title: Text(file.name),
+                    subtitle: Text(
+                      [
+                        if (file.size case final size?) '$size Bytes',
+                        if (file.mimeType case final mime? when mime.isNotEmpty)
+                          mime,
+                        _checkedDirect.contains(file.ref)
+                            ? 'Unverschlüsselt'
+                            : 'Dateistatus ungeprüft',
+                      ].join(' · '),
+                    ),
+                    selected: _selectedDirect.contains(file.ref),
+                    onTap: _busy || !_online || !_canRestore
+                        ? null
+                        : () => _directFileAction(file, export: false),
+                    trailing: PopupMenuButton<String>(
+                      enabled: !_busy && _online,
+                      tooltip: 'Dateiaktionen',
+                      onSelected: (action) {
+                        switch (action) {
+                          case 'export':
+                            _directFileAction(file, export: true);
+                          case 'encrypt':
+                            _encryptDirect([file]);
+                          case 'select':
+                            setState(() {
+                              if (!_selectedDirect.remove(file.ref))
+                                _selectedDirect.add(file.ref);
+                            });
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        if (_canRestore)
+                          const PopupMenuItem(
+                            value: 'export',
+                            child: Text('Herunterladen und exportieren'),
+                          ),
+                        if (_canUpload && widget.catalog != null) ...[
+                          const PopupMenuItem(
+                            value: 'encrypt',
+                            child: Text('Nachträglich verschlüsseln'),
+                          ),
+                          PopupMenuItem(
+                            value: 'select',
+                            child: Text(
+                              _selectedDirect.contains(file.ref)
+                                  ? 'Auswahl entfernen'
+                                  : 'Auswählen',
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+              ],
               if (_logicalFiles.isEmpty &&
                   _files.isEmpty &&
+                  _directFiles.isEmpty &&
                   _finished &&
                   !_busy)
-                const Text('Keine TVL-Dateien gefunden.'),
+                const Text('Keine Dateien gefunden.'),
               if (_logicalFiles.isEmpty)
                 for (final document in documents)
                   ListTile(
@@ -1429,7 +1912,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                       localizations.formatMediumDate(document.sentAt.toLocal()),
                     ),
                   ),
-              if (_online && !_finished && _logicalFiles.isEmpty)
+              if (_online && !_finished)
                 TextButton(
                   onPressed: _busy ? null : () => _run(_page),
                   child: const Text('Weitere Dateien laden'),

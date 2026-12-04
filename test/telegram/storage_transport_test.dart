@@ -174,6 +174,62 @@ void main() {
   });
 
   test(
+    'lists directly sent documents, photos and videos without downloading',
+    () async {
+      final photo = _message(101)
+        ..['content'] = {
+          '@type': 'messagePhoto',
+          'photo': {
+            'sizes': [
+              {
+                'width': 20,
+                'height': 20,
+                'photo': {'id': 21, 'size': 110},
+              },
+              {
+                'width': 200,
+                'height': 200,
+                'photo': {'id': 22, 'size': 911},
+              },
+            ],
+          },
+        };
+      final video = _message(102)
+        ..['content'] = {
+          '@type': 'messageVideo',
+          'video': {
+            'file_name': 'Sonnenaufgang.mp4',
+            'mime_type': 'video/mp4',
+            'video': {'id': 23, 'size': 1240},
+          },
+        };
+      wire.responders['getForumTopicHistory'] = (_) => {
+        '@type': 'messages',
+        'messages': [
+          video,
+          photo,
+          _message(100, name: 'Notizen.txt', size: 15),
+        ],
+      };
+      final result = await transport.listTopicHistory(_topic);
+      expect(
+        result.items.map(
+          (document) => (document.mediaKind, document.name, document.size),
+        ),
+        [
+          (StorageMediaKind.video, 'Sonnenaufgang.mp4', 1240),
+          (StorageMediaKind.photo, 'Bild-101.jpg', 911),
+          (StorageMediaKind.document, 'Notizen.txt', 15),
+        ],
+      );
+      expect(
+        wire.calls.where((call) => call['@type'] == 'downloadFile'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
     'reuses the verified Telegram file ID without uploading local bytes',
     () async {
       const from = (scope: _scope, topicId: 11);

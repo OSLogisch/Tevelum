@@ -12,6 +12,8 @@ import 'storage_transport.dart';
 
 enum RemoteManifestStatus { authenticated, conflict, missing, unverified }
 
+enum RemoteManifestFailure { malformed, authentication, unknown }
+
 /// Authenticated metadata from one revision. Fragment presence and content
 /// are still unchecked. Persist this metadata only in an encrypted catalog.
 final class RemoteManifestRevision {
@@ -46,13 +48,15 @@ final class RemoteManifestFile {
     this.objectId,
     this.latestCandidate,
     this.revisions,
-    this._sawUnverified,
-  );
+    this._sawUnverified, [
+    this.failure,
+  ]);
 
   final String objectId;
   final StorageDocument latestCandidate;
   final List<RemoteManifestRevision> revisions;
   final bool _sawUnverified;
+  final RemoteManifestFailure? failure;
 
   StorageTopicRef get topic => latestCandidate.ref.topic;
 
@@ -91,6 +95,9 @@ final class RemoteManifestFile {
           : other.latestCandidate,
       List.unmodifiable(ordered),
       _sawUnverified || other._sawUnverified,
+      latestCandidate.ref.messageId >= other.latestCandidate.ref.messageId
+          ? failure
+          : other.failure,
     );
   }
 }
@@ -199,7 +206,15 @@ final class RemoteManifestIndex {
     if (size == null ||
         size < TvlHeader.length + 27 ||
         size > _maxStoredBytes) {
-      return RemoteManifestFile._(id, candidate, const [], true);
+      return RemoteManifestFile._(
+        id,
+        candidate,
+        const [],
+        true,
+        size == null
+            ? RemoteManifestFailure.unknown
+            : RemoteManifestFailure.malformed,
+      );
     }
     final available = await _availableBytes?.call();
     if (available != null && size > available) {
@@ -246,7 +261,18 @@ final class RemoteManifestIndex {
       );
     } on TvlException catch (error) {
       if (error.code == TvlErrorCode.ioFailure) rethrow;
-      return RemoteManifestFile._(id, candidate, const [], true);
+      return RemoteManifestFile._(
+        id,
+        candidate,
+        const [],
+        true,
+        switch (error.code) {
+          TvlErrorCode.invalidFormat => RemoteManifestFailure.malformed,
+          TvlErrorCode.authenticationFailed =>
+            RemoteManifestFailure.authentication,
+          _ => RemoteManifestFailure.unknown,
+        },
+      );
     } finally {
       await _transport.releaseDownloadedDocument(candidate.ref);
     }

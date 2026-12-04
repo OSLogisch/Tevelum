@@ -15,6 +15,7 @@ final class TdlibStorageTransport
         StorageTopicLookup,
         BoundedStorageDownloads,
         StorageTopicHistory,
+        StorageDirectFiles,
         StorageDocumentReuse {
   TdlibStorageTransport(
     this._client, {
@@ -554,13 +555,58 @@ final class TdlibStorageTransport
         message['scheduling_state'] != null) {
       return null;
     }
-    final content = _map(message['content']);
-    if (content?['@type'] != 'messageDocument') return null;
-    final document = _map(content?['document']);
-    final file = _map(document?['document']);
-    final name = _string(document?['file_name']);
-    if (!includeNonstandardName && !_validName.hasMatch(name)) return null;
     final id = _integer(message['id']);
+    final content = _map(message['content']);
+    final StorageMediaKind kind;
+    final TdlibJson? file;
+    final String name;
+    final String? mime;
+    switch (content?['@type']) {
+      case 'messageDocument':
+        final document = _map(content?['document']);
+        name = _string(document?['file_name']);
+        if (!includeNonstandardName && !_validName.hasMatch(name)) return null;
+        mime = document?['mime_type'] as String?;
+        file = _map(document?['document']);
+        kind = StorageMediaKind.document;
+      case 'messageVideo' when includeNonstandardName:
+        final video = _map(content?['video']);
+        final original = video?['file_name'];
+        name = original is String && original.isNotEmpty
+            ? original
+            : 'Video-$id.mp4';
+        mime = video?['mime_type'] as String?;
+        file = _map(video?['video']);
+        kind = StorageMediaKind.video;
+      case 'messagePhoto' when includeNonstandardName:
+        final photo = _map(content?['photo']);
+        final sizes = photo?['sizes'];
+        if (sizes is! List) return null;
+        TdlibJson? largest;
+        var area = 0;
+        for (final size in sizes) {
+          final variant = _map(size);
+          final width = variant?['width'];
+          final height = variant?['height'];
+          final candidate = _map(variant?['photo']);
+          if (width is int &&
+              height is int &&
+              width > 0 &&
+              height > 0 &&
+              candidate != null &&
+              width * height > area) {
+            largest = candidate;
+            area = width * height;
+          }
+        }
+        if (largest == null) return null;
+        name = 'Bild-$id.jpg';
+        mime = 'image/jpeg';
+        file = largest;
+        kind = StorageMediaKind.photo;
+      default:
+        return null;
+    }
     final fileId = _integer(file?['id']);
     final date = _integer(message['date']);
     final uniqueId = _map(file?['remote'])?['unique_id'];
@@ -577,6 +623,8 @@ final class TdlibStorageTransport
         name: name,
         size: size is int && size > 0 ? size : null,
         sentAt: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
+        mediaKind: kind,
+        mimeType: mime,
         revision: uniqueId is String && uniqueId.isNotEmpty && editDate is int
             ? '$editDate:$uniqueId'
             : null,
@@ -872,6 +920,9 @@ final class TdlibStorageTransport
         );
       }
       lease.fileId = candidate.fileId;
+      lease.direct =
+          !_validName.hasMatch(candidate.document.name) ||
+          candidate.document.mediaKind != StorageMediaKind.document;
       final file = await _request(
         'downloadFile',
         {
@@ -906,7 +957,21 @@ final class TdlibStorageTransport
       lease.path = actual;
       return File(actual);
     } catch (_) {
-      downloads.remove(ref);
+      try {
+        if (lease case _DownloadLease(direct: true, fileId: final int fileId)) {
+          await _request(
+            'cancelDownloadFile',
+            {'file_id': fileId, 'only_if_pending': false},
+            expects: 'ok',
+            localCleanup: true,
+          );
+          await _releaseFile(lease);
+        }
+      } on Exception {
+        // The original download failure is the actionable error.
+      } finally {
+        downloads.remove(ref);
+      }
       rethrow;
     }
   });
@@ -927,26 +992,40 @@ final class TdlibStorageTransport
         }
         lease.releasing = true;
         try {
-          _requireScope(ref.topic.scope);
-          // A message can be edited or removed after the download. Release
-          // precisely the file ID that was borrowed, without reopening it.
-          final result = await _request('getFile', {
-            'file_id': fileId,
-          }, expects: 'file');
-          if (result['id'] != fileId) _malformed();
-          final local = _map(result['local']);
-          final current = local?['path'];
-          if (local?['can_be_deleted'] == true &&
-              local?['is_downloading_completed'] == true &&
-              current is String &&
-              current.isNotEmpty &&
-              await _canonicalCachePath(current) == path) {
-            await _request('deleteFile', {'file_id': fileId}, expects: 'ok');
-          }
+          if (!lease.direct) _requireScope(ref.topic.scope);
+          await _releaseFile(lease);
         } finally {
           downloads.remove(ref);
         }
       });
+
+  Future<void> _releaseFile(_DownloadLease lease) async {
+    final fileId = lease.fileId!;
+    final result = await _request(
+      'getFile',
+      {'file_id': fileId},
+      expects: 'file',
+      localCleanup: lease.direct,
+    );
+    if (result['id'] != fileId) _malformed();
+    final local = _map(result['local']);
+    final path = local?['path'];
+    if (local?['can_be_deleted'] != true || path is! String || path.isEmpty)
+      return;
+    final current = await _canonicalCachePath(path);
+    if (current == null ||
+        (lease.path != null && current != lease.path) ||
+        (lease.path == null &&
+            _downloads.values.any((other) => other.path == current)) ||
+        (!lease.direct && local?['is_downloading_completed'] != true))
+      return;
+    await _request(
+      'deleteFile',
+      {'file_id': fileId},
+      expects: 'ok',
+      localCleanup: lease.direct,
+    );
+  }
 
   Future<String?> _canonicalCachePath(String path) async {
     final cache = downloadCache;
@@ -986,6 +1065,60 @@ final class TdlibStorageTransport
   }
 
   @override
+  Future<void> requireDirectFileAccess(StorageDocument document) =>
+      _mapped(() async {
+        await _loadGroup(document.ref.topic.scope);
+        await _checkDirectFile(document);
+        final chat = await _request('getChat', {
+          'chat_id': document.ref.topic.scope.chatId,
+        }, expects: 'chat');
+        final props = await _request('getMessageProperties', {
+          'chat_id': document.ref.topic.scope.chatId,
+          'message_id': document.ref.messageId,
+        }, expects: 'messageProperties');
+        _permit(
+          chat['has_protected_content'] == false &&
+              props['can_be_forwarded'] == true &&
+              props['has_protected_content_by_current_user'] == false &&
+              props['has_protected_content_by_other_user'] == false,
+        );
+      });
+
+  Future<void> _checkDirectFile(StorageDocument document) async {
+    final current = (await _loadDocument(
+      document.ref,
+      true,
+      exact: true,
+    )).document;
+    _permit(
+      document.revision != null &&
+          current.revision == document.revision &&
+          current.mediaKind == document.mediaKind &&
+          current.name == document.name &&
+          current.size == document.size,
+    );
+  }
+
+  @override
+  Future<void> deleteDirectFiles(
+    List<StorageDocument> documents, {
+    required bool confirmed,
+  }) => _mapped(() async {
+    _permit(confirmed && documents.isNotEmpty);
+    final topic = documents.first.ref.topic;
+    _permit(documents.every((document) => document.ref.topic == topic));
+    await _loadGroup(topic.scope);
+    for (final document in documents) {
+      await _requireDocumentDeletion(document.ref);
+      await _checkDirectFile(document);
+    }
+    await _deleteMessages(
+      topic,
+      documents.map((document) => document.ref.messageId).toSet().toList(),
+    );
+  });
+
+  @override
   Future<void> deleteDocument(
     StorageDocumentRef ref, {
     required bool confirmed,
@@ -994,12 +1127,16 @@ final class TdlibStorageTransport
     await _loadGroup(ref.topic.scope);
     await _loadDocument(ref, false);
     await _requireDocumentDeletion(ref);
+    await _deleteMessages(ref.topic, [ref.messageId]);
+  });
+
+  Future<void> _deleteMessages(StorageTopicRef topic, List<int> ids) async {
     await _request('deleteMessages', {
-      'chat_id': ref.topic.scope.chatId,
-      'message_ids': [ref.messageId],
+      'chat_id': topic.scope.chatId,
+      'message_ids': ids,
       'revoke': true,
     }, expects: 'ok');
-  });
+  }
 
   @override
   Stream<StorageChange> changes(StorageScope scope) async* {
@@ -1016,7 +1153,11 @@ final class TdlibStorageTransport
             topic?['@type'] == 'messageTopicForum' &&
             topicId is int &&
             messageId is int &&
-            _map(message?['content'])?['@type'] == 'messageDocument' &&
+            const {
+              'messageDocument',
+              'messagePhoto',
+              'messageVideo',
+            }.contains(_map(message?['content'])?['@type']) &&
             message?['sending_state'] == null) {
           yield (
             kind: StorageChangeKind.document,
@@ -1089,13 +1230,14 @@ final class TdlibStorageTransport
     TdlibJson fields, {
     required String expects,
     Duration timeout = const Duration(seconds: 30),
+    bool localCleanup = false,
   }) async {
-    _requireReady();
+    if (!localCleanup) _requireReady();
     final result = await _client.request({
       '@type': type,
       ...fields,
-    }, timeout: timeout);
-    _requireReady();
+    }, timeout: localCleanup ? const Duration(seconds: 5) : timeout);
+    if (!localCleanup) _requireReady();
     if (result['@type'] != expects) _malformed();
     return result;
   }
@@ -1233,6 +1375,7 @@ final class _DownloadLease {
   int? fileId;
   String? path;
   bool releasing = false;
+  bool direct = false;
 }
 
 final class _SendWatch {

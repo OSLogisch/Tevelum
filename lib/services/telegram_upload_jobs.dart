@@ -1,25 +1,34 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/services.dart';
+import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/platform/document_sources.dart';
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/upload_journal.dart';
+import '../adapters/telegram/tdlib_transfer_journal_store.dart';
 import '../adapters/telegram/tdlib_upload_wire.dart';
 import 'local_archive_inputs.dart';
 import 'local_vault.dart';
+import 'remote_transfer_journal.dart';
 import 'storage_transport.dart';
+import 'telegram_archive_evidence.dart';
 import 'transfer_activity.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
 
-enum _Signal { noPending, checkPause }
+enum _Signal { noPending, checkPause, transferJournal }
 
 typedef _WireRequest = (SendPort, bool, UploadPlan, UploadPart);
+typedef _Move = ({
+  List<StorageDocument> source,
+  List<StorageDocument> destination,
+});
 typedef _Progress = ({int confirmed, int total});
 
 typedef _WorkerInput = ({
@@ -35,8 +44,25 @@ typedef _WorkerInput = ({
   int fragmentBytes,
   bool resumePending,
   bool createArchive,
+  bool remoteJournal,
+  String? folder,
+  StorageDocumentRef? remoteSource,
+  bool cancel,
+  bool list,
+  bool direct,
+  String? sourceRevision,
+  _Move? move,
 });
 
+typedef PendingTelegramUpload = ({
+  String id,
+  String name,
+  int confirmed,
+  int fragments,
+  bool cancelled,
+  StorageDocumentRef? directSource,
+  String? sourceRevision,
+});
 typedef TelegramUploadResult = ({String fileId, UploadResult status});
 
 /// Runs the durable ledger and crypto off the UI isolate. The authenticated
@@ -60,12 +86,16 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
+    String? folder,
+    Future<void> Function(String id, String folder)? placeFolder,
   }) async => (await _run(
     password: password,
     topic: topic,
     source: source,
     fragmentBytes: effectiveFragmentBytes,
     onCreated: onCreated,
+    folder: folder,
+    placeFolder: placeFolder,
   ))!;
 
   Future<TelegramUploadResult> startDocument({
@@ -74,12 +104,16 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required int effectiveFragmentBytes,
     void Function(String fileId)? onCreated,
+    String? folder,
+    Future<void> Function(String id, String folder)? placeFolder,
   }) async => (await _run(
     password: password,
     topic: topic,
     document: document,
     fragmentBytes: effectiveFragmentBytes,
     onCreated: onCreated,
+    folder: folder,
+    placeFolder: placeFolder,
   ))!;
 
   Future<TelegramUploadResult> resume({
@@ -87,23 +121,51 @@ final class TelegramUploadJobs {
     required StorageTopicRef topic,
     required String fileId,
     DocumentSource? document,
+    Future<void> Function(String id, String folder)? placeFolder,
   }) async => (await _run(
     password: password,
     topic: topic,
     fileId: fileId,
     document: document,
+    placeFolder: placeFolder,
   ))!;
 
   Future<TelegramUploadResult?> resumePending({
     required String password,
     required StorageTopicRef topic,
     DocumentSource? document,
+    Future<void> Function(String id, String folder)? placeFolder,
   }) => _run(
     password: password,
     topic: topic,
     resumePending: true,
     document: document,
+    placeFolder: placeFolder,
   );
+
+  Future<List<PendingTelegramUpload>> pending({
+    required String password,
+    required StorageTopicRef topic,
+  }) async {
+    var result = <PendingTelegramUpload>[];
+    await _run(
+      password: password,
+      topic: topic,
+      onPending: (jobs) => result = jobs,
+    );
+    return result;
+  }
+
+  Future<TelegramUploadResult> cancel({
+    required String password,
+    required StorageTopicRef topic,
+    required String fileId,
+  }) async => (await _run(
+    password: password,
+    topic: topic,
+    fileId: fileId,
+    cancel: true,
+  ))!;
 
   Future<TelegramUploadResult> copyArchive({
     required String password,
@@ -112,6 +174,10 @@ final class TelegramUploadJobs {
     required ArchiveUploadSource source,
     required int fragmentBytes,
     required bool create,
+    StorageDocumentRef? sourceRef,
+    String? folder,
+    bool direct = false,
+    String? sourceRevision,
   }) async => (await _run(
     password: password,
     topic: topic,
@@ -119,6 +185,25 @@ final class TelegramUploadJobs {
     document: source,
     fragmentBytes: fragmentBytes,
     createArchive: create,
+    remoteSource: sourceRef,
+    folder: folder,
+    direct: direct,
+    sourceRevision: sourceRevision,
+  ))!;
+
+  Future<TelegramUploadResult> moveArchive({
+    required String password,
+    required StorageTopicRef topic,
+    required String id,
+    required List<StorageDocument> source,
+    required List<StorageDocument> destination,
+    String? folder,
+  }) async => (await _run(
+    password: password,
+    topic: topic,
+    fileId: id,
+    folder: folder,
+    move: (source: source, destination: destination),
   ))!;
 
   Future<TelegramUploadResult?> _run({
@@ -131,6 +216,14 @@ final class TelegramUploadJobs {
     bool resumePending = false,
     bool createArchive = false,
     void Function(String)? onCreated,
+    Future<void> Function(String id, String folder)? placeFolder,
+    String? folder,
+    StorageDocumentRef? remoteSource,
+    bool cancel = false,
+    bool direct = false,
+    String? sourceRevision,
+    _Move? move,
+    void Function(List<PendingTelegramUpload>)? onPending,
   }) async {
     if (_running)
       throw const TvlException(TvlErrorCode.conflict, 'Upload active');
@@ -146,7 +239,7 @@ final class TelegramUploadJobs {
     try {
       final directory = await _vault.directory();
       final nativeDocument =
-          document != null && document is! ArchiveUploadSource;
+          document != null && document is! FileDocumentSource;
       final rootToken = nativeDocument
           ? ServicesBinding.rootIsolateToken
           : null;
@@ -169,8 +262,20 @@ final class TelegramUploadJobs {
         fragmentBytes: fragmentBytes,
         resumePending: resumePending,
         createArchive: createArchive,
+        remoteJournal: _storage is StorageTopicHistory,
+        folder: folder,
+        remoteSource: remoteSource,
+        cancel: cancel,
+        list: onPending != null,
+        direct: direct,
+        sourceRevision: sourceRevision,
+        move: move,
       );
       final wire = TdlibUploadWire(_storage);
+      final store = TdlibTransferJournalStore(
+        _storage,
+        Directory('${directory.path}${Platform.pathSeparator}transfer-staging'),
+      );
       worker = await Isolate.spawn(
         _execute,
         input,
@@ -181,6 +286,64 @@ final class TelegramUploadJobs {
         switch (event) {
           case (_Signal.checkPause, final SendPort reply):
             reply.send(_pauseRequested);
+          case (
+            _Signal.transferJournal,
+            final SendPort reply,
+            final Object operation,
+          ):
+            try {
+              switch (operation) {
+                case final UploadPlan plan:
+                  final documents = await topicHistory(_storage, plan.target);
+                  if (documents.any(
+                    (doc) =>
+                        doc.name == plan.containerName(plan.manifestOrdinal),
+                  )) {
+                    throw archiveChanged;
+                  }
+                  reply.send(true);
+                case (final String id, final String folder):
+                  if (placeFolder == null) throw archiveChanged;
+                  await placeFolder(id, folder);
+                  reply.send(true);
+                case (
+                  final StorageTopicRef topic,
+                  final int after,
+                  final String prefix,
+                ):
+                  reply.send(
+                    await store.read(topic, after: after, namePrefix: prefix),
+                  );
+                case (
+                  final StorageTopicRef topic,
+                  final String name,
+                  final Uint8List ciphertext,
+                ):
+                  reply.send(await store.write(topic, name, ciphertext));
+                case (final UploadPlan plan, final UploadPart part):
+                  await wire.deleteConfirmedFragment(plan, part);
+                  reply.send(true);
+                case (
+                  final StorageDocument document,
+                  final StorageTopicRef topic,
+                ):
+                  final reuse = _storage as StorageDocumentReuse;
+                  final receipt = await reuse.reuseDocument(document, topic);
+                  reply.send(await receipt.confirmed);
+                default:
+                  throw StateError('Invalid transfer journal request');
+              }
+            } on Exception catch (error) {
+              reply.send(error);
+            } on Object {
+              reply.send(
+                const StorageTransportException(
+                  StorageTransportProblem.outcomeUnknown,
+                ),
+              );
+            }
+          case final List<PendingTelegramUpload> jobs:
+            onPending?.call(jobs);
           case final DateTime deadline:
             retryAt = deadline;
           case final _Progress progress:
@@ -220,6 +383,7 @@ final class TelegramUploadJobs {
           case final TelegramUploadResult result:
             final phase = switch (result.status) {
               UploadResult.done => TransferPhase.done,
+              UploadResult.cancelled => TransferPhase.cancelled,
               UploadResult.paused => TransferPhase.paused,
               UploadResult.needsSource => TransferPhase.needsSource,
               UploadResult.conflict => TransferPhase.failed,
@@ -320,19 +484,110 @@ final class TelegramUploadJobs {
         try {
           final scratch = Directory('${directory.path}${separator}scratch');
           await scratch.create();
+          final codec = TvlCodec(sodium, library, compression: ZstdCodec(zstd));
           final staging = TvlUploadStaging(
             sodium,
-            TvlCodec(sodium, library, compression: ZstdCodec(zstd)),
+            codec,
             master,
             scratch,
             documentSource: input.document,
           );
           try {
+            final store = _WorkerTransferStore(input.events);
+            final remote = input.remoteJournal
+                ? RemoteTransferJournal(
+                    input.topic,
+                    store,
+                    codec,
+                    sodium,
+                    master,
+                  )
+                : null;
+            await remote?.refresh();
+            if (input.move != null) {
+              if (remote == null)
+                throw const StorageTransportException(
+                  StorageTransportProblem.unavailable,
+                );
+              return (
+                fileId: input.fileId!,
+                status: await _move(input, remote, store, sodium),
+              );
+            }
+            if (input.list) {
+              input.events.send(<PendingTelegramUpload>[
+                for (final job
+                    in remote?.jobs.values ?? const <RemoteTransferJob>[])
+                  if ((!job.archive || job.directSource != null) &&
+                      !job.done &&
+                      !job.cleaned)
+                    (
+                      id: job.plan.fileId,
+                      name: job.name,
+                      confirmed: job.confirmed.length,
+                      fragments: job.plan.fragmentCount,
+                      cancelled: job.cancelled,
+                      directSource: job.directSource,
+                      sourceRevision: job.sourceRevision,
+                    ),
+              ]);
+              return null;
+            }
             var id = input.fileId;
             if (input.resumePending) {
-              id = journal.pendingForTopic(input.topic);
+              id =
+                  remote?.jobs.values
+                      .where(
+                        (job) => !job.archive && !job.cancelled && !job.done,
+                      )
+                      .firstOrNull
+                      ?.plan
+                      .fileId ??
+                  journal.pendingForTopic(
+                    input.topic,
+                    legacyOnly: remote != null,
+                  );
               if (id == null) return null;
               input.events.send(id);
+            }
+            var remoteJob = remote?.jobs[id];
+            if (input.cancel) {
+              if (remoteJob == null || !await remote!.cancel(id!)) {
+                return (fileId: id!, status: UploadResult.conflict);
+              }
+              if (!remoteJob.cleaned) {
+                if (remoteJob.confirmed.isNotEmpty)
+                  await store.checkNoManifest(remoteJob.plan);
+                for (final part in remoteJob.confirmed) {
+                  await store.delete(remoteJob.plan, part);
+                }
+                await remote.finishCleanup(id);
+              }
+              return (fileId: id, status: UploadResult.cancelled);
+            }
+            if (remoteJob != null) {
+              if (remoteJob.cancelled)
+                return (fileId: id!, status: UploadResult.conflict);
+              final active = remoteJob.active;
+              if (active != null) {
+                final local = journal.readPart(id!, active.part.ordinal);
+                final deadline = local?.retryAt;
+                if (deadline != null &&
+                    local?.artifact.containerHash ==
+                        active.part.artifact.containerHash) {
+                  if (deadline.isAfter(DateTime.now())) {
+                    input.events.send(deadline);
+                    return (fileId: id, status: UploadResult.waitingRetry);
+                  }
+                  await remote!.reject(id, active.message, deadline);
+                }
+              }
+              journal.syncRemote(remoteJob);
+              final retryAt = remoteJob.retryAt;
+              if (retryAt != null && retryAt.isAfter(DateTime.now())) {
+                input.events.send(retryAt);
+                return (fileId: id!, status: UploadResult.waitingRetry);
+              }
             }
             var needsPlan = id == null;
             if (id != null && input.document is ArchiveUploadSource) {
@@ -359,22 +614,46 @@ final class TelegramUploadJobs {
                 archiveId: id,
                 target: input.topic,
                 effectiveFragmentBytes: input.fragmentBytes,
+                remoteJournal: remote != null,
               );
+              if (remote != null) {
+                remoteJob = await remote.start(
+                  plan,
+                  staging.sourceName(plan),
+                  archive: input.document is ArchiveUploadSource,
+                  folder: input.folder,
+                  source: input.remoteSource,
+                  direct: input.direct,
+                  sourceRevision: input.sourceRevision,
+                );
+              }
               journal.create(plan);
               id = plan.fileId;
               input.events.send(id);
             }
             id = id!;
-            if (journal.checkpoint(id).plan.target != input.topic) {
+            final plan = journal.checkpoint(id).plan;
+            if ((plan.remoteJournal && remoteJob == null) ||
+                plan.target != input.topic) {
               throw const TvlException(
                 TvlErrorCode.conflict,
                 'Upload topic changed',
               );
             }
+            if (remoteJob case RemoteTransferJob(
+              archive: false,
+              done: false,
+              folder: final folder?,
+            )) {
+              await store.placeFolder(id, folder);
+            }
+            final wire = _WorkerWire(input.events);
             final coordinator = UploadCoordinator(
               journal,
               staging,
-              _WorkerWire(input.events),
+              remote != null && remoteJob != null
+                  ? _JournaledUploadWire(wire, remote, remoteJob, journal)
+                  : wire,
             );
             final status = await coordinator.resume(
               id,
@@ -404,7 +683,7 @@ final class TelegramUploadJobs {
             return (fileId: id, status: status);
           } finally {
             await staging.close();
-            if (input.document case final ArchiveUploadSource source)
+            if (input.document case final FileDocumentSource source)
               await source.close();
           }
         } finally {
@@ -416,6 +695,111 @@ final class TelegramUploadJobs {
     } finally {
       master.dispose();
     }
+  }
+
+  static Future<UploadResult> _move(
+    _WorkerInput input,
+    RemoteTransferJournal journal,
+    _WorkerTransferStore store,
+    Sodium sodium,
+  ) async {
+    final move = input.move!;
+    final id = input.fileId!;
+    final source = move.source;
+    final documents = source.map(
+      (doc) => [doc.ref.messageId, doc.name, doc.size, doc.revision],
+    );
+    String fingerprint(Object value) => LocalArchiveInputs.hex(
+      sodium.crypto.genericHash(
+        message: utf8.encode(jsonEncode(value)),
+        outLen: 32,
+      ),
+    );
+    final plan = UploadPlan(
+      fileId: id,
+      sourceRef: 'document:archive:${source.last.name}',
+      sourceFingerprint: fingerprint(documents.toList()),
+      target: input.topic,
+      fragmentCount: source.length - 1,
+      sourceBytes: 0,
+      modifiedEpochMs: 0,
+      fragmentBytes: TvlArchive.defaultFragmentBytes,
+      compressionMode: TvlCompressionMode.off,
+    );
+    final job = await journal.start(
+      plan,
+      source.last.name,
+      archive: true,
+      move: true,
+      folder: input.folder,
+      source: source.last.ref,
+    );
+    final history = move.destination.toList();
+    for (final (index, doc) in source.indexed) {
+      final ordinal = index + 1;
+      final matches = history
+          .where((candidate) => candidate.name == doc.name)
+          .toList();
+      if (matches.length > 1 ||
+          matches.isNotEmpty && !sameRemoteDocument(doc, matches.single))
+        return UploadResult.conflict;
+      if (ordinal < job.nextOrdinal) {
+        if (matches.singleOrNull?.ref.messageId !=
+            job.confirmed[index].confirmedMessageId)
+          return UploadResult.conflict;
+        continue;
+      }
+      if (job.retryAt?.isAfter(DateTime.now()) == true) {
+        input.events.send(job.retryAt);
+        return UploadResult.waitingRetry;
+      }
+      final hash = fingerprint([
+        doc.ref.messageId,
+        doc.name,
+        doc.size,
+        doc.revision,
+      ]);
+      final active = job.active;
+      if (active != null) {
+        if (active.part.ordinal != ordinal ||
+            active.part.artifact.containerHash != hash)
+          return UploadResult.conflict;
+        if (matches.isEmpty) return UploadResult.uncertain;
+        await journal.confirm(id, active.message, matches.single.ref.messageId);
+        continue;
+      }
+      final part = UploadPart(ordinal, (
+        path: remoteArtifactPath,
+        storedBytes: doc.size!,
+        containerHash: hash,
+        plaintextBytes: 0,
+        plaintextHash: hash,
+        compression: TvlCompression.raw,
+      ));
+      final claim = await journal.claim(id, part);
+      if (claim == null) return UploadResult.uncertain;
+      final StorageDocument confirmed;
+      try {
+        confirmed = matches.singleOrNull ?? await store.reuse(doc, input.topic);
+      } on StorageTransportException catch (error) {
+        final delay = error.retryAfter;
+        if (error.rejectedBeforeAcceptance &&
+            delay != null &&
+            delay > Duration.zero) {
+          final deadline = DateTime.now().add(delay);
+          await journal.reject(id, claim, deadline);
+          input.events.send(deadline);
+          return UploadResult.waitingRetry;
+        }
+        rethrow;
+      }
+      if (confirmed.ref.topic != input.topic ||
+          !sameRemoteDocument(doc, confirmed))
+        return UploadResult.conflict;
+      await journal.confirm(id, claim, confirmed.ref.messageId);
+      history.add(confirmed);
+    }
+    return UploadResult.done;
   }
 
   static Future<bool> _shouldPause(SendPort events) async {
@@ -459,6 +843,109 @@ final class TelegramUploadJobs {
     } finally {
       await stage.delete(recursive: true);
     }
+  }
+}
+
+final class _WorkerTransferStore implements TransferJournalStore {
+  const _WorkerTransferStore(this._events);
+
+  final SendPort _events;
+
+  @override
+  Future<List<TransferJournalEntry>> read(
+    StorageTopicRef topic, {
+    required int after,
+    required String namePrefix,
+  }) => _request((topic, after, namePrefix));
+
+  @override
+  Future<int> write(StorageTopicRef topic, String name, Uint8List ciphertext) =>
+      _request((topic, name, ciphertext));
+
+  Future<StorageDocument> reuse(
+    StorageDocument source,
+    StorageTopicRef target,
+  ) => _request((source, target));
+
+  Future<bool> checkNoManifest(UploadPlan plan) => _request(plan);
+
+  Future<bool> placeFolder(String id, String folder) => _request((id, folder));
+
+  Future<bool> delete(UploadPlan plan, UploadPart part) =>
+      _request((plan, part));
+
+  Future<T> _request<T>(Object operation) async {
+    final reply = ReceivePort();
+    try {
+      _events.send((_Signal.transferJournal, reply.sendPort, operation));
+      final response = await reply.first;
+      if (response is Exception) throw response;
+      return response as T;
+    } finally {
+      reply.close();
+    }
+  }
+}
+
+/// A slot's first ordered claim is its only dispatch ticket. Other devices
+/// can observe an accepted upload by exact hash. They never resend an intent
+/// whose outcome Telegram cannot establish.
+final class _JournaledUploadWire implements UploadWire {
+  const _JournaledUploadWire(this._wire, this._journal, this._job, this._local);
+
+  final UploadWire _wire;
+  final RemoteTransferJournal _journal;
+  final RemoteTransferJob _job;
+  final UploadJournal _local;
+
+  @override
+  Future<UploadEvidence> send(UploadPlan plan, UploadPart part) async {
+    final claim = await _journal.claim(plan.fileId, part);
+    if (claim == null) return const UploadUnknown();
+    final evidence = await _wire.send(plan, part);
+    if (evidence case UploadDispatchRateLimited(:final delay)) {
+      final retryAt = DateTime.now()
+          .add(delay)
+          .add(const Duration(milliseconds: 1));
+      try {
+        await _journal.reject(plan.fileId, claim, retryAt);
+      } on Exception {
+        _local.deferRejectedDispatch(plan.fileId, part.ordinal, retryAt);
+        rethrow;
+      }
+    }
+    return _record(plan, part, claim, evidence);
+  }
+
+  @override
+  Future<UploadEvidence> reconcile(UploadPlan plan, UploadPart part) async {
+    final active = _job.active;
+    if (active == null ||
+        active.part.ordinal != part.ordinal ||
+        active.part.artifact.containerHash != part.artifact.containerHash) {
+      return const UploadUnknown();
+    }
+    return _record(
+      plan,
+      part,
+      active.message,
+      await _wire.reconcile(plan, part),
+    );
+  }
+
+  Future<UploadEvidence> _record(
+    UploadPlan plan,
+    UploadPart part,
+    int claim,
+    UploadEvidence evidence,
+  ) async {
+    if (evidence case UploadConfirmed(:final ref, :final containerHash)
+        when ref.topic == plan.target &&
+            ref.messageId > 0 &&
+            containerHash == part.artifact.containerHash) {
+      await _journal.confirm(plan.fileId, claim, ref.messageId);
+    }
+    return evidence;
   }
 }
 

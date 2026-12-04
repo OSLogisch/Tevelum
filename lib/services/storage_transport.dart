@@ -62,6 +62,8 @@ final class StorageTopic {
   final bool isOwned;
 }
 
+enum StorageMediaKind { document, photo, video }
+
 final class StorageDocument {
   const StorageDocument({
     required this.ref,
@@ -69,6 +71,8 @@ final class StorageDocument {
     required this.size,
     required this.sentAt,
     this.revision,
+    this.mediaKind = StorageMediaKind.document,
+    this.mimeType,
   });
 
   final StorageDocumentRef ref;
@@ -77,6 +81,8 @@ final class StorageDocument {
   final String name;
   final int? size;
   final DateTime sentAt;
+  final StorageMediaKind mediaKind;
+  final String? mimeType;
 
   /// Transport revision hint, used only after authenticating the document.
   final String? revision;
@@ -214,6 +220,15 @@ abstract interface class StorageTopicHistory {
   });
   Future<void> deleteEmptyTopic(StorageTopicRef topic);
   Future<void> requireDocumentDeletionAllowed(StorageDocument document);
+}
+
+/// Authorizes direct Telegram media access and exact, confirmed removal.
+abstract interface class StorageDirectFiles {
+  Future<void> requireDirectFileAccess(StorageDocument document);
+  Future<void> deleteDirectFiles(
+    List<StorageDocument> documents, {
+    required bool confirmed,
+  });
 }
 
 /// Reuses Telegram's server-side document without an upload.

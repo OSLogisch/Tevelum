@@ -275,6 +275,7 @@ final class ForumArchiveOperations {
           to.ref,
           destinationHistory,
           copiedId,
+          parent,
         );
         await _placeFile(target.topic, copiedId, parent);
       } else {
@@ -386,6 +387,7 @@ final class ForumArchiveOperations {
     StorageTopicRef target,
     List<StorageDocument> destinationHistory,
     String id,
+    String? parent,
   ) async {
     final existing = destinationHistory
         .where((doc) => doc.name == '$id.tvlm')
@@ -443,8 +445,13 @@ final class ForumArchiveOperations {
               verified.files.single,
               name,
               verified.manifest.size,
+              mime: verified.manifest.mime,
+              created: verified.manifest.created,
+              modified: verified.manifest.modified,
             ),
             fragmentBytes: capacity,
+            sourceRef: manifest.ref,
+            folder: parent,
             create: !destinationHistory.any(
               (doc) => doc.name.startsWith('${id}_'),
             ),
@@ -497,7 +504,6 @@ final class ForumArchiveOperations {
     }
     final storage = _storage;
     if (storage is! StorageDocumentReuse) throw archiveChanged;
-    final reused = storage as StorageDocumentReuse;
     final existing = destinationHistory
         .where((doc) => doc.name == manifest.name)
         .toList();
@@ -509,22 +515,24 @@ final class ForumArchiveOperations {
       allowMissing: existing.isNotEmpty,
     );
     if (existing.isEmpty) {
-      for (final document in [...source.fragments, source.manifest]) {
-        final matches = destinationHistory
-            .where((other) => other.name == document.name)
-            .toList();
-        if (matches.isNotEmpty) {
-          if (matches.length != 1 ||
-              !sameRemoteDocument(document, matches.single))
-            throw archiveChanged;
-          continue;
-        }
-        final receipt = await reused.reuseDocument(document, target);
-        final confirmed = await receipt.confirmed;
-        if (confirmed.ref.topic != target ||
-            !sameRemoteDocument(document, confirmed))
-          throw archiveChanged;
-        destinationHistory.add(confirmed);
+      final moveId = await session.catalog.deriveTransferId(
+        id,
+        'move/${manifest.ref.topic.topicId}/${manifest.ref.messageId}/${target.topicId}',
+      );
+      final move = await TelegramUploadJobs(session.vault, storage).moveArchive(
+        password: password,
+        topic: target,
+        id: moveId,
+        folder: parent,
+        source: [...source.fragments, source.manifest],
+        destination: destinationHistory,
+      );
+      if (move.status != UploadResult.done) {
+        throw StorageTransportException(
+          move.status == UploadResult.waitingRetry
+              ? StorageTransportProblem.rateLimited
+              : StorageTransportProblem.outcomeUnknown,
+        );
       }
     }
     final currentHistory = await topicHistory(_storage, target);

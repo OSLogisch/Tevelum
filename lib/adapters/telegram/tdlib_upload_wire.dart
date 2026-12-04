@@ -117,6 +117,49 @@ final class TdlibUploadWire implements UploadWire {
     }
   }
 
+  /// Cancelled transfers may remove only a confirmed, exact fragment, never
+  /// a manifest or anything found solely by name.
+  Future<void> deleteConfirmedFragment(UploadPlan plan, UploadPart part) async {
+    final id = part.confirmedMessageId;
+    final storage = _transport;
+    const conflict = StorageTransportException(
+      StorageTransportProblem.invalidDocument,
+    );
+    if (id == null ||
+        part.ordinal < 1 ||
+        part.ordinal > plan.fragmentCount ||
+        storage is! StorageTopicHistory) {
+      throw conflict;
+    }
+    final ref = (topic: plan.target, messageId: id);
+    try {
+      final document = await storage.inspectDocument(ref);
+      if (document.ref != ref ||
+          await _verifyRemote(
+                plan,
+                part,
+                plan.containerName(part.ordinal),
+                document,
+              )
+              is! UploadConfirmed) {
+        throw conflict;
+      }
+      final current = await storage.inspectDocument(ref);
+      if (document.revision == null ||
+          current.revision != document.revision ||
+          current.name != document.name ||
+          current.size != document.size) {
+        throw conflict;
+      }
+      await (storage as StorageTopicHistory).requireDocumentDeletionAllowed(
+        current,
+      );
+      await storage.deleteDocument(ref, confirmed: true);
+    } on StorageTransportException catch (error) {
+      if (error.problem != StorageTransportProblem.notFound) rethrow;
+    }
+  }
+
   Future<UploadEvidence> _scanHistory(
     UploadPlan plan,
     UploadPart part,

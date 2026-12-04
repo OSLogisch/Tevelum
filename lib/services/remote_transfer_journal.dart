@@ -1,0 +1,431 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:sodium/sodium.dart';
+import 'package:tvl_core/tvl_core.dart';
+
+import 'forum_folders.dart' show forumRootTopicId;
+import 'local_archive_inputs.dart';
+import 'storage_transport.dart';
+import 'upload_coordinator.dart';
+
+/// A versioned transfer-specific payload in the existing TVL backup envelope.
+/// Its reserved .tvlo names are never file or fragment names. Only the target
+/// topic and an opaque envelope ID are public. Paths and device-local send IDs
+/// never cross the wire.
+final class RemoteTransferJournal {
+  RemoteTransferJournal(
+    this.topic,
+    this._store,
+    this._codec,
+    this._sodium,
+    this._key,
+  );
+
+  final StorageTopicRef topic;
+  final TransferJournalStore _store;
+  final TvlCodec _codec;
+  final Sodium _sodium;
+  final SecureKey _key;
+  final jobs = <String, RemoteTransferJob>{};
+  int _cursor = 0;
+  StorageTopicRef get _metadata =>
+      (scope: topic.scope, topicId: forumRootTopicId);
+  late final Uint8List _prefix = Uint8List.fromList([
+    0x74,
+    0x78,
+    0x6a,
+    0x31,
+    ..._sodium.crypto
+        .genericHash(
+          message: utf8.encode(
+            '$_domain:${topic.scope.chatId}:${topic.topicId}',
+          ),
+          key: _key,
+          outLen: 32,
+        )
+        .take(4),
+  ]);
+  late final _namePrefix = LocalArchiveInputs.hex(_prefix);
+
+  static const maxBytes = 4096;
+  static final namePattern = RegExp(r'^74786a31[0-9a-f]{24}\.tvlo$');
+  static final _idPattern = RegExp(r'^[0-9a-f]{32}$');
+  static final _hashPattern = RegExp(r'^[0-9a-f]{64}$');
+  static const _domain = 'tevelum-transfer-v1';
+  static const _unavailable = StorageTransportException(
+    StorageTransportProblem.outcomeUnknown,
+  );
+
+  Future<void> refresh({int? expect}) async {
+    final entries = await _store.read(
+      _metadata,
+      after: _cursor,
+      namePrefix: _namePrefix,
+    );
+    if (expect != null &&
+        !entries.any((entry) => entry.document.ref.messageId == expect)) {
+      throw _unavailable;
+    }
+    for (final entry in entries) {
+      final id = entry.document.ref.messageId;
+      if (id <= _cursor || entry.document.ref.topic != _metadata)
+        throw _unavailable;
+      _apply(id, await _open(entry));
+      _cursor = id;
+    }
+  }
+
+  Future<RemoteTransferJob> start(
+    UploadPlan plan,
+    String name, {
+    required bool archive,
+    bool move = false,
+    bool direct = false,
+    String? folder,
+    StorageDocumentRef? source,
+    String? sourceRevision,
+  }) async {
+    TvlManifest.checkName(name);
+    final payload = [
+      name,
+      plan.sourceFingerprint,
+      plan.fragmentCount,
+      plan.sourceBytes,
+      plan.fragmentBytes,
+      plan.compressionMode.name,
+      archive,
+      folder,
+      source?.topic.topicId,
+      source?.messageId,
+      move,
+      direct,
+      sourceRevision,
+    ];
+    final current = jobs[plan.fileId];
+    if (current == null) await _publish(plan.fileId, 'start', payload);
+    final job = jobs[plan.fileId];
+    if (job == null || jsonEncode(job._identity) != jsonEncode(payload))
+      throw _unavailable;
+    return job;
+  }
+
+  Future<int?> claim(String id, UploadPart part, {DateTime? now}) async {
+    final job = jobs[id]!;
+    if (job.cancelled ||
+        job.nextOrdinal != part.ordinal ||
+        job.active != null ||
+        (job.retryAt?.isAfter(now ?? DateTime.now()) ?? false))
+      return null;
+    final artifact = part.artifact;
+    final message = await _publish(id, 'claim', [
+      part.ordinal,
+      artifact.storedBytes,
+      artifact.containerHash,
+      artifact.plaintextBytes,
+      artifact.plaintextHash,
+      artifact.compression.name,
+    ]);
+    return job.active?.message == message ? message : null;
+  }
+
+  Future<void> confirm(String id, int claim, int message) async {
+    final job = jobs[id]!;
+    final ordinal = job.active?.part.ordinal;
+    if (ordinal == null || job.active?.message != claim) throw _unavailable;
+    await _publish(id, 'confirm', [claim, message]);
+    if (job.confirmed.length < ordinal ||
+        job.confirmed[ordinal - 1].confirmedMessageId != message)
+      throw _unavailable;
+  }
+
+  Future<void> reject(String id, int claim, DateTime retryAt) async {
+    await _publish(id, 'reject', [claim, retryAt.millisecondsSinceEpoch]);
+  }
+
+  Future<bool> cancel(String id) async {
+    final job = jobs[id];
+    if (job == null || job.done || job.active != null) return false;
+    if (job.cancelled) return true;
+    await _publish(id, 'cancel', const []);
+    return jobs[id]?.cancelled == true;
+  }
+
+  Future<void> finishCleanup(String id) async {
+    await _publish(id, 'cleaned', const []);
+  }
+
+  Future<int> _publish(String id, String action, List<Object?> payload) async {
+    final object = _sodium.randombytes.buf(16)..setAll(0, _prefix);
+    final name = '${LocalArchiveInputs.hex(object)}.tvlo';
+    final clear = utf8.encode(
+      jsonEncode([
+        _domain,
+        topic.scope.chatId,
+        topic.topicId,
+        id,
+        action,
+        payload,
+      ]),
+    );
+    final bytes = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in _codec.encode(
+        Stream.value(clear),
+        masterKey: _key,
+        kind: TvlKind.backup,
+        objectId: object,
+        plaintextLimit: maxBytes,
+      )) {
+        bytes.add(chunk);
+      }
+    } finally {
+      clear.fillRange(0, clear.length, 0);
+    }
+    final confirmed = await _store.write(_metadata, name, bytes.takeBytes());
+    await refresh(expect: confirmed);
+    return confirmed;
+  }
+
+  Future<List<Object?>> _open(TransferJournalEntry entry) async {
+    final clear = BytesBuilder();
+    try {
+      await for (final chunk in _codec.decode(
+        Stream.value(entry.bytes),
+        masterKey: _key,
+        expectedKind: TvlKind.backup,
+        plaintextLimit: maxBytes,
+        onAuthenticatedHeader: (header) {
+          if ('${LocalArchiveInputs.hex(header.objectId)}.tvlo' !=
+              entry.document.name) {
+            throw const FormatException('Transfer journal identity');
+          }
+        },
+      )) {
+        clear.add(chunk);
+      }
+      final bytes = clear.takeBytes();
+      try {
+        final body = jsonDecode(utf8.decode(bytes));
+        if (body
+            case [
+              _domain,
+              int chat,
+              int target,
+              String id,
+              String action,
+              List<Object?> payload,
+            ]
+            when chat == topic.scope.chatId &&
+                target == topic.topicId &&
+                _idPattern.stringMatch(id) == id) {
+          return [id, action, payload];
+        }
+        throw const FormatException('Invalid transfer journal payload');
+      } finally {
+        bytes.fillRange(0, bytes.length, 0);
+      }
+    } on TvlException catch (error) {
+      if (error.code == TvlErrorCode.ioFailure) rethrow;
+      throw _unavailable;
+    } on FormatException {
+      // The keyed name prefix selects this vault and destination. A damaged
+      // entry in that range could be a dispatch claim, so stop reconciliation.
+      throw _unavailable;
+    } finally {
+      final partial = clear.takeBytes();
+      partial.fillRange(0, partial.length, 0);
+    }
+  }
+
+  void _apply(int message, List<Object?> body) {
+    final id = body[0] as String;
+    final action = body[1] as String;
+    final payload = body[2] as List<Object?>;
+    if (action == 'start') {
+      if (payload
+          case [
+            String name,
+            String fingerprint,
+            int count,
+            int size,
+            int capacity,
+            String mode,
+            bool archive,
+            String? folder,
+            int? sourceTopic,
+            int? sourceMessage,
+            bool move,
+            bool direct,
+            String? sourceRevision,
+          ]
+          when _hashPattern.stringMatch(fingerprint) == fingerprint &&
+              count > 0 &&
+              count <= TvlHeader.maxFragments &&
+              size >= 0 &&
+              capacity > TvlHeader.length + 26 &&
+              capacity <= TvlHeader.maxFragmentBytes &&
+              (folder == null || _idPattern.stringMatch(folder) == folder) &&
+              (!direct ||
+                  sourceTopic != null &&
+                      sourceMessage != null &&
+                      sourceRevision != null) &&
+              (sourceTopic == null
+                  ? sourceMessage == null
+                  : sourceTopic > 0 &&
+                        sourceMessage != null &&
+                        sourceMessage > 0)) {
+        final compression = TvlCompressionMode.values
+            .where((value) => value.name == mode)
+            .firstOrNull;
+        if (compression == null) return;
+        final bytes = TvlArchive.fragmentCapacity(capacity);
+        if (!move && count != (size == 0 ? 1 : (size - 1) ~/ bytes + 1)) return;
+        try {
+          TvlManifest.checkName(name);
+        } on TvlException {
+          return;
+        }
+        jobs.putIfAbsent(
+          id,
+          () => RemoteTransferJob._(
+            UploadPlan(
+              fileId: id,
+              sourceRef: archive ? 'document:archive:$name' : 'document:$name',
+              sourceFingerprint: fingerprint,
+              target: topic,
+              fragmentCount: count,
+              sourceBytes: size,
+              modifiedEpochMs: 0,
+              fragmentBytes: capacity,
+              compressionMode: compression,
+              remoteJournal: true,
+            ),
+            archive,
+            folder,
+            direct
+                ? (
+                    topic: (scope: topic.scope, topicId: sourceTopic!),
+                    messageId: sourceMessage!,
+                  )
+                : null,
+            sourceRevision,
+            payload,
+          ),
+        );
+      }
+      return;
+    }
+    final job = jobs[id];
+    if (job == null || job.done) return;
+    if (job.cancelled) {
+      if (action == 'cleaned' && payload.isEmpty) job.cleaned = true;
+      return;
+    }
+    final active = job.active;
+    switch (action) {
+      case 'claim':
+        if (active != null) return;
+        if (payload
+            case [
+              int ordinal,
+              int stored,
+              String hash,
+              int plain,
+              String plainHash,
+              String compression,
+            ]
+            when ordinal == job.nextOrdinal &&
+                stored >= TvlHeader.length + 26 &&
+                stored <= TvlHeader.maxFragmentBytes &&
+                plain >= 0 &&
+                _hashPattern.stringMatch(hash) == hash &&
+                _hashPattern.stringMatch(plainHash) == plainHash) {
+          final codec = TvlCompression.values
+              .where((value) => value.name == compression)
+              .firstOrNull;
+          if (codec == null) return;
+          job.active = (
+            message: message,
+            part: UploadPart(ordinal, (
+              path: remoteArtifactPath,
+              storedBytes: stored,
+              containerHash: hash,
+              plaintextBytes: plain,
+              plaintextHash: plainHash,
+              compression: codec,
+            )),
+          );
+          job.retryAt = null;
+        }
+      case 'confirm':
+        if (payload case [
+          int claim,
+          int document,
+        ] when active != null && claim == active.message && document > 0) {
+          job.confirmed.add(
+            UploadPart(
+              active.part.ordinal,
+              active.part.artifact,
+              confirmedMessageId: document,
+            ),
+          );
+          job.active = null;
+        }
+      case 'reject':
+        if (payload case [int claim, int deadline]
+            when active != null &&
+                claim == active.message &&
+                deadline > 0 &&
+                deadline <= 8640000000000000) {
+          job.active = null;
+          job.retryAt = DateTime.fromMillisecondsSinceEpoch(
+            deadline,
+            isUtc: true,
+          );
+        }
+      case 'cancel':
+        if (payload.isEmpty && active == null) job.cancelled = true;
+    }
+  }
+}
+
+const remoteArtifactPath = 'remote:verified-transfer';
+
+final class RemoteTransferJob {
+  RemoteTransferJob._(
+    this.plan,
+    this.archive,
+    this.folder,
+    this.directSource,
+    this.sourceRevision,
+    this._identity,
+  );
+  final UploadPlan plan;
+  final bool archive;
+  final String? folder;
+  final StorageDocumentRef? directSource;
+  final String? sourceRevision;
+  final List<Object?> _identity;
+  final confirmed = <UploadPart>[];
+  ({int message, UploadPart part})? active;
+  DateTime? retryAt;
+  bool cancelled = false;
+  bool cleaned = false;
+  String get name => _identity[0] as String;
+  int get nextOrdinal => confirmed.length + 1;
+  bool get done => nextOrdinal > plan.manifestOrdinal;
+}
+
+typedef TransferJournalEntry = ({StorageDocument document, Uint8List bytes});
+
+abstract interface class TransferJournalStore {
+  /// Returns all available matching records in ascending server message order.
+  /// Incomplete ranges must fail instead of permitting a competing dispatch.
+  Future<List<TransferJournalEntry>> read(
+    StorageTopicRef topic, {
+    required int after,
+    required String namePrefix,
+  });
+  Future<int> write(StorageTopicRef topic, String name, Uint8List ciphertext);
+}

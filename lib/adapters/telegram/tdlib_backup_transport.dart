@@ -5,6 +5,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/backup_service.dart';
 import '../../services/forum_folders.dart';
+import '../../services/remote_transfer_journal.dart';
 import '../../services/storage_transport.dart';
 
 /// Backup access for one explicitly bound Telegram topic. The scratch root
@@ -53,7 +54,11 @@ final class TdlibBackupTransport implements BackupTransport {
       for (final document in documents) {
         final id = document.ref.messageId;
         if (document.ref.topic != _topic || id <= 0) throw _invalid;
-        if (!_validName(document.name) || !seen.add(id)) continue;
+        if (!_validName(document.name) ||
+            !seen.add(id) ||
+            RemoteTransferJournal.namePattern.stringMatch(document.name) ==
+                document.name)
+          continue;
         final previous = last;
         if (previous != null && previous < id) throw _invalid;
         last = id;

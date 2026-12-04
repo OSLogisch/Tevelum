@@ -13,38 +13,19 @@ abstract interface class DocumentSource {
 }
 
 /// Reopens a verified, privately leased restore in the upload worker.
-final class ArchiveUploadSource implements DocumentSource {
+final class ArchiveUploadSource extends FileDocumentSource {
   ArchiveUploadSource(
-    this.file,
-    this.name,
-    this.size, {
+    super.file,
+    super.name,
+    super.size, {
     this.mime,
     this.created,
     this.modified,
   });
 
-  final File file;
-  @override
-  final String name;
-  @override
-  final int size;
   final String? mime;
   final DateTime? created;
   final DateTime? modified;
-  RandomAccessFile? _input;
-
-  @override
-  Future<Uint8List> read(int maxBytes) async =>
-      (_input ??= await file.open()).read(maxBytes);
-
-  @override
-  Future<void> rewind() async => (_input ??= await file.open()).setPosition(0);
-
-  @override
-  Future<void> close() async {
-    await _input?.close();
-    _input = null;
-  }
 }
 
 /// User-selected Android SAF and Apple document-provider files. Reads managed by a background
@@ -133,3 +114,28 @@ final class _NativeDocumentSource implements DocumentSource {
 
 /// Compatibility name for callers using the Android picker.
 typedef AndroidDocumentSources = NativeDocumentSources;
+
+/// A user-selected desktop source. Only the worker opens the file handle.
+class FileDocumentSource implements DocumentSource {
+  FileDocumentSource(this.file, this.name, this.size);
+
+  final File file;
+  @override
+  final String name;
+  @override
+  final int size;
+  RandomAccessFile? _input;
+
+  @override
+  Future<Uint8List> read(int maxBytes) async =>
+      (_input ??= await file.open()).read(maxBytes);
+
+  @override
+  Future<void> rewind() async => (_input ??= await file.open()).setPosition(0);
+
+  @override
+  Future<void> close() async {
+    await _input?.close();
+    _input = null;
+  }
+}

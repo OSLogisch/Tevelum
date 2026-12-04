@@ -13,6 +13,7 @@ final class UploadPlan {
     required this.modifiedEpochMs,
     required this.fragmentBytes,
     required this.compressionMode,
+    this.remoteJournal = false,
   });
 
   final String fileId;
@@ -24,6 +25,7 @@ final class UploadPlan {
   final int modifiedEpochMs;
   final int fragmentBytes;
   final TvlCompressionMode compressionMode;
+  final bool remoteJournal;
 
   int get manifestOrdinal => fragmentCount + 1;
 
@@ -151,6 +153,7 @@ abstract interface class UploadWire {
 
 enum UploadResult {
   done,
+  cancelled,
   paused,
   uncertain,
   needsSource,
