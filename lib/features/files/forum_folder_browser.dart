@@ -326,19 +326,18 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       for (final entry in pending.entries) {
         final topic = folders.topic(entry.key);
         if (topic == null) continue;
-        var page = await session.catalog.cachedManifests(topic.ref);
-        while (true) {
-          for (final row in page.items) {
-            if (entry.value.remove(row.objectId)) {
-              names[(entry.key, row.objectId)] = row.metadata.name;
-            }
+        final items = await session.catalog.trashFiles(topic.ref, entry.value);
+        for (final item in items.entries) {
+          if (item.value.name case final name?) {
+            names[(entry.key, item.key)] = name;
           }
-          if (entry.value.isEmpty || page.next == null || !mounted) break;
-          page = await session.catalog.cachedManifests(
-            topic.ref,
-            after: page.next,
-          );
         }
+        entries.removeWhere(
+          (item) =>
+              item.action == ForumFolderAction.trashFile &&
+              item.topic == entry.key &&
+              items[item.id]?.deleted == true,
+        );
       }
     });
     if (!mounted || !identical(_session, session)) return;

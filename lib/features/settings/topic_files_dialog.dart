@@ -296,7 +296,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 tooltip: 'Eine Ebene nach oben',
                 onPressed: _busy
                     ? null
-                    : () => setState(_folderPath.removeLast),
+                    : () => setState(() {
+                        _folderPath.removeLast();
+                        _selectedFiles.clear();
+                        _selecting = false;
+                      }),
                 icon: const Icon(Icons.chevron_left),
               ),
             Expanded(
@@ -327,7 +331,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             title: Text(folder.name!),
             onTap: _busy
                 ? null
-                : () => setState(() => _folderPath.add(folder.id!)),
+                : () => setState(() {
+                    _folderPath.add(folder.id!);
+                    _selectedFiles.clear();
+                    _selecting = false;
+                  }),
             trailing: PopupMenuButton<String>(
               enabled: !_busy && _canEditFolders,
               tooltip: 'Ordneraktionen',

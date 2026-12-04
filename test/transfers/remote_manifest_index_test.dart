@@ -319,6 +319,10 @@ void main() {
       cache.putPage(page.items);
       final revision = cache.readPage().items.single;
       expect(revision.ref, a.ref);
+      expect(cache.lookupTrashFile(revision.objectId), (
+        name: revision.metadata.name,
+        deleted: false,
+      ));
       expect(
         cache.recordVerifiedDeletion(a.ref, expectedFingerprint: '0' * 64),
         isFalse,
@@ -330,6 +334,11 @@ void main() {
         ),
         isTrue,
       );
+      expect(cache.lookupTrashFile(revision.objectId), (
+        name: null,
+        deleted: true,
+      ));
+      expect(cache.lookupTrashFile('0' * 32), (name: null, deleted: false));
       cache.close();
 
       final reopen = openCache(path);
