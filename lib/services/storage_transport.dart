@@ -206,6 +206,23 @@ abstract interface class StorageTransport {
   });
 }
 
+/// Enumerates the entire topic, including unsupported and non-document messages.
+abstract interface class StorageTopicHistory {
+  Future<StoragePage<StorageDocument, int>> listTopicHistory(
+    StorageTopicRef topic, {
+    int? cursor,
+  });
+  Future<void> deleteEmptyTopic(StorageTopicRef topic);
+}
+
+/// Reuses Telegram's server-side document without an upload.
+abstract interface class StorageDocumentReuse {
+  Future<StorageSendReceipt> reuseDocument(
+    StorageDocument source,
+    StorageTopicRef target,
+  );
+}
+
 /// Resolves an already selected forum topic by its stable identifier.
 abstract interface class StorageTopicLookup {
   Future<StorageTopic> inspectTopic(StorageTopicRef ref);

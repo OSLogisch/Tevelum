@@ -34,6 +34,7 @@ typedef _WorkerInput = ({
   RootIsolateToken? rootToken,
   int fragmentBytes,
   bool resumePending,
+  bool createArchive,
 });
 
 typedef TelegramUploadResult = ({String fileId, UploadResult status});
@@ -104,6 +105,22 @@ final class TelegramUploadJobs {
     document: document,
   );
 
+  Future<TelegramUploadResult> copyArchive({
+    required String password,
+    required StorageTopicRef topic,
+    required String fileId,
+    required ArchiveUploadSource source,
+    required int fragmentBytes,
+    required bool create,
+  }) async => (await _run(
+    password: password,
+    topic: topic,
+    fileId: fileId,
+    document: source,
+    fragmentBytes: fragmentBytes,
+    createArchive: create,
+  ))!;
+
   Future<TelegramUploadResult?> _run({
     required String password,
     required StorageTopicRef topic,
@@ -112,6 +129,7 @@ final class TelegramUploadJobs {
     String? fileId,
     int fragmentBytes = 0,
     bool resumePending = false,
+    bool createArchive = false,
     void Function(String)? onCreated,
   }) async {
     if (_running)
@@ -127,10 +145,12 @@ final class TelegramUploadJobs {
     Isolate? worker;
     try {
       final directory = await _vault.directory();
-      final rootToken = document == null
-          ? null
-          : ServicesBinding.rootIsolateToken;
-      if (document != null && rootToken == null) {
+      final nativeDocument =
+          document != null && document is! ArchiveUploadSource;
+      final rootToken = nativeDocument
+          ? ServicesBinding.rootIsolateToken
+          : null;
+      if (nativeDocument && rootToken == null) {
         throw const TvlException(
           TvlErrorCode.ioFailure,
           'Provider channel unavailable',
@@ -148,6 +168,7 @@ final class TelegramUploadJobs {
         rootToken: rootToken,
         fragmentBytes: fragmentBytes,
         resumePending: resumePending,
+        createArchive: createArchive,
       );
       final wire = TdlibUploadWire(_storage);
       worker = await Isolate.spawn(
@@ -313,9 +334,29 @@ final class TelegramUploadJobs {
               if (id == null) return null;
               input.events.send(id);
             }
-            if (id == null) {
+            var needsPlan = id == null;
+            if (id != null && input.document is ArchiveUploadSource) {
+              try {
+                final existing = journal.checkpoint(id);
+                if (!existing.plan.sourceRef.startsWith(
+                  TvlUploadStaging.archiveSourcePrefix,
+                )) {
+                  throw const TvlException(
+                    TvlErrorCode.conflict,
+                    'Archive job ID in use',
+                  );
+                }
+              } on UploadJournalException catch (error) {
+                if (error.code != UploadJournalError.missingJob ||
+                    !input.createArchive)
+                  rethrow;
+                needsPlan = true;
+              }
+            }
+            if (needsPlan) {
               final plan = await staging.createPlan(
                 sourcePath: input.source,
+                archiveId: id,
                 target: input.topic,
                 effectiveFragmentBytes: input.fragmentBytes,
               );
@@ -323,6 +364,7 @@ final class TelegramUploadJobs {
               id = plan.fileId;
               input.events.send(id);
             }
+            id = id!;
             if (journal.checkpoint(id).plan.target != input.topic) {
               throw const TvlException(
                 TvlErrorCode.conflict,
@@ -362,6 +404,8 @@ final class TelegramUploadJobs {
             return (fileId: id, status: status);
           } finally {
             await staging.close();
+            if (input.document case final ArchiveUploadSource source)
+              await source.close();
           }
         } finally {
           journal.close();

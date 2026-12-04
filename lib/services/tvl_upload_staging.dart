@@ -35,6 +35,8 @@ final class TvlUploadStaging implements UploadStaging {
   final Directory _scratch;
   final DocumentSource? _documentSource;
 
+  static const archiveSourcePrefix = 'document:archive:';
+
   static const _documentPrefix = 'document:';
 
   static bool isDocumentReference(String reference) =>
@@ -49,6 +51,7 @@ final class TvlUploadStaging implements UploadStaging {
 
   Future<UploadPlan> createPlan({
     String? sourcePath,
+    String? archiveId,
     required StorageTopicRef target,
     required int effectiveFragmentBytes,
     TvlCompressionMode compressionMode = TvlCompressionMode.auto,
@@ -62,7 +65,8 @@ final class TvlUploadStaging implements UploadStaging {
     final count = initial.size == 0 ? 1 : (initial.size - 1) ~/ capacity + 1;
     if (count > TvlHeader.maxFragments) throw _limit;
     final fingerprint = await _fingerprint(source, initial);
-    final fileId = LocalArchiveInputs.hex(_sodium.randombytes.buf(16));
+    final fileId =
+        archiveId ?? LocalArchiveInputs.hex(_sodium.randombytes.buf(16));
     if (sourcePath == null) _recentDocumentPlan = fileId;
     return UploadPlan(
       fileId: fileId,
@@ -719,7 +723,9 @@ final class _DocumentUploadSource implements _UploadSource, LocalArchiveInput {
   String get name => _lease.name;
 
   @override
-  String get reference => '${TvlUploadStaging._documentPrefix}$name';
+  String get reference => _lease is ArchiveUploadSource
+      ? '${TvlUploadStaging.archiveSourcePrefix}$name'
+      : '${TvlUploadStaging._documentPrefix}$name';
 
   @override
   Future<_UploadMetadata> metadata() async {

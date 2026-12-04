@@ -11,6 +11,8 @@ import '../../adapters/platform/windows_disk_space.dart';
 import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/forum_folder_session.dart';
+import '../../services/forum_archive_operations.dart';
+import '../files/forum_transfer_dialog.dart';
 import '../../services/forum_folders.dart';
 import '../../services/local_catalog.dart';
 import '../../services/provider_archive.dart';
@@ -194,52 +196,67 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     );
   });
 
-  Future<void> _moveInTopic(
+  Future<void> _transferItems(
     Iterable<String> ids, {
     ForumFolderRecord? folder,
+    required bool copy,
   }) => _run(() async {
     final session = widget.folderSession;
     if (session == null || !_canEditFolders) return;
-    final path = <ForumFolderRecord>[];
-    final target = await showDialog<({String? parent})>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => SimpleDialog(
-          title: Text(path.lastOrNull?.name ?? widget.topic.name),
-          children: [
-            if (path.isNotEmpty)
-              SimpleDialogOption(
-                onPressed: () => update(path.removeLast),
-                child: const Text('Eine Ebene nach oben'),
-              ),
-            for (final child in session.folders.children(
-              _topicId,
-              path.lastOrNull?.id,
-            ))
-              if (child.id != folder?.id)
-                SimpleDialogOption(
-                  onPressed: () => update(() => path.add(child)),
-                  child: Row(
-                    children: [
-                      forumFolderIcon(context, (
-                        icon: child.icon,
-                        color: child.color,
-                      )),
-                      const SizedBox(width: 8),
-                      Flexible(child: Text(child.name!)),
-                    ],
-                  ),
-                ),
-            SimpleDialogOption(
-              onPressed: () =>
-                  Navigator.pop(context, (parent: path.lastOrNull?.id)),
-              child: const Text('Hierher verschieben'),
-            ),
-          ],
-        ),
-      ),
+    final kind = folder == null
+        ? ForumTransferKind.file
+        : ForumTransferKind.folder;
+    final target = await showForumTransferDestination(
+      context,
+      session.folders,
+      sourceTopic: _topicId,
+      kind: kind,
+      sourceFolder: folder?.id,
+      copy: copy,
     );
     if (target == null || !mounted || !_canEditFolders) return;
+    final moving = ids.where(_shownInFolder).toList();
+    if (copy || target.topic != _topicId) {
+      final password = await showLocalVaultPassword(context);
+      if (!mounted || password == null || !_canEditFolders) return;
+      await ForumArchiveOperations(
+        session,
+        password,
+        availableBytes: _mobile
+            ? const NativeDocumentSources().availableCacheBytes
+            : Platform.isWindows
+            ? () async => windowsAvailableBytes(await session.vault.directory())
+            : null,
+      ).transfer(
+        sourceTopic: _topicId,
+        kind: kind,
+        sources: folder == null ? moving : [folder.id],
+        target: target,
+        copy: copy,
+        progress: (done, total) {
+          if (mounted)
+            setState(
+              () => _status =
+                  '${copy ? "Kopieren" : "Verschieben"} · ${done + 1} von $total',
+            );
+        },
+      );
+      if (!mounted) return;
+      _selectedFiles.clear();
+      _selecting = false;
+      _logicalFiles.clear();
+      _indexedMessages.clear();
+      _files.clear();
+      _cached.clear();
+      _rechecked.clear();
+      _cursor = null;
+      _cacheCursor = null;
+      _manifestCursor = null;
+      _manifestEnd = false;
+      _cacheEnd = false;
+      await _page();
+      return;
+    }
     final folders = session.folders;
     if (folders.isFolderHidden(
       _topicId,
@@ -269,7 +286,6 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       );
       return;
     }
-    final moving = ids.where(_shownInFolder).toList();
     for (final (index, id) in moving.indexed) {
       if (!mounted || !_canEditFolders) break;
       if (target.parent != folders.fileParent(_topicId, id)) {
@@ -344,7 +360,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   case 'edit':
                     _editSubfolder(folder);
                   case 'move':
-                    _moveInTopic(const [], folder: folder);
+                    _transferItems(const [], folder: folder, copy: false);
+                  case 'copy':
+                    _transferItems(const [], folder: folder, copy: true);
                   case 'trash':
                     _run(
                       () => session.trashItems([
@@ -362,6 +380,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               itemBuilder: (_) => const [
                 PopupMenuItem(value: 'edit', child: Text('Anpassen')),
                 PopupMenuItem(value: 'move', child: Text('Verschieben')),
+                PopupMenuItem(value: 'copy', child: Text('Kopieren')),
                 PopupMenuItem(value: 'trash', child: Text('In den Papierkorb')),
               ],
             ),
@@ -1121,8 +1140,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                       onPressed:
                           _busy || !_canEditFolders || _selectedFiles.isEmpty
                           ? null
-                          : () => _moveInTopic(_selectedFiles),
+                          : () => _transferItems(_selectedFiles, copy: false),
                       child: const Text('Auswahl verschieben'),
+                    ),
+                    TextButton(
+                      onPressed:
+                          _busy || !_canEditFolders || _selectedFiles.isEmpty
+                          ? null
+                          : () => _transferItems(_selectedFiles, copy: true),
+                      child: const Text('Auswahl kopieren'),
                     ),
                     TextButton(
                       onPressed:
@@ -1332,7 +1358,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                 onSelected: (action) {
                                   switch (action) {
                                     case 'folder':
-                                      _moveInTopic([row.objectId]);
+                                      _transferItems([
+                                        row.objectId,
+                                      ], copy: false);
+                                    case 'copy':
+                                      _transferItems([
+                                        row.objectId,
+                                      ], copy: true);
                                     case 'trash':
                                       _trashFiles([row.objectId]);
                                     case 'select':
@@ -1348,8 +1380,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                   }
                                 },
                                 itemBuilder: (_) => [
-                                  if (_canEditFolders &&
-                                      !widget.topic.isGeneral)
+                                  if (_canEditFolders)
                                     const PopupMenuItem(
                                       value: 'folder',
                                       child: Text('In Ordner verschieben'),
@@ -1364,6 +1395,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                       child: Text('Manifest löschen'),
                                     ),
                                   if (_canEditFolders) ...[
+                                    const PopupMenuItem(
+                                      value: 'copy',
+                                      child: Text('Kopieren'),
+                                    ),
                                     const PopupMenuItem(
                                       value: 'select',
                                       child: Text('Auswählen'),

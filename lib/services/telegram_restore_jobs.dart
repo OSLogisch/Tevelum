@@ -18,6 +18,7 @@ import 'provider_archive.dart';
 import 'remote_manifest_index.dart';
 import 'storage_transport.dart';
 import 'telegram_manifest_mutations.dart';
+import 'telegram_archive_evidence.dart';
 import 'telegram_restore.dart';
 import 'telegram_restore_export_stage.dart';
 import 'transfer_activity.dart';
@@ -49,6 +50,12 @@ typedef _Request = ({
   int? maxBytes,
 });
 
+typedef _EvidenceRequest = ({
+  StorageDocument manifest,
+  List<StorageDocument> history,
+  bool allowMissing,
+});
+
 typedef _WorkerInput = ({
   SendPort events,
   String cachePath,
@@ -60,6 +67,7 @@ typedef _WorkerInput = ({
   StorageDocumentRef? manifest,
   bool deepScan,
   _ManifestMutation? mutation,
+  _EvidenceRequest? evidence,
   CachedRemoteManifest? recheck,
   bool? restartRebuild,
   StorageTopicRef topic,
@@ -234,6 +242,21 @@ final class TelegramRestoreJobs {
     );
   }
 
+  Future<TelegramArchiveEvidence> archiveEvidence({
+    required String password,
+    required StorageDocument manifest,
+    required List<StorageDocument> history,
+    bool allowMissing = false,
+  }) => _run(
+    password: password,
+    topic: manifest.ref.topic,
+    evidence: (
+      manifest: manifest,
+      history: history,
+      allowMissing: allowMissing,
+    ),
+  );
+
   Future<T> _run<T>({
     String? password,
     TransferableTypedData? syncKey,
@@ -241,6 +264,7 @@ final class TelegramRestoreJobs {
     StorageDocumentRef? manifestRef,
     bool deepScan = false,
     _ManifestMutation? mutation,
+    _EvidenceRequest? evidence,
     CachedRemoteManifest? recheck,
     bool? restartRebuild,
     int? pageCursor,
@@ -288,6 +312,7 @@ final class TelegramRestoreJobs {
         manifest: manifestRef,
         deepScan: deepScan,
         mutation: mutation,
+        evidence: evidence,
         recheck: recheck,
         restartRebuild: restartRebuild,
         topic: topic,
@@ -356,6 +381,8 @@ final class TelegramRestoreJobs {
           case final TelegramCatalogRebuildStep step:
             _checkCancellation(cancelled);
             return step as T;
+          case final TelegramArchiveEvidence proof:
+            return proof as T;
           case final TelegramManifestDeletion deletion:
             return deletion as T;
           case final Exception error:
@@ -543,6 +570,24 @@ final class TelegramRestoreJobs {
           if (input.syncKey != null) {
             await _syncTopic(input, wire, sodium, archive, master);
             result = true;
+          } else if (input.evidence case final evidence?) {
+            result = await verifyArchiveDocuments(
+              wire,
+              TelegramManifestMutations(
+                wire,
+                codec,
+                sodium,
+                input.topic,
+                Directory(input.cachePath),
+                availableBytes: available,
+              ),
+              sodium,
+              master,
+              evidence.manifest,
+              evidence.history,
+              allowMissing: evidence.allowMissing,
+              availableBytes: available,
+            );
           } else if (mutation != null) {
             result = await _mutateManifest(
               input,

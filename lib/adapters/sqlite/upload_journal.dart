@@ -101,6 +101,7 @@ final class SqliteUploadJournal implements UploadJournal {
         final id = row['id'] as String;
         final job = checkpoint(id);
         if (job.plan.target == topic &&
+            !job.plan.sourceRef.startsWith('document:archive:') &&
             job.nextOrdinal <= job.plan.manifestOrdinal) {
           return id;
         }

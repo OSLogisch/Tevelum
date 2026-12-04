@@ -291,6 +291,14 @@ final class ForumFolderSession {
       folders.root?.isClosed == false &&
       folders.root?.isHidden == false;
 
+  Future<void> recheckWritable() async {
+    group = await folders.storage.inspectGroup(folders.scope);
+    await refreshMetadata(null);
+    if (!canWrite) {
+      throw const StorageTransportException(StorageTransportProblem.forbidden);
+    }
+  }
+
   Future<void> trashItems(Iterable<ForumFolderRecord> items) async {
     final deletedAt = DateTime.now().toUtc();
     for (final item in items) {
@@ -315,7 +323,8 @@ final class ForumFolderSession {
 
   Future<void> restoreTrash(ForumFolderRecord item) async {
     final current = folders.currentTrash(item);
-    if (current != item || current?.name == null) return;
+    if (current != item || current?.name == null || item.purgePhase != 0)
+      return;
     if (item.action != ForumFolderAction.trashTopic &&
         folders.isFolderHidden(item.topic, item.parent)) {
       throw const StorageTransportException(StorageTransportProblem.outOfScope);

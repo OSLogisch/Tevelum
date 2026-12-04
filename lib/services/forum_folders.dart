@@ -23,7 +23,12 @@ enum ForumFolderAction {
   trashTopic,
   trashFolder,
   trashFile,
+  transfer,
 }
+
+enum ForumTransferKind { file, folder, topic }
+
+typedef ForumTransferTarget = ({int topic, String? parent});
 
 /// A single authenticated change. Telegram message order resolves concurrent
 /// edits to the same object, while edits to distinct objects are independent.
@@ -71,10 +76,44 @@ final class ForumFolderRecord {
     this.topic,
     this.id,
     this.parent,
-    DateTime? deletedAt,
-  ) : name = deletedAt?.toUtc().toIso8601String(),
-      icon = 0,
-      color = 0;
+    DateTime? deletedAt, {
+    int purgePhase = 0,
+  }) : name = deletedAt?.toUtc().toIso8601String(),
+       icon = purgePhase,
+       color = 0;
+
+  ForumFolderRecord.transfer(
+    this.topic,
+    String operationId,
+    this.parent,
+    ForumTransferKind kind,
+    ForumTransferTarget target,
+    bool copy, {
+    bool completed = false,
+  }) : action = ForumFolderAction.transfer,
+       id = operationId,
+       name = jsonEncode([kind.name, target.topic, target.parent, copy]),
+       icon = completed ? 1 : 0,
+       color = 0;
+
+  ({ForumTransferKind kind, ForumTransferTarget target, bool copy})
+  get transfer {
+    final data = jsonDecode(name!) as List;
+    return (
+      kind: ForumTransferKind.values.byName(data[0] as String),
+      target: (topic: data[1] as int, parent: data[2] as String?),
+      copy: data[3] as bool,
+    );
+  }
+
+  bool get isTrash => switch (action) {
+    ForumFolderAction.trashTopic ||
+    ForumFolderAction.trashFolder ||
+    ForumFolderAction.trashFile => true,
+    _ => false,
+  };
+
+  int get purgePhase => isTrash ? icon : 0;
 
   DateTime? get deletedAt => switch (action) {
     ForumFolderAction.trashTopic ||
@@ -130,12 +169,48 @@ final class ForumFolderRecord {
       final color,
     ] when group == chat && topic > 0 && topic <= 0x7fffffff) {
       switch (action) {
+        case 'transfer':
+          if (_validId(id) &&
+              name is String &&
+              (icon == 0 || icon == 1) &&
+              color == 0) {
+            if (jsonDecode(name)
+                case [String kind, int target, final destination, bool copy]
+                when target > 0 &&
+                    target <= 0x7fffffff &&
+                    (destination == null || _validId(destination))) {
+              final type = ForumTransferKind.values
+                  .where((value) => value.name == kind)
+                  .firstOrNull;
+              if (type != null &&
+                  (type == ForumTransferKind.topic
+                      ? topic != forumRootTopicId && parent == null
+                      : _validId(parent))) {
+                return ForumFolderRecord.transfer(
+                  topic,
+                  id as String,
+                  parent as String?,
+                  type,
+                  (topic: target, parent: destination as String?),
+                  copy,
+                  completed: icon == 1,
+                );
+              }
+            }
+          }
         case 'trashTopic':
         case 'trashFolder':
         case 'trashFile':
           final kind = ForumFolderAction.values.byName(action);
           final time = name is String ? DateTime.tryParse(name) : null;
-          if (icon == 0 &&
+          if (icon is int &&
+              icon >= 0 &&
+              icon <= 2 &&
+              (icon == 1
+                  ? time != null
+                  : icon == 2
+                  ? name == null
+                  : true) &&
               color == 0 &&
               (parent == null || _validId(parent)) &&
               (name == null ||
@@ -151,6 +226,7 @@ final class ForumFolderRecord {
               id as String?,
               parent as String?,
               time,
+              purgePhase: icon,
             );
           }
         case 'folder':
@@ -476,10 +552,30 @@ final class ForumFolders {
       _registeredSystems.add(record.topic);
       return;
     }
+    final equivalentTrash = switch (record.action) {
+      ForumFolderAction.file => ForumFolderAction.trashFile,
+      ForumFolderAction.folder => ForumFolderAction.trashFolder,
+      _ => null,
+    };
+    if (equivalentTrash != null &&
+        _records[(equivalentTrash, record.topic, record.id)]?.$2.purgePhase ==
+            2)
+      return;
     final key = (record.action, record.topic, record.id);
     final previous = _records[key];
-    if (previous != null && previous.$1 >= message) return;
+    if (previous != null &&
+        (previous.$2.purgePhase > record.purgePhase ||
+            (previous.$2.purgePhase == record.purgePhase &&
+                previous.$1 >= message)))
+      return;
     _records[key] = (message, record);
+    if (record.purgePhase == 2) {
+      if (record.action == ForumFolderAction.trashFile) {
+        _records.remove((ForumFolderAction.file, record.topic, record.id));
+      } else if (record.action == ForumFolderAction.trashFolder) {
+        _records.remove((ForumFolderAction.folder, record.topic, record.id));
+      }
+    }
   }
 
   ForumFolderRecord? folder(int topic, String id) =>
@@ -495,6 +591,16 @@ final class ForumFolders {
             record.parent == parent &&
             !isFolderHidden(topic, record.id),
       );
+
+  Iterable<ForumFolderRecord> get pendingTransfers => _records.values
+      .map((entry) => entry.$2)
+      .where(
+        (record) =>
+            record.action == ForumFolderAction.transfer && record.icon == 0,
+      );
+
+  ForumFolderRecord? findTransfer(String id, int topic) =>
+      _records[(ForumFolderAction.transfer, topic, id)]?.$2;
 
   StorageTopic? topic(int id) => _topics[id];
 
@@ -513,7 +619,10 @@ final class ForumFolders {
       );
 
   bool _trashed(ForumFolderAction action, int topic, String? id) =>
-      _records[(action, topic, id)]?.$2.name != null;
+      switch (_records[(action, topic, id)]?.$2) {
+        final record? => record.name != null || record.purgePhase != 0,
+        null => false,
+      };
 
   bool isTopicTrashed(int topic) =>
       _trashed(ForumFolderAction.trashTopic, topic, null);
@@ -540,6 +649,19 @@ final class ForumFolders {
   ForumFolderRecord? currentTrash(ForumFolderRecord record) =>
       _records[(record.action, record.topic, record.id)]?.$2;
 
+  Iterable<ForumFolderRecord> allChildren(int topic, String? parent) => _records
+      .values
+      .map((entry) => entry.$2)
+      .where(
+        (record) =>
+            record.action == ForumFolderAction.folder &&
+            record.topic == topic &&
+            record.parent == parent,
+      );
+
+  bool isPurgedFile(int topic, String id) =>
+      _records[(ForumFolderAction.trashFile, topic, id)]?.$2.purgePhase == 2;
+
   String? fileParent(int topic, String id) {
     final parent = _records[(ForumFolderAction.file, topic, id)]?.$2.parent;
     return parent != null && folder(topic, parent) != null ? parent : null;
@@ -557,9 +679,16 @@ final class ForumFolders {
   bool covers(ForumFolders older) =>
       _lastScanned >= older._lastScanned &&
       _registeredSystems.containsAll(older._registeredSystems) &&
-      older._records.entries.every(
-        (entry) => (_records[entry.key]?.$1 ?? -1) >= entry.value.$1,
-      );
+      older._records.entries.every((entry) {
+        final key = entry.key;
+        final action = switch (key.$1) {
+          ForumFolderAction.folder => ForumFolderAction.trashFolder,
+          ForumFolderAction.file => ForumFolderAction.trashFile,
+          _ => key.$1,
+        };
+        final purge = _records[(action, key.$2, key.$3)]?.$2.purgePhase ?? 0;
+        return purge == 2 || (_records[key]?.$1 ?? -1) >= entry.value.$1;
+      });
 
   /// Cache routing and authenticated organization together. The repository
   /// encrypts the serialized state before it reaches SQLite.
