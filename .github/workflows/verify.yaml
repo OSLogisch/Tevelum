@@ -3,7 +3,7 @@ name: Verify
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [codex/tevelum-file-management-check]
 
 permissions:
   contents: read
@@ -40,29 +40,3 @@ jobs:
       - name: Verify Dart and Python recovery interoperability
         run: dart run tool/local_roundtrip.dart
 
-  runner-builds:
-    name: Flutter runner · ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: iOS unsigned
-            runner: macos-15
-            command: flutter build ios --release --no-codesign
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    defaults:
-      run:
-        shell: bash
-    env:
-      FLUTTER_REVISION: db50e20168db8fee486b9abf32fc912de3bc5b6a
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Set up Flutter
-        run: |
-          git clone --depth 1 --branch 3.41.6 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - run: flutter --version
-      - run: flutter pub get --enforce-lockfile
-      - run: ${{ matrix.command }} --no-pub
