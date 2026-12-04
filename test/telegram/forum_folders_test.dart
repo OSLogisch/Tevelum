@@ -155,6 +155,81 @@ void main() {
     expect(folders.isFolderHidden(7, b), isTrue);
   });
 
+  test(
+    'purge state survives replay and suppresses obsolete file placements',
+    () async {
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      final id = 'c' * 32;
+      final at = DateTime.utc(2026, 12, 4);
+      folders.apply(12, ForumFolderRecord.file(7, id, null));
+      final pending = ForumFolderRecord.trash(
+        ForumFolderAction.trashFile,
+        7,
+        id,
+        null,
+        at,
+        purgePhase: 1,
+      );
+      folders.apply(13, pending);
+      folders.apply(
+        14,
+        ForumFolderRecord.trash(ForumFolderAction.trashFile, 7, id, null, null),
+      );
+      expect(folders.trash.single.purgePhase, 1);
+      folders.apply(
+        15,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFile,
+          7,
+          id,
+          null,
+          null,
+          purgePhase: 2,
+        ),
+      );
+      final recovered = ForumFolders(null, scope)
+        ..loadState(folders.encodeState());
+      recovered.apply(16, pending);
+      expect(recovered.isFileHidden(7, id), isTrue);
+      expect(recovered.trash, isEmpty);
+    },
+  );
+
+  test('transfer intent and completion survive a vault snapshot', () async {
+    final folders = ForumFolders(_Forum(), scope);
+    await folders.refresh();
+    final id = 'c' * 32;
+    final source = 'd' * 32;
+    const target = (topic: 8, parent: null);
+    final pending = ForumFolderRecord.transfer(
+      7,
+      id,
+      source,
+      ForumTransferKind.file,
+      target,
+      true,
+    );
+    folders.apply(12, pending);
+    final recovered = ForumFolders(null, scope)
+      ..loadState(folders.encodeState());
+    expect(recovered.pendingTransfers.single.transfer.target, target);
+    recovered.apply(
+      13,
+      ForumFolderRecord.transfer(
+        7,
+        id,
+        source,
+        ForumTransferKind.file,
+        target,
+        true,
+        completed: true,
+      ),
+    );
+    recovered.apply(14, pending);
+    expect(recovered.pendingTransfers, isEmpty);
+  });
+
   test('binds encrypted metadata to its group and envelope', () async {
     final root = await Directory.systemTemp.createTemp(
       'tevelum-folder-record-',

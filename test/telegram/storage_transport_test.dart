@@ -173,6 +173,86 @@ void main() {
     addTearDown(client.close);
   });
 
+  test(
+    'reuses the verified Telegram file ID without uploading local bytes',
+    () async {
+      const from = (scope: _scope, topicId: 11);
+      const target = (scope: _scope, topicId: 12);
+      TdlibJson shared(int id, int topic) {
+        final message = _message(id, topicId: topic);
+        final content = message['content'] as TdlibJson;
+        final document = content['document'] as TdlibJson;
+        final file = document['document'] as TdlibJson;
+        file['remote'] = {'unique_id': 'verified-fixture'};
+        return {...message, 'edit_date': 0};
+      }
+
+      wire.responders['getChat'] = (_) => {
+        ..._chat(_scope.chatId, -_scope.chatId),
+        'has_protected_content': false,
+      };
+      wire.responders['getMessage'] = (_) => shared(29, 11);
+      wire.responders['getMessageProperties'] = (_) => {
+        '@type': 'messageProperties',
+        'can_be_forwarded': true,
+        'has_protected_content_by_current_user': false,
+        'has_protected_content_by_other_user': false,
+      };
+      wire.responders['sendMessage'] = (request) {
+        final content = request['input_message_content'] as TdlibJson;
+        expect(content['document'], {'@type': 'inputFileId', 'id': 9});
+        return shared(30, 12);
+      };
+      final source = await transport.inspectDocument((
+        topic: from,
+        messageId: 29,
+      ));
+      final confirmed = await (await transport.reuseDocument(
+        source,
+        target,
+      )).confirmed;
+      expect(confirmed.ref, (topic: target, messageId: 30));
+      expect(confirmed.revision, source.revision);
+      wire.responders['getMessageProperties'] = (_) => {
+        '@type': 'messageProperties',
+        'can_be_forwarded': false,
+      };
+      await expectLater(
+        transport.reuseDocument(source, target),
+        throwsA(_problem(StorageTransportProblem.forbidden)),
+      );
+      expect(
+        wire.calls.where((call) => call['@type'] == 'sendMessage'),
+        hasLength(1),
+      );
+    },
+  );
+
+  test('an unrelated topic message prevents final topic deletion', () async {
+    const target = (scope: _scope, topicId: 12);
+    wire.responders['getForumTopic'] = (_) => {
+      '@type': 'forumTopic',
+      'info': _topicInfo(id: 12, closed: true),
+    };
+    wire.responders['getForumTopicHistory'] = (_) => {
+      '@type': 'messages',
+      'messages': [
+        {
+          ..._message(31, topicId: 12),
+          'content': {'@type': 'messageText'},
+        },
+      ],
+    };
+    await expectLater(
+      transport.deleteEmptyTopic(target),
+      throwsA(_problem(StorageTransportProblem.forbidden)),
+    );
+    expect(
+      wire.calls.where((call) => call['@type'] == 'deleteForumTopic'),
+      isEmpty,
+    );
+  });
+
   test('lists private forums only and shows retention and rights', () async {
     wire.responders['getChats'] = (_) => {
       '@type': 'chats',

@@ -40,6 +40,12 @@ final class ForumArchiveOperations {
       progress?.call(index, ordered.length);
       final current = _folders.currentTrash(item);
       if (current?.deletedAt == null) continue;
+      if (_folders.pendingTransfers.any(
+        (record) =>
+            record.topic == item.topic ||
+            record.transfer.target.topic == item.topic,
+      ))
+        throw archiveChanged;
       await _purgeEntry(current!);
     }
   });
@@ -136,7 +142,26 @@ final class ForumArchiveOperations {
     final root = kind == ForumTransferKind.folder
         ? _folders.folder(operation.topic, source!)
         : null;
-    if (kind == ForumTransferKind.folder && root == null) throw archiveChanged;
+    if (kind == ForumTransferKind.folder && root == null) {
+      final top = await session.catalog.deriveTransferId(operation.id!, 'top');
+      if (!copy &&
+          from.ref != to.ref &&
+          _folders.isPurgedFolder(operation.topic, source!) &&
+          _folders.folder(target.topic, top)?.parent == target.parent &&
+          _folders.folder(target.topic, top) != null) {
+        await _finishTransfer(operation);
+        return;
+      }
+      throw archiveChanged;
+    }
+    if (kind != ForumTransferKind.file &&
+        _folders.isFolderHidden(operation.topic, source)) {
+      throw archiveChanged;
+    }
+    if (kind == ForumTransferKind.file &&
+        _folders.isFileHidden(operation.topic, source!)) {
+      throw archiveChanged;
+    }
     final tree = kind == ForumTransferKind.file
         ? <ForumFolderRecord>[]
         : _subtree(operation.topic, source)
@@ -284,11 +309,16 @@ final class ForumArchiveOperations {
         }
       }
     }
-    await session.publish(
+    await _finishTransfer(operation);
+  }
+
+  Future<void> _finishTransfer(ForumFolderRecord operation) {
+    final (:kind, :target, :copy) = operation.transfer;
+    return session.publish(
       ForumFolderRecord.transfer(
         operation.topic,
         operation.id!,
-        source,
+        operation.parent,
         kind,
         target,
         copy,
@@ -304,9 +334,11 @@ final class ForumArchiveOperations {
     String name,
     ForumFolderStyle style,
   ) async {
+    if (_folders.isFolderHidden(topic, parent)) throw archiveChanged;
     final existing = _folders.folder(topic, id);
     if (existing != null) {
-      if (existing.parent != parent) throw archiveChanged;
+      if (existing.parent != parent || _folders.isFolderHidden(topic, id))
+        throw archiveChanged;
       return;
     }
     final siblings = _folders.children(topic, parent);
@@ -329,6 +361,9 @@ final class ForumArchiveOperations {
   }
 
   Future<void> _placeFile(int topic, String id, String? parent) async {
+    if (_folders.isFolderHidden(topic, parent) ||
+        _folders.isFileTrashed(topic, id))
+      throw archiveChanged;
     if (_folders.fileParent(topic, id) != parent) {
       await session.publish(ForumFolderRecord.file(topic, id, parent));
     }
@@ -360,11 +395,25 @@ final class ForumArchiveOperations {
         throw archiveChanged;
       return;
     }
+    final storage = _storage;
+    if (storage is! StorageDocumentReuse) throw archiveChanged;
+    final reuse = storage as StorageDocumentReuse;
+    final evidence = await _jobs.archiveEvidence(
+      password: password,
+      manifest: manifest,
+      history: sourceHistory,
+    );
+    for (final document in [evidence.manifest, ...evidence.fragments]) {
+      await reuse.requireDocumentReuseAllowed(document);
+    }
     final verified = await _jobs.restore(
       password: password,
       manifestRef: manifest.ref,
     );
     try {
+      if (verified.manifest.contentHash != evidence.contentHash ||
+          verified.manifest.size != evidence.size)
+        throw archiveChanged;
       final name = manifest.ref.topic == target
           ? _copyName(verified.manifest.name, id)
           : verified.manifest.name;
@@ -395,6 +444,16 @@ final class ForumArchiveOperations {
               : StorageTransportProblem.outcomeUnknown,
         );
       }
+      final history = await topicHistory(_storage, target);
+      final document = history.where((doc) => doc.name == '$id.tvlm').single;
+      final copied = await _jobs.archiveEvidence(
+        password: password,
+        manifest: document,
+        history: history,
+      );
+      if (copied.contentHash != evidence.contentHash ||
+          copied.size != evidence.size)
+        throw archiveChanged;
     } finally {
       await verified.discard();
     }
@@ -590,6 +649,23 @@ final class ForumArchiveOperations {
   Future<void> _erase(TelegramArchiveEvidence proof) async {
     // A manifest stays available as durable proof until its last fragment is
     // confirmed gone. A retry can authenticate the remaining fragments.
+    final manifest = await _storage.inspectDocument(proof.manifest.ref);
+    if (manifest.name != proof.manifest.name ||
+        manifest.size != proof.manifest.size ||
+        manifest.revision == null ||
+        manifest.revision != proof.manifest.revision) {
+      throw archiveChanged;
+    }
+    final storage = _storage;
+    if (storage is! StorageTopicHistory) throw archiveChanged;
+    final history = storage as StorageTopicHistory;
+    for (final document in [...proof.fragments, proof.manifest]) {
+      try {
+        await history.requireDocumentDeletionAllowed(document);
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.notFound) rethrow;
+      }
+    }
     for (final expected in [...proof.fragments, proof.manifest]) {
       try {
         final before = await _storage.inspectDocument(expected.ref);

@@ -563,6 +563,10 @@ final class ForumFolders {
       return;
     final key = (record.action, record.topic, record.id);
     final previous = _records[key];
+    if (record.action == ForumFolderAction.transfer &&
+        previous?.$2.icon == 1 &&
+        record.icon == 0)
+      return;
     if (previous != null &&
         (previous.$2.purgePhase > record.purgePhase ||
             (previous.$2.purgePhase == record.purgePhase &&
@@ -658,6 +662,12 @@ final class ForumFolders {
             record.topic == topic &&
             record.parent == parent,
       );
+
+  bool isPurgedFolder(int topic, String id) =>
+      _records[(ForumFolderAction.trashFolder, topic, id)]?.$2.purgePhase == 2;
+
+  bool isFileTrashed(int topic, String id) =>
+      _trashed(ForumFolderAction.trashFile, topic, id);
 
   bool isPurgedFile(int topic, String id) =>
       _records[(ForumFolderAction.trashFile, topic, id)]?.$2.purgePhase == 2;

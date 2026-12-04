@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_manifest_mutations.dart';
+import 'package:tevelum/services/telegram_archive_evidence.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 const _topic = (scope: (accountId: 3, chatId: -100123), topicId: 11);
@@ -72,6 +73,67 @@ void main() {
     );
     transport.data[_ref] = await encrypt(_original);
   });
+
+  test(
+    'authenticates destructive evidence and permits retry after part deletion',
+    () async {
+      final fragment = BytesBuilder();
+      await for (final chunk in codec.encode(
+        Stream.value(Uint8List.fromList([42])),
+        masterKey: key,
+        kind: TvlKind.fragment,
+        objectId: Uint8List(16),
+        fragmentNumber: 1,
+      )) {
+        fragment.add(chunk);
+      }
+      final stored = fragment.takeBytes();
+      final digest = sodium.crypto
+          .genericHash(message: stored, outLen: 32)
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+          .join();
+      transport.data[_part] = stored;
+      transport.data[_ref] = await encrypt(
+        _original
+            .replaceFirst('"stored": "83"', '"stored": "${stored.length}"')
+            .replaceFirst('a' * 64, digest),
+      );
+      final manifest = await transport.inspectDocument(_ref);
+      final part = await transport.inspectDocument(_part);
+      final evidence = await verifyArchiveDocuments(
+        transport,
+        service,
+        sodium,
+        key,
+        manifest,
+        [manifest, part],
+      );
+      expect(evidence.fragments.single.ref, _part);
+      expect(evidence.missingFragments, isFalse);
+
+      stored[stored.length - 1] ^= 1;
+      await expectLater(
+        verifyArchiveDocuments(transport, service, sodium, key, manifest, [
+          manifest,
+          part,
+        ], allowMissing: true),
+        throwsA(_conflict),
+      );
+      transport.data.remove(_part);
+      final retry = await verifyArchiveDocuments(
+        transport,
+        service,
+        sodium,
+        key,
+        manifest,
+        [manifest],
+        allowMissing: true,
+      );
+      expect(retry.fragments, isEmpty);
+      expect(retry.missingFragments, isTrue);
+      expect(transport.deleted, isEmpty);
+    },
+  );
 
   test('renames and reads back the exact fresh encrypted edit', () async {
     final revision = await service.inspect(_ref, masterKey: key);

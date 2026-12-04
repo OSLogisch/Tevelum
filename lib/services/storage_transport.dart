@@ -213,10 +213,12 @@ abstract interface class StorageTopicHistory {
     int? cursor,
   });
   Future<void> deleteEmptyTopic(StorageTopicRef topic);
+  Future<void> requireDocumentDeletionAllowed(StorageDocument document);
 }
 
 /// Reuses Telegram's server-side document without an upload.
 abstract interface class StorageDocumentReuse {
+  Future<void> requireDocumentReuseAllowed(StorageDocument source);
   Future<StorageSendReceipt> reuseDocument(
     StorageDocument source,
     StorageTopicRef target,
