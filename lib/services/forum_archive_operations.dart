@@ -293,12 +293,7 @@ final class ForumArchiveOperations {
       // Delete only metadata for paths whose source data was transferred.
       // Unknown messages in a main topic prevent removal.
       if (kind == ForumTransferKind.topic) {
-        final storage = _storage;
-        if (storage is! StorageTopicHistory ||
-            (await topicHistory(storage, from.ref)).isNotEmpty)
-          throw archiveChanged;
-        if (!from.isClosed) await storage.setTopicClosed(from.ref, true);
-        await (storage as StorageTopicHistory).deleteEmptyTopic(from.ref);
+        await _removeEmptyTopic(from);
       } else {
         // Recheck before pruning paths in case another writer added content.
         final remaining = await topicHistory(_storage, from.ref);
@@ -614,7 +609,9 @@ final class ForumArchiveOperations {
         )) {
       throw const StorageTransportException(StorageTransportProblem.forbidden);
     }
-    if (entry.purgePhase == 0) {
+    var started = entry.purgePhase != 0;
+    Future<void> startPurge() async {
+      if (started) return;
       await session.publish(
         ForumFolderRecord.trash(
           entry.action,
@@ -625,7 +622,9 @@ final class ForumArchiveOperations {
           purgePhase: 1,
         ),
       );
+      started = true;
     }
+
     for (final manifest in manifests) {
       final proof = await _jobs.archiveEvidence(
         password: password,
@@ -633,7 +632,7 @@ final class ForumArchiveOperations {
         history: history,
         allowMissing: true,
       );
-      await _erase(proof);
+      await _erase(proof, beforeDelete: startPurge);
       final deleted = {
         manifest.ref,
         for (final part in proof.fragments) part.ref,
@@ -649,6 +648,7 @@ final class ForumArchiveOperations {
     )) {
       throw archiveChanged;
     }
+    await startPurge();
     for (final child in tree.reversed) {
       await session.publish(
         ForumFolderRecord.trash(
@@ -662,10 +662,9 @@ final class ForumArchiveOperations {
       );
     }
     if (removesTopic) {
-      final storage = _storage;
-      if (storage is! StorageTopicHistory) throw archiveChanged;
-      if (!topic.isClosed) await storage.setTopicClosed(topic.ref, true);
-      await (storage as StorageTopicHistory).deleteEmptyTopic(topic.ref);
+      await _removeEmptyTopic(topic);
+      await session.refreshTopics(null);
+      return;
     }
     if (!removesFile || !_folders.isPurgedFile(entry.topic, entry.id!)) {
       await session.publish(
@@ -681,7 +680,28 @@ final class ForumArchiveOperations {
     }
   }
 
-  Future<void> _erase(TelegramArchiveEvidence proof) async {
+  Future<void> _removeEmptyTopic(StorageTopic topic) async {
+    final storage = _storage;
+    if (storage is! StorageTopicHistory ||
+        (await topicHistory(storage, topic.ref)).isNotEmpty)
+      throw archiveChanged;
+    final history = storage as StorageTopicHistory;
+    if (!topic.isClosed) await storage.setTopicClosed(topic.ref, true);
+    try {
+      await history.deleteEmptyTopic(topic.ref);
+    } on StorageTransportException catch (error) {
+      if (!topic.isClosed &&
+          error.problem == StorageTransportProblem.forbidden) {
+        await storage.setTopicClosed(topic.ref, false);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _erase(
+    TelegramArchiveEvidence proof, {
+    Future<void> Function()? beforeDelete,
+  }) async {
     // A manifest stays available as durable proof until its last fragment is
     // confirmed gone. A retry can authenticate the remaining fragments.
     final manifest = await _storage.inspectDocument(proof.manifest.ref);
@@ -701,6 +721,7 @@ final class ForumArchiveOperations {
         if (error.problem != StorageTransportProblem.notFound) rethrow;
       }
     }
+    await beforeDelete?.call();
     for (final expected in [...proof.fragments, proof.manifest]) {
       try {
         final before = await _storage.inspectDocument(expected.ref);
