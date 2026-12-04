@@ -322,6 +322,7 @@ final class ForumFolderSession {
   }
 
   Future<void> restoreTrash(ForumFolderRecord item) async {
+    await recheckWritable();
     final current = folders.currentTrash(item);
     if (current != item || current?.name == null || item.purgePhase != 0)
       return;

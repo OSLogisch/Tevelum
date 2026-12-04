@@ -237,11 +237,26 @@ final class ForumArchiveOperations {
     var destinationHistory = from.ref == to.ref
         ? sourceHistory
         : await topicHistory(_storage, to.ref);
-    if (kind == ForumTransferKind.file &&
-        manifests.isEmpty &&
-        (copy ||
-            !destinationHistory.any((doc) => doc.name == '$source.tvlm'))) {
-      throw archiveChanged;
+    if (kind == ForumTransferKind.file && manifests.isEmpty) {
+      final id = copy
+          ? await session.catalog.deriveTransferId(
+              operation.id!,
+              'file/$source',
+            )
+          : source!;
+      final matches = destinationHistory
+          .where((doc) => doc.name == '$id.tvlm')
+          .toList();
+      if (matches.length != 1 || from.ref == to.ref && !copy)
+        throw archiveChanged;
+      await _jobs.archiveEvidence(
+        password: password,
+        manifest: matches.single,
+        history: destinationHistory,
+      );
+      await _placeFile(target.topic, id, target.parent);
+      await _finishTransfer(operation);
+      return;
     }
     for (final (index, manifest) in manifests.indexed) {
       progress?.call(index, manifests.length);
@@ -410,6 +425,7 @@ final class ForumArchiveOperations {
     final verified = await _jobs.restore(
       password: password,
       manifestRef: manifest.ref,
+      forExport: false,
     );
     try {
       if (verified.manifest.contentHash != evidence.contentHash ||
@@ -547,6 +563,7 @@ final class ForumArchiveOperations {
     _retryUntil.remove(scope);
     _busy = true;
     try {
+      await session.vault.verifyPassword(password);
       await action();
     } on StorageTransportException catch (error) {
       if (error.problem == StorageTransportProblem.rateLimited) {

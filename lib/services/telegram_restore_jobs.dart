@@ -128,12 +128,14 @@ final class TelegramRestoreJobs {
     required String password,
     required StorageDocumentRef manifestRef,
     bool deepScan = false,
+    bool forExport = true,
     bool Function()? isCancelled,
   }) => _run(
     password: password,
     topic: manifestRef.topic,
     manifestRef: manifestRef,
     deepScan: deepScan,
+    forExport: forExport,
     isCancelled: isCancelled,
   );
 
@@ -263,6 +265,7 @@ final class TelegramRestoreJobs {
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     bool deepScan = false,
+    bool forExport = true,
     _ManifestMutation? mutation,
     _EvidenceRequest? evidence,
     CachedRemoteManifest? recheck,
@@ -356,11 +359,18 @@ final class TelegramRestoreJobs {
             if (stage == null ||
                 stage.directory.path != artifacts.directory.path)
               throw _workerFailure;
-            if (transfer != null) {
+            if (transfer != null && forExport) {
               activity.readyForExport(
                 artifacts.directory,
                 transfer,
                 artifacts.manifest.size,
+              );
+            } else if (transfer != null) {
+              activity.report(
+                transfer,
+                TransferPhase.done,
+                bytes: artifacts.manifest.size,
+                totalBytes: artifacts.manifest.size,
               );
             }
             exportStage = null;
