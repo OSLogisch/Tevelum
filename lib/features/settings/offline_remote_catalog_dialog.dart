@@ -186,7 +186,7 @@ class _OfflineRemoteCatalogDialogState
       _manifestCursor = null;
       _error = null;
     });
-    if (_topics.isEmpty && (_catalog != null || widget.catalog != null))
+    if (_topics.isEmpty && (_ownedCatalog != null || widget.catalog != null))
       _loadTopics();
   }
 
@@ -223,7 +223,7 @@ class _OfflineRemoteCatalogDialogState
                 ),
               if (_topicCursor != null ||
                   (_error != null &&
-                      (_catalog != null || widget.catalog != null)))
+                      (_ownedCatalog != null || widget.catalog != null)))
                 TextButton(
                   onPressed: _busy ? null : _loadTopics,
                   child: Text(
