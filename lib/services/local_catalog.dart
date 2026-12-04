@@ -31,6 +31,7 @@ enum _Action {
   removeMissingTopics,
   topicIds,
   cachedManifests,
+  trashFiles,
   cachedTopics,
   sealForumSnapshot,
   openForumSnapshot,
@@ -182,6 +183,11 @@ final class LocalCatalog {
   Future<StoragePage<CachedRemoteManifest, RemoteCatalogCursor>>
   cachedManifests(StorageTopicRef topic, {RemoteCatalogCursor? after}) =>
       _request(_Action.cachedManifests, {'topic': topic, 'after': after});
+
+  Future<Map<String, ({String? name, bool deleted})>> trashFiles(
+    StorageTopicRef topic,
+    Set<String> ids,
+  ) => _request(_Action.trashFiles, {'topic': topic, 'ids': ids});
 
   Future<StoragePage<int, int>> cachedTopics(
     StorageScope scope, {
@@ -425,6 +431,22 @@ final class LocalCatalog {
                   selected.close();
                 }
               }
+            case _Action.trashFiles:
+              final lookup = <String, ({String? name, bool deleted})>{};
+              if (File(remotePath).existsSync()) {
+                final selected = remote(
+                  data['topic'] as StorageTopicRef,
+                  readOnly: true,
+                );
+                try {
+                  for (final id in data['ids'] as Set<String>) {
+                    lookup[id] = selected.lookupTrashFile(id);
+                  }
+                } finally {
+                  selected.close();
+                }
+              }
+              result = lookup;
             case _Action.cachedTopics:
               result = File(remotePath).existsSync()
                   ? SqliteRemoteCatalog.readTopics(

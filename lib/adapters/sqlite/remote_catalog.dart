@@ -396,6 +396,20 @@ final class SqliteRemoteCatalog {
     );
   }
 
+  ({String? name, bool deleted}) lookupTrashFile(String objectId) {
+    if (!_matches(_objectId, objectId)) {
+      throw ArgumentError('Invalid remote object ID');
+    }
+    final rows = _db.select(
+      'SELECT $_rowProjection FROM remote_manifests '
+      'WHERE $_where AND object_id = ? ORDER BY deleted, message_id LIMIT 1',
+      [..._scope, objectId],
+    );
+    if (rows.isEmpty) return (name: null, deleted: false);
+    final live = _decode(rows.single);
+    return (name: live?.metadata.name, deleted: live == null);
+  }
+
   /// Call only after the remote deletion of this exact revision was confirmed.
   /// An older scan cannot resurrect the deleted message.
   bool recordVerifiedDeletion(

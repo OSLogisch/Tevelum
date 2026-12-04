@@ -5,7 +5,6 @@ import '../../adapters/sqlite/remote_catalog.dart';
 import '../../services/local_vault.dart';
 import '../../services/forum_folders.dart';
 import '../../services/local_catalog.dart';
-import '../../services/offline_remote_catalog.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import '../files/vault_password_dialog.dart';
@@ -24,7 +23,7 @@ Future<void> showOfflineRemoteCatalog(
   if (!workspace.canReadGroup(scope)) return;
   var password = catalog == null ? await showLocalVaultPassword(context) : null;
   if (!context.mounted || (catalog == null && password == null)) return;
-  Future<OfflineRemoteCatalog>? unlock;
+  Future<LocalCatalog>? unlock;
   await showTelegramGroupDialog(
     context,
     workspace,
@@ -37,11 +36,7 @@ Future<void> showOfflineRemoteCatalog(
       syncVault: syncVault,
       unlock: catalog == null
           ? () {
-              final pending = unlock ??= OfflineRemoteCatalog.unlock(
-                vault,
-                password!,
-                scope,
-              );
+              final pending = unlock ??= LocalCatalog.unlock(vault, password!);
               password = null;
               return pending;
             }
@@ -60,7 +55,7 @@ class _OfflineRemoteCatalogDialog extends StatefulWidget {
     this.folders,
   });
 
-  final Future<OfflineRemoteCatalog> Function()? unlock;
+  final Future<LocalCatalog> Function()? unlock;
   final StorageScope scope;
   final Future<void> Function()? syncVault;
   final LocalCatalog? catalog;
@@ -74,7 +69,9 @@ class _OfflineRemoteCatalogDialog extends StatefulWidget {
 
 class _OfflineRemoteCatalogDialogState
     extends State<_OfflineRemoteCatalogDialog> {
-  OfflineRemoteCatalog? _catalog;
+  LocalCatalog? _ownedCatalog;
+  LocalCatalog get _catalog => widget.catalog ?? _ownedCatalog!;
+  ForumFolders? _folders;
   final _topics = <int>[];
   final _manifests = <CachedRemoteManifest>[];
   int? _topic;
@@ -93,7 +90,7 @@ class _OfflineRemoteCatalogDialogState
 
   @override
   void dispose() {
-    _catalog?.close();
+    _ownedCatalog?.close();
     super.dispose();
   }
 
@@ -104,10 +101,20 @@ class _OfflineRemoteCatalogDialogState
         catalog?.close();
         return;
       }
-      _catalog = catalog;
-      if (_topic case final topic?) {
+      _ownedCatalog = catalog;
+      _folders = widget.folders;
+      if (_folders == null) {
+        final state = await _catalog.readForumState(widget.scope);
+        if (!mounted) return;
+        if (state != null) {
+          _folders = ForumFolders(null, widget.scope)..loadState(state);
+        }
+      }
+      if (_topic case final topic?
+          when _folders?.isTopicTrashed(topic) != true) {
         await _loadManifests(topic);
       } else {
+        _topic = null;
         await _loadTopics();
       }
     } on TvlException catch (error) {
@@ -128,12 +135,7 @@ class _OfflineRemoteCatalogDialogState
   }
 
   Future<void> _loadTopics() => _load(() async {
-    final page =
-        await (widget.catalog?.cachedTopics(
-              widget.scope,
-              after: _topicCursor,
-            ) ??
-            _catalog!.topics(after: _topicCursor));
+    final page = await _catalog.cachedTopics(widget.scope, after: _topicCursor);
     if (!mounted) return;
     setState(() {
       _topics.addAll(page.items);
@@ -142,12 +144,10 @@ class _OfflineRemoteCatalogDialogState
   });
 
   Future<void> _loadManifests(int topic) => _load(() async {
-    final page =
-        await (widget.catalog?.cachedManifests((
-              scope: widget.scope,
-              topicId: topic,
-            ), after: _manifestCursor) ??
-            _catalog!.manifests(topic, after: _manifestCursor));
+    final page = await _catalog.cachedManifests((
+      scope: widget.scope,
+      topicId: topic,
+    ), after: _manifestCursor);
     if (!mounted) return;
     setState(() {
       _manifests.addAll(page.items);
@@ -193,7 +193,7 @@ class _OfflineRemoteCatalogDialogState
   @override
   Widget build(BuildContext context) {
     final topic = _topic;
-    final folders = widget.folders;
+    final folders = _folders;
     final folder = _folderPath.lastOrNull;
     final localizations = MaterialLocalizations.of(context);
     final dialog = AlertDialog(
