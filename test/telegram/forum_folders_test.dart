@@ -64,6 +64,97 @@ void main() {
     expect(folders.mainFolders.single.ref.topicId, 7);
   });
 
+  test(
+    'trash hides descendants, survives snapshots and restores placement',
+    () async {
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      final parent = 'a' * 32;
+      final child = 'b' * 32;
+      final file = 'c' * 32;
+      final now = DateTime.utc(2026, 12, 4);
+      folders.apply(10, ForumFolderRecord.folder(7, parent, null, 'A', 0, 0));
+      folders.apply(11, ForumFolderRecord.folder(7, child, parent, 'B', 0, 0));
+      folders.apply(12, ForumFolderRecord.file(7, file, child));
+      folders.apply(
+        13,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFolder,
+          7,
+          parent,
+          null,
+          now,
+        ),
+      );
+      expect(folders.children(7, null), isEmpty);
+      expect(folders.isFileHidden(7, file), isTrue);
+
+      final restored = ForumFolders(null, scope)
+        ..loadState(folders.encodeState());
+      expect(restored.trash.single.deletedAt, now);
+      expect(restored.fileParent(7, file), child);
+      restored.apply(
+        14,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFile,
+          7,
+          file,
+          child,
+          now,
+        ),
+      );
+      final restore = ForumFolderRecord.trash(
+        ForumFolderAction.trashFolder,
+        7,
+        parent,
+        null,
+        null,
+      );
+      restored.apply(15, restore);
+      restored.apply(13, folders.trash.single);
+      expect(restored.children(7, parent).single.id, child);
+      expect(restored.isFileHidden(7, file), isTrue);
+      expect(restored.trash.single.parent, child);
+      restored.apply(
+        16,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFile,
+          7,
+          file,
+          child,
+          null,
+        ),
+      );
+      expect(restored.isFileHidden(7, file), isFalse);
+
+      restored.apply(
+        17,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashTopic,
+          7,
+          null,
+          null,
+          now,
+        ),
+      );
+      expect(restored.mainFolders.map((topic) => topic.ref.topicId), [8]);
+      expect(restored.isFileHidden(7, file), isTrue);
+    },
+  );
+
+  test('rejects a destination inside the source or a cyclic tree', () async {
+    final folders = ForumFolders(_Forum(), scope);
+    await folders.refresh();
+    final a = 'a' * 32;
+    final b = 'b' * 32;
+    folders.apply(10, ForumFolderRecord.folder(7, a, null, 'A', 0, 0));
+    folders.apply(11, ForumFolderRecord.folder(7, b, a, 'B', 0, 0));
+    expect(folders.isFolderHidden(7, b, excluding: a), isTrue);
+    expect(folders.isFolderHidden(7, b), isFalse);
+    folders.apply(12, ForumFolderRecord.folder(7, a, b, 'A', 0, 0));
+    expect(folders.isFolderHidden(7, b), isTrue);
+  });
+
   test('binds encrypted metadata to its group and envelope', () async {
     final root = await Directory.systemTemp.createTemp(
       'tevelum-folder-record-',

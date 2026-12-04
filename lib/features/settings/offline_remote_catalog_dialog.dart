@@ -213,7 +213,9 @@ class _OfflineRemoteCatalogDialogState
             if (topic == null) ...[
               if (_topics.isEmpty && !_busy && _error == null)
                 const Text('Keine gespeicherten Themen.'),
-              for (final id in _topics)
+              for (final id in _topics.where(
+                (id) => folders?.isTopicTrashed(id) != true,
+              ))
                 ListTile(
                   leading: const Icon(Icons.forum_outlined),
                   title: Text('Thema #$id'),
@@ -242,7 +244,8 @@ class _OfflineRemoteCatalogDialogState
               for (final row in _manifests.where(
                 (row) =>
                     folders == null ||
-                    folders.fileParent(topic, row.objectId) == folder?.id,
+                    (!folders.isFileHidden(topic, row.objectId) &&
+                        folders.fileParent(topic, row.objectId) == folder?.id),
               ))
                 ListTile(
                   leading: const Icon(Icons.insert_drive_file_outlined),

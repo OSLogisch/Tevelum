@@ -311,6 +311,108 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     );
   }
 
+  Future<void> _openTrash(ForumFolderSession session) async {
+    final folders = session.folders;
+    final names = <(int, String), String>{};
+    final entries = folders.trash.toList()
+      ..sort((a, b) => b.deletedAt!.compareTo(a.deletedAt!));
+    final pending = <int, Set<String>>{};
+    for (final item in entries) {
+      if (item.action == ForumFolderAction.trashFile) {
+        (pending[item.topic] ??= {}).add(item.id!);
+      }
+    }
+    await _run(() async {
+      for (final entry in pending.entries) {
+        final topic = folders.topic(entry.key);
+        if (topic == null) continue;
+        var page = await session.catalog.cachedManifests(topic.ref);
+        while (true) {
+          for (final row in page.items) {
+            if (entry.value.remove(row.objectId)) {
+              names[(entry.key, row.objectId)] = row.metadata.name;
+            }
+          }
+          if (entry.value.isEmpty || page.next == null || !mounted) break;
+          page = await session.catalog.cachedManifests(
+            topic.ref,
+            after: page.next,
+          );
+        }
+      }
+    });
+    if (!mounted || !identical(_session, session)) return;
+    final restored = await showDialog<ForumFolderRecord>(
+      context: context,
+      builder: (dialog) {
+        final local = MaterialLocalizations.of(dialog);
+        return AlertDialog(
+          title: const Text('Papierkorb'),
+          scrollable: true,
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (entries.isEmpty) const Text('Der Papierkorb ist leer.'),
+                for (final item in entries)
+                  ListTile(
+                    leading: Icon(
+                      item.action == ForumFolderAction.trashFile
+                          ? Icons.insert_drive_file_outlined
+                          : Icons.folder_outlined,
+                    ),
+                    title: Text(switch (item.action) {
+                      ForumFolderAction.trashTopic =>
+                        folders.topic(item.topic)?.name ?? 'Ordner',
+                      ForumFolderAction.trashFolder =>
+                        folders.folder(item.topic, item.id!)?.name ?? 'Ordner',
+                      _ => names[(item.topic, item.id!)] ?? item.id!,
+                    }),
+                    subtitle: Text(
+                      [
+                        if (item.action != ForumFolderAction.trashTopic)
+                          folders.folder(item.topic, item.parent ?? '')?.name ??
+                              folders.topic(item.topic)?.name ??
+                              'Tresor',
+                        local.formatMediumDate(item.deletedAt!.toLocal()),
+                        if (item.action != ForumFolderAction.trashTopic &&
+                            folders.isFolderHidden(item.topic, item.parent))
+                          'Zuerst den übergeordneten Ordner wiederherstellen',
+                      ].join(' · '),
+                    ),
+                    trailing: IconButton(
+                      tooltip: 'Wiederherstellen',
+                      icon: const Icon(Icons.restore),
+                      onPressed:
+                          !_online ||
+                              !session.canWrite ||
+                              (item.action != ForumFolderAction.trashTopic &&
+                                  folders.isFolderHidden(
+                                    item.topic,
+                                    item.parent,
+                                  ))
+                          ? null
+                          : () => Navigator.pop(dialog, item),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Schließen'),
+            ),
+          ],
+        );
+      },
+    );
+    if (mounted && restored != null && identical(_session, session)) {
+      await _run(() => session.restoreTrash(restored));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final session = _session;
@@ -388,6 +490,11 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
             'Wähle in den Einstellungen eine Telegram-Speichergruppe.',
           ),
         if (visible) ...[
+          ListTile(
+            leading: const Icon(Icons.delete_outline),
+            title: const Text('Papierkorb'),
+            onTap: _busy || _syncing != null ? null : () => _openTrash(session),
+          ),
           if (folders!.root case final root?)
             if (!folders.isSystemTopic(root.ref.topicId))
               ListTile(
@@ -405,17 +512,40 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
               ),
               title: Text(topic.name),
               onTap: _busy ? null : () => _open(session, topic),
-              trailing: IconButton(
-                tooltip: 'Hauptordner anpassen',
-                icon: const Icon(Icons.more_horiz),
-                onPressed:
-                    _busy ||
-                        !_online ||
-                        !(session.canWrite ||
-                            session.group?.canManageTopics == true ||
-                            topic.isOwned)
-                    ? null
-                    : () => _edit(session, topic),
+              trailing: PopupMenuButton<String>(
+                tooltip: 'Hauptordneraktionen',
+                enabled:
+                    !_busy &&
+                    _syncing == null &&
+                    _online &&
+                    (session.canWrite ||
+                        session.group?.canManageTopics == true ||
+                        topic.isOwned),
+                onSelected: (action) {
+                  if (action == 'edit') {
+                    _edit(session, topic);
+                  } else {
+                    _run(
+                      () => session.trashItems([
+                        ForumFolderRecord.trash(
+                          ForumFolderAction.trashTopic,
+                          topic.ref.topicId,
+                          null,
+                          null,
+                          null,
+                        ),
+                      ]),
+                    );
+                  }
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'edit', child: Text('Anpassen')),
+                  if (session.canWrite)
+                    const PopupMenuItem(
+                      value: 'trash',
+                      child: Text('In den Papierkorb'),
+                    ),
+                ],
               ),
             ),
         ],

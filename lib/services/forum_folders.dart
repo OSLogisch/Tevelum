@@ -14,7 +14,16 @@ const forumSnapshotTopicName = '_tevelum_metadaten';
 final _objectId = RegExp(r'^[0-9a-f]{32}$');
 final folderRecordName = RegExp(r'^[0-9a-f]{32}\.tvlo$');
 
-enum ForumFolderAction { folder, appearance, file, system, layout }
+enum ForumFolderAction {
+  folder,
+  appearance,
+  file,
+  system,
+  layout,
+  trashTopic,
+  trashFolder,
+  trashFile,
+}
 
 /// A single authenticated change. Telegram message order resolves concurrent
 /// edits to the same object, while edits to distinct objects are independent.
@@ -56,6 +65,23 @@ final class ForumFolderRecord {
       name = null,
       icon = compact ? 1 : 0,
       color = 0;
+
+  ForumFolderRecord.trash(
+    this.action,
+    this.topic,
+    this.id,
+    this.parent,
+    DateTime? deletedAt,
+  ) : name = deletedAt?.toUtc().toIso8601String(),
+      icon = 0,
+      color = 0;
+
+  DateTime? get deletedAt => switch (action) {
+    ForumFolderAction.trashTopic ||
+    ForumFolderAction.trashFolder ||
+    ForumFolderAction.trashFile => name == null ? null : DateTime.parse(name!),
+    _ => null,
+  };
 
   final ForumFolderAction action;
   final int topic;
@@ -104,6 +130,29 @@ final class ForumFolderRecord {
       final color,
     ] when group == chat && topic > 0 && topic <= 0x7fffffff) {
       switch (action) {
+        case 'trashTopic':
+        case 'trashFolder':
+        case 'trashFile':
+          final kind = ForumFolderAction.values.byName(action);
+          final time = name is String ? DateTime.tryParse(name) : null;
+          if (icon == 0 &&
+              color == 0 &&
+              (parent == null || _validId(parent)) &&
+              (name == null ||
+                  time?.toIso8601String() == name && time!.isUtc) &&
+              (kind == ForumFolderAction.trashTopic
+                  ? topic != forumRootTopicId && id == null && parent == null
+                  : _validId(id) &&
+                        (parent != id ||
+                            kind == ForumFolderAction.trashFile))) {
+            return ForumFolderRecord.trash(
+              kind,
+              topic,
+              id as String?,
+              parent as String?,
+              time,
+            );
+          }
         case 'folder':
           if (_validId(id) &&
               (parent == null || _validId(parent)) &&
@@ -318,7 +367,10 @@ final class ForumFolders {
   int get lastScanned => _lastScanned;
 
   Iterable<StorageTopic> get mainFolders => _topics.values.where(
-    (topic) => !topic.isGeneral && !isSystemTopic(topic.ref.topicId),
+    (topic) =>
+        !topic.isGeneral &&
+        !isSystemTopic(topic.ref.topicId) &&
+        !isTopicTrashed(topic.ref.topicId),
   );
 
   void hideSystemTopic(int id) {
@@ -440,8 +492,53 @@ final class ForumFolders {
         (record) =>
             record.action == ForumFolderAction.folder &&
             record.topic == topic &&
-            record.parent == parent,
+            record.parent == parent &&
+            !isFolderHidden(topic, record.id),
       );
+
+  StorageTopic? topic(int id) => _topics[id];
+
+  Iterable<ForumFolderRecord> get trash => _records.values
+      .map((entry) => entry.$2)
+      .where(
+        (record) => switch (record.action) {
+          ForumFolderAction.trashTopic ||
+          ForumFolderAction.trashFolder ||
+          ForumFolderAction.trashFile =>
+            record.name != null &&
+                _topics.containsKey(record.topic) &&
+                !isSystemTopic(record.topic),
+          _ => false,
+        },
+      );
+
+  bool _trashed(ForumFolderAction action, int topic, String? id) =>
+      _records[(action, topic, id)]?.$2.name != null;
+
+  bool isTopicTrashed(int topic) =>
+      _trashed(ForumFolderAction.trashTopic, topic, null);
+
+  bool isFolderHidden(int topic, String? id, {String? excluding}) {
+    if (isTopicTrashed(topic)) return true;
+    final visited = <String>{};
+    while (id != null) {
+      if (id == excluding ||
+          !visited.add(id) ||
+          _trashed(ForumFolderAction.trashFolder, topic, id))
+        return true;
+      final item = folder(topic, id);
+      if (item == null) return true;
+      id = item.parent;
+    }
+    return false;
+  }
+
+  bool isFileHidden(int topic, String id) =>
+      _trashed(ForumFolderAction.trashFile, topic, id) ||
+      isFolderHidden(topic, fileParent(topic, id));
+
+  ForumFolderRecord? currentTrash(ForumFolderRecord record) =>
+      _records[(record.action, record.topic, record.id)]?.$2;
 
   String? fileParent(int topic, String id) {
     final parent = _records[(ForumFolderAction.file, topic, id)]?.$2.parent;

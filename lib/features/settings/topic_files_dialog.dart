@@ -139,8 +139,37 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   String? get _folderParent => _folderPath.lastOrNull;
   bool get _canEditFolders => _online && widget.folderSession?.canWrite == true;
 
-  bool _shownInFolder(String id) =>
-      widget.folderSession?.folders.fileParent(_topicId, id) == _folderParent;
+  final _selectedFiles = <String>{};
+  bool _selecting = false;
+
+  bool _shownInFolder(String id) {
+    final folders = widget.folderSession?.folders;
+    return folders?.isFileHidden(_topicId, id) != true &&
+        folders?.fileParent(_topicId, id) == _folderParent;
+  }
+
+  Future<void> _trashFiles(Iterable<String> ids) => _run(() async {
+    final session = widget.folderSession;
+    if (session == null || !_canEditFolders) return;
+    final entries = ids.where(_shownInFolder).toList();
+    for (final (index, id) in entries.indexed) {
+      if (!mounted || !_canEditFolders) break;
+      setState(
+        () => _status = 'Papierkorb · ${index + 1} von ${entries.length}',
+      );
+      await session.trashItems([
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFile,
+          _topicId,
+          id,
+          _folderParent,
+          null,
+        ),
+      ]);
+      _selectedFiles.remove(id);
+    }
+    if (_selectedFiles.isEmpty) _selecting = false;
+  });
 
   Future<void> _editSubfolder([ForumFolderRecord? record]) => _run(() async {
     final session = widget.folderSession;
@@ -165,7 +194,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     );
   });
 
-  Future<void> _assignFile(String id) => _run(() async {
+  Future<void> _moveInTopic(
+    Iterable<String> ids, {
+    ForumFolderRecord? folder,
+  }) => _run(() async {
     final session = widget.folderSession;
     if (session == null || !_canEditFolders) return;
     final path = <ForumFolderRecord>[];
@@ -184,19 +216,20 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               _topicId,
               path.lastOrNull?.id,
             ))
-              SimpleDialogOption(
-                onPressed: () => update(() => path.add(child)),
-                child: Row(
-                  children: [
-                    forumFolderIcon(context, (
-                      icon: child.icon,
-                      color: child.color,
-                    )),
-                    const SizedBox(width: 8),
-                    Flexible(child: Text(child.name!)),
-                  ],
+              if (child.id != folder?.id)
+                SimpleDialogOption(
+                  onPressed: () => update(() => path.add(child)),
+                  child: Row(
+                    children: [
+                      forumFolderIcon(context, (
+                        icon: child.icon,
+                        color: child.color,
+                      )),
+                      const SizedBox(width: 8),
+                      Flexible(child: Text(child.name!)),
+                    ],
+                  ),
                 ),
-              ),
             SimpleDialogOption(
               onPressed: () =>
                   Navigator.pop(context, (parent: path.lastOrNull?.id)),
@@ -206,11 +239,50 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         ),
       ),
     );
-    if (target == null ||
-        !mounted ||
-        target.parent == session.folders.fileParent(_topicId, id))
+    if (target == null || !mounted || !_canEditFolders) return;
+    final folders = session.folders;
+    if (folders.isFolderHidden(
+      _topicId,
+      target.parent,
+      excluding: folder?.id,
+    )) {
+      throw const TvlException(TvlErrorCode.conflict, 'Invalid destination');
+    }
+    if (folder != null) {
+      if (folder.parent == target.parent) return;
+      if (folders
+          .children(_topicId, target.parent)
+          .any(
+            (child) => child.name!.toLowerCase() == folder.name!.toLowerCase(),
+          )) {
+        throw const TvlException(TvlErrorCode.conflict, 'Folder name exists');
+      }
+      await session.publish(
+        ForumFolderRecord.folder(
+          _topicId,
+          folder.id!,
+          target.parent,
+          folder.name!,
+          folder.icon,
+          folder.color,
+        ),
+      );
       return;
-    await session.publish(ForumFolderRecord.file(_topicId, id, target.parent));
+    }
+    final moving = ids.where(_shownInFolder).toList();
+    for (final (index, id) in moving.indexed) {
+      if (!mounted || !_canEditFolders) break;
+      if (target.parent != folders.fileParent(_topicId, id)) {
+        setState(
+          () => _status = 'Verschieben · ${index + 1} von ${moving.length}',
+        );
+        await session.publish(
+          ForumFolderRecord.file(_topicId, id, target.parent),
+        );
+      }
+      _selectedFiles.remove(id);
+    }
+    if (_selectedFiles.isEmpty) _selecting = false;
   });
 
   Widget _folderNavigation(ForumFolderSession session) {
@@ -256,12 +328,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             onTap: _busy
                 ? null
                 : () => setState(() => _folderPath.add(folder.id!)),
-            trailing: IconButton(
-              tooltip: 'Unterordner anpassen',
-              onPressed: _busy || !_canEditFolders
-                  ? null
-                  : () => _editSubfolder(folder),
-              icon: const Icon(Icons.more_horiz),
+            trailing: PopupMenuButton<String>(
+              enabled: !_busy && _canEditFolders,
+              tooltip: 'Ordneraktionen',
+              onSelected: (action) {
+                switch (action) {
+                  case 'edit':
+                    _editSubfolder(folder);
+                  case 'move':
+                    _moveInTopic(const [], folder: folder);
+                  case 'trash':
+                    _run(
+                      () => session.trashItems([
+                        ForumFolderRecord.trash(
+                          ForumFolderAction.trashFolder,
+                          _topicId,
+                          folder.id,
+                          folder.parent,
+                          null,
+                        ),
+                      ]),
+                    );
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'edit', child: Text('Anpassen')),
+                PopupMenuItem(value: 'move', child: Text('Verschieben')),
+                PopupMenuItem(value: 'trash', child: Text('In den Papierkorb')),
+              ],
             ),
           ),
       ],
@@ -1003,6 +1097,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if (_busy) const LinearProgressIndicator(),
               if (widget.folderSession case final session?)
                 _folderNavigation(session),
+              if (_selecting)
+                Wrap(
+                  children: [
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () => setState(() {
+                              _selecting = false;
+                              _selectedFiles.clear();
+                            }),
+                      child: const Text('Auswahl beenden'),
+                    ),
+                    TextButton(
+                      onPressed:
+                          _busy || !_canEditFolders || _selectedFiles.isEmpty
+                          ? null
+                          : () => _moveInTopic(_selectedFiles),
+                      child: const Text('Auswahl verschieben'),
+                    ),
+                    TextButton(
+                      onPressed:
+                          _busy || !_canEditFolders || _selectedFiles.isEmpty
+                          ? null
+                          : () => _trashFiles(_selectedFiles),
+                      child: const Text('Auswahl in den Papierkorb'),
+                    ),
+                  ],
+                ),
               if (_verified case final verified?)
                 FilledButton.icon(
                   onPressed: _busy ? null : () => _export(verified),
@@ -1183,20 +1305,40 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                               ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
                               : '${revision.manifest.size} Bytes · Fragmente noch ungeprüft',
                         ),
+                        selected:
+                            _selecting && _selectedFiles.contains(row.objectId),
                         onTap: _busy || !_online
                             ? null
+                            : _selecting
+                            ? () => setState(() {
+                                if (!_selectedFiles.remove(row.objectId)) {
+                                  _selectedFiles.add(row.objectId);
+                                }
+                              })
                             : () => _restore(revision.document),
                         trailing: _canRestore
                             ? PopupMenuButton<String>(
                                 enabled:
                                     !_busy && _online && !widget.topic.isClosed,
                                 tooltip: 'Dateiaktionen',
-                                onSelected: (action) => action == 'folder'
-                                    ? _assignFile(row.objectId)
-                                    : _changeManifest(
+                                onSelected: (action) {
+                                  switch (action) {
+                                    case 'folder':
+                                      _moveInTopic([row.objectId]);
+                                    case 'trash':
+                                      _trashFiles([row.objectId]);
+                                    case 'select':
+                                      setState(() {
+                                        _selecting = true;
+                                        _selectedFiles.add(row.objectId);
+                                      });
+                                    default:
+                                      _changeManifest(
                                         revision,
                                         remove: action == 'delete',
-                                      ),
+                                      );
+                                  }
+                                },
                                 itemBuilder: (_) => [
                                   if (_canEditFolders &&
                                       !widget.topic.isGeneral)
@@ -1208,10 +1350,21 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                     value: 'rename',
                                     child: Text('Umbenennen'),
                                   ),
-                                  const PopupMenuItem(
-                                    value: 'delete',
-                                    child: Text('Manifest löschen'),
-                                  ),
+                                  if (widget.folderSession == null)
+                                    const PopupMenuItem(
+                                      value: 'delete',
+                                      child: Text('Manifest löschen'),
+                                    ),
+                                  if (_canEditFolders) ...[
+                                    const PopupMenuItem(
+                                      value: 'select',
+                                      child: Text('Auswählen'),
+                                    ),
+                                    const PopupMenuItem(
+                                      value: 'trash',
+                                      child: Text('In den Papierkorb'),
+                                    ),
+                                  ],
                                 ],
                               )
                             : null,
