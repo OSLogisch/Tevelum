@@ -1,11 +1,16 @@
 package app.tevelum.tevelum
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.MediaController
+import android.widget.VideoView
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -36,6 +41,7 @@ internal class DocumentSources(
     private val worker = Executors.newSingleThreadExecutor()
     private val sources = mutableMapOf<String, Source>()
     private var picker: MethodChannel.Result? = null
+    private var videoPreview: AlertDialog? = null
     private var exportPicker: Pair<MethodChannel.Result, List<String>>? = null
 
     init {
@@ -47,12 +53,16 @@ internal class DocumentSources(
             dispatch(result) { StatFs(activity.cacheDir.path).availableBytes }
             return
         }
+        if (call.method == "previewVideo") {
+            previewVideo(call, result)
+            return
+        }
         if (call.method == "exportFiles") {
             pickExport(call, result)
             return
         }
         if (call.method == "pickSources") {
-            if (picker != null || exportPicker != null) {
+            if (picker != null || exportPicker != null || videoPreview != null) {
                 result.error("busy", null, null)
                 return
             }
@@ -107,8 +117,57 @@ internal class DocumentSources(
         }
     }
 
+    private fun previewVideo(call: MethodCall, result: MethodChannel.Result) {
+        if (videoPreview != null || picker != null || exportPicker != null) {
+            result.error("busy", null, null)
+            return
+        }
+        val file = runCatching { stagedFile(requireNotNull(call.argument<String>("path"))) }
+            .getOrElse {
+                result.error("ioFailure", null, null)
+                return
+            }
+        val video = VideoView(activity)
+        val controls = MediaController(activity)
+        controls.setAnchorView(video)
+        video.setMediaController(controls)
+        val frame = FrameLayout(activity)
+        val height = (activity.resources.displayMetrics.heightPixels * 0.45).toInt()
+        frame.addView(video, FrameLayout.LayoutParams(-1, height))
+        val dialog = AlertDialog.Builder(activity)
+            .setView(frame)
+            .setPositiveButton("Schließen", null)
+            .create()
+        videoPreview = dialog
+        var playable = true
+        video.setOnErrorListener { _, _, _ ->
+            playable = false
+            dialog.dismiss()
+            true
+        }
+        dialog.setOnDismissListener {
+            controls.hide()
+            video.stopPlayback()
+            videoPreview = null
+            result.success(playable)
+        }
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+        video.setVideoURI(Uri.fromFile(file))
+        video.start()
+    }
+
+    private fun stagedFile(path: String): File {
+        val original = File(path)
+        val file = original.canonicalFile
+        val stage = requireNotNull(file.parentFile)
+        require(file == original && file.isFile && stage.parentFile == activity.cacheDir.canonicalFile)
+        require(stage.name.startsWith("tvl-stage-"))
+        return file
+    }
+
     private fun pickExport(call: MethodCall, result: MethodChannel.Result) {
-        if (picker != null || exportPicker != null) {
+        if (picker != null || exportPicker != null || videoPreview != null) {
             result.error("busy", null, null)
             return
         }
@@ -132,15 +191,7 @@ internal class DocumentSources(
 
     private fun exportFiles(tree: Uri, paths: List<String>): Boolean {
         require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
-        val cache = activity.cacheDir.canonicalFile
-        val files = paths.map { path ->
-            val original = File(path)
-            val file = original.canonicalFile
-            val stage = file.parentFile ?: error("Missing stage")
-            require(file == original && file.isFile && stage.parentFile == cache)
-            require(stage.name.startsWith("tvl-stage-"))
-            file
-        }
+        val files = paths.map(::stagedFile)
         val stage = files.first().parentFile
         require(files.toSet().size == files.size && files.all { it.parentFile == stage })
         val target = DocumentsContract.buildDocumentUriUsingTree(
@@ -250,6 +301,7 @@ internal class DocumentSources(
     }
 
     fun close() {
+        videoPreview?.dismiss()
         channel.setMethodCallHandler(null)
         picker?.error("unavailable", null, null)
         picker = null

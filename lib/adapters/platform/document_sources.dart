@@ -54,6 +54,10 @@ final class NativeDocumentSources {
       await _channel.invokeMethod<bool>('exportFiles', {'paths': paths}) ??
       false;
 
+  Future<bool> previewVideo(String path) async =>
+      await _channel.invokeMethod<bool>('previewVideo', {'path': path}) ??
+      false;
+
   Future<List<DocumentSource>> pick({required bool multiple}) async {
     final response = await _channel.invokeListMethod<Object?>('pickSources', {
       'multiple': multiple,

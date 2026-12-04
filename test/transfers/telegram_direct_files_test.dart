@@ -15,6 +15,25 @@ StorageDocument _doc(String name) => StorageDocument(
 );
 
 void main() {
+  test(
+    'a new Telegram media revision cannot inherit a destructive selection',
+    () {
+      final original = _doc('plain.pdf');
+      final modified = StorageDocument(
+        ref: original.ref,
+        name: original.name,
+        size: original.size,
+        sentAt: original.sentAt,
+        revision: '1:other',
+      );
+      final id = TelegramDirectFiles.id(original);
+      expect(id.length, 32);
+      expect(TelegramDirectFiles.messageId(id), original.ref.messageId);
+      expect(TelegramDirectFiles.id(modified), isNot(id));
+      expect(TelegramDirectFiles.messageId('0' * 32), isNull);
+    },
+  );
+
   test('never exposes a renamed TVL container as plaintext', () async {
     final root = await Directory.systemTemp.createTemp('direct-file-');
     addTearDown(() => root.delete(recursive: true));

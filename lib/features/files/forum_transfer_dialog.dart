@@ -9,10 +9,10 @@ Future<ForumTransferTarget?> showForumTransferDestination(
   required ForumTransferKind kind,
   String? sourceFolder,
   required bool copy,
-}) {
+}) async {
   StorageTopicChoice? topic;
   final path = <ForumFolderRecord>[];
-  return showDialog<ForumTransferTarget>(
+  final target = await showDialog<ForumTransferTarget>(
     context: context,
     builder: (dialog) => StatefulBuilder(
       builder: (_, update) => SimpleDialog(
@@ -72,6 +72,28 @@ Future<ForumTransferTarget?> showForumTransferDestination(
       ),
     ),
   );
+  if (target == null || copy || target.topic == sourceTopic) return target;
+  if (!context.mounted) return null;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialog) => AlertDialog(
+      title: const Text('In ein anderes Thema verschieben?'),
+      content: const Text(
+        'Die ursprünglichen Telegram-Nachrichten werden erst nach Bestätigung der Übertragung entfernt.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialog, false),
+          child: const Text('Abbrechen'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialog, true),
+          child: const Text('Verschieben'),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true ? target : null;
 }
 
 typedef StorageTopicChoice = ({int id, String name});

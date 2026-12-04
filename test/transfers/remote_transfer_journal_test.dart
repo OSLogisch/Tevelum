@@ -6,9 +6,14 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/adapters/platform/document_sources.dart';
+import 'package:tevelum/services/forum_archive_operations.dart';
+import 'package:tevelum/services/forum_folders.dart';
+import 'package:tevelum/services/forum_folder_session.dart';
+import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/remote_transfer_journal.dart';
 import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_direct_files.dart';
 import 'package:tevelum/services/telegram_upload_jobs.dart';
 import 'package:tevelum/services/upload_coordinator.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -227,6 +232,201 @@ void main() {
   );
 
   test(
+    'migrates a legacy upload with an accepted receipt missing, then resumes on a second installation',
+    () async {
+      final root = await Directory.systemTemp.createTemp('legacy-migration-');
+      addTearDown(() => root.delete(recursive: true));
+      final folderA = await root.createTemp('first-');
+      final folderB = await root.createTemp('second-');
+      final first = LocalVault(directory: () async => folderA);
+      final second = LocalVault(directory: () async => folderB);
+      final setup = await first.prepare(_password);
+      await first.create(setup.wrapper);
+      await second.create(setup.wrapper);
+      final source = await File(
+        '${root.path}/legacy.bin',
+      ).writeAsBytes(List.filled(1400, 42));
+      final storage = _Transport(await root.createTemp('server-'));
+      final legacy = await TelegramUploadJobs(first, _LegacyTransport(storage))
+          .start(
+            password: _password,
+            source: source.path,
+            topic: _topic,
+            effectiveFragmentBytes: 1024,
+          );
+      expect(legacy.status, UploadResult.uncertain);
+      final accepted = storage.documents.values.single;
+      storage.documents.remove(accepted.ref);
+      final jobs = TelegramUploadJobs(first, storage);
+      expect(
+        (await jobs.resume(
+          password: _password,
+          topic: _topic,
+          fileId: legacy.fileId,
+        )).status,
+        UploadResult.uncertain,
+      );
+      expect(storage.media, [accepted.name]);
+      storage.documents[accepted.ref] = accepted;
+      storage.pause = true;
+      final migrated = await jobs.resume(
+        password: _password,
+        topic: _topic,
+        fileId: legacy.fileId,
+      );
+      expect(migrated.status, UploadResult.paused);
+      final finished = await TelegramUploadJobs(second, storage).resume(
+        password: _password,
+        topic: _topic,
+        fileId: legacy.fileId,
+        document: FileDocumentSource(
+          source,
+          'legacy.bin',
+          await source.length(),
+        ),
+      );
+      expect(finished.status, UploadResult.done);
+      expect(
+        storage.media.where((name) => name == accepted.name),
+        hasLength(1),
+      );
+      expect(storage.media.last, '${legacy.fileId}.tvlm');
+    },
+  );
+
+  test(
+    'raw copy is idempotent across installations and never repeats an uncertain dispatch',
+    () async {
+      final root = await Directory.systemTemp.createTemp('raw-copy-');
+      addTearDown(() => root.delete(recursive: true));
+      final folderA = await root.createTemp('first-');
+      final folderB = await root.createTemp('second-');
+      final first = LocalVault(directory: () async => folderA);
+      final second = LocalVault(directory: () async => folderB);
+      final setup = await first.prepare(_password);
+      await first.create(setup.wrapper);
+      await second.create(setup.wrapper);
+      final transport = _Transport(await root.createTemp('server-'));
+      final source = _doc(
+        (scope: _topic.scope, topicId: 8),
+        100,
+        'ordinary.pdf',
+        5,
+      );
+      Future<StorageDocument> copy(
+        LocalVault vault,
+        String id,
+        StorageDocument? doc,
+      ) => TelegramUploadJobs(vault, transport).copyDirect(
+        password: _password,
+        topic: _topic,
+        id: id,
+        sourceRef: source.ref,
+        source: doc,
+      );
+      final unresolved = 'a' * 32;
+      await expectLater(
+        copy(first, unresolved, source),
+        throwsA(isA<StorageTransportException>()),
+      );
+      await expectLater(
+        copy(second, unresolved, source),
+        throwsA(isA<StorageTransportException>()),
+      );
+      expect(transport.reuses, 1);
+      final saved = await copy(first, _id, source);
+      final recovered = await copy(second, _id, null);
+      expect(recovered.ref, saved.ref);
+      expect(recovered.name, source.name);
+      expect(transport.reuses, 2);
+      expect(transport.removed, isEmpty);
+    },
+  );
+
+  test(
+    'moves direct media with its folder metadata and restores and purges only the selected revision',
+    () async {
+      final root = await Directory.systemTemp.createTemp('direct-forum-');
+      addTearDown(() => root.delete(recursive: true));
+      final folder = await root.createTemp('vault-');
+      final vault = LocalVault(directory: () async => folder);
+      await vault.create((await vault.prepare(_password)).wrapper);
+      final catalog = await LocalCatalog.unlock(vault, _password);
+      addTearDown(catalog.close);
+      final storage = _Transport(await root.createTemp('server-'))
+        ..lose = false;
+      final origin = (scope: _topic.scope, topicId: 8);
+      final source = _doc(origin, 100, 'direct.bin', 32);
+      final sibling = _doc(origin, 101, 'another.bin', 32);
+      storage.documents[source.ref] = source;
+      storage.documents[sibling.ref] = sibling;
+      final session = ForumFolderSession(storage, _topic.scope, catalog, vault);
+      await session.refreshTopics(null);
+      await session.refreshMetadata(null);
+      final operations = ForumArchiveOperations(session, _password);
+      const parent = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      await session.publish(
+        ForumFolderRecord.folder(
+          _topic.topicId,
+          parent,
+          null,
+          'Destination',
+          0,
+          0,
+        ),
+      );
+      await operations.transfer(
+        sourceTopic: origin.topicId,
+        kind: ForumTransferKind.file,
+        sources: [TelegramDirectFiles.id(source)],
+        target: (topic: _topic.topicId, parent: parent),
+        copy: false,
+      );
+      expect(storage.documents.keys, isNot(contains(source.ref)));
+      expect(storage.documents[sibling.ref], sibling);
+      final destination = storage.documents.values.singleWhere(
+        (doc) => doc.ref.topic == _topic,
+      );
+      final id = TelegramDirectFiles.id(destination);
+      expect(session.folders.fileParent(_topic.topicId, id), parent);
+      expect(
+        (await catalog.cachedDirectFiles(_topic)).items.single.document.ref,
+        destination.ref,
+      );
+
+      final entry = ForumFolderRecord.trash(
+        ForumFolderAction.trashFile,
+        _topic.topicId,
+        id,
+        parent,
+        null,
+      );
+      await session.trashItems([entry]);
+      expect(session.folders.isFileHidden(_topic.topicId, id), isTrue);
+      expect(storage.documents[destination.ref], destination);
+      await session.restoreTrash(session.folders.currentTrash(entry)!);
+      expect(session.folders.isFileHidden(_topic.topicId, id), isFalse);
+      await session.trashItems([entry]);
+      storage.documents[destination.ref] = _doc(
+        _topic,
+        destination.ref.messageId,
+        'replaced.bin',
+        17,
+      );
+      await expectLater(
+        operations.purge(session.folders.trash),
+        throwsA(isA<TvlException>()),
+      );
+      expect(storage.documents[destination.ref]?.name, 'replaced.bin');
+      storage.documents[destination.ref] = destination;
+      await operations.purge(session.folders.trash);
+      expect(storage.documents.keys, isNot(contains(destination.ref)));
+      expect(storage.documents[sibling.ref], sibling);
+      expect((await catalog.cachedDirectFiles(_topic)).items, isEmpty);
+    },
+  );
+
+  test(
     'a move reuses an accepted destination fragment after losing its receipt',
     () async {
       final root = await Directory.systemTemp.createTemp('remote-move-');
@@ -310,7 +510,12 @@ StorageDocument _doc(StorageTopicRef topic, int id, String name, int size) =>
     );
 
 final class _Transport
-    implements StorageTransport, StorageTopicHistory, StorageDocumentReuse {
+    implements
+        StorageTransport,
+        StorageTopicHistory,
+        StorageDocumentReuse,
+        StorageDirectFiles,
+        StorageDirectFileCopy {
   _Transport(this.server);
   final Directory server;
   final documents = <StorageDocumentRef, StorageDocument>{};
@@ -320,6 +525,50 @@ final class _Transport
   bool pause = false;
   int _nextId = 0;
   final removed = <String>[];
+
+  @override
+  Future<StorageGroup> inspectGroup(StorageScope scope) async => StorageGroup(
+    scope: scope,
+    title: 'Fixture forum',
+    memberCount: 1,
+    autoDelete: Duration.zero,
+    canSendDocuments: true,
+    canCreateTopics: true,
+    canManageTopics: true,
+    canDeleteMessages: true,
+  );
+
+  @override
+  Future<StoragePage<StorageTopic, StorageTopicCursor>> listTopics(
+    StorageScope scope, {
+    StorageTopicCursor? cursor,
+  }) async => StoragePage([
+    for (final id in [1, _topic.topicId, 8])
+      StorageTopic(
+        ref: (scope: scope, topicId: id),
+        name: 'Fixture topic $id',
+        isGeneral: id == 1,
+        isClosed: false,
+        isHidden: false,
+        isOwned: true,
+      ),
+  ], null);
+
+  @override
+  Future<void> requireDirectFileAccess(StorageDocument document) async {
+    expect(documents[document.ref], document);
+  }
+
+  @override
+  Future<void> deleteDirectFiles(
+    List<StorageDocument> documents, {
+    required bool confirmed,
+  }) async {
+    for (final document in documents) {
+      expect(this.documents[document.ref], document);
+      await deleteDocument(document.ref, confirmed: confirmed);
+    }
+  }
 
   @override
   Future<StorageSendReceipt> sendDocument(
@@ -342,6 +591,12 @@ final class _Transport
     }
     return StorageSendReceipt(null, Future.value(doc), alreadyConfirmed: doc);
   }
+
+  @override
+  Future<StorageSendReceipt> copyDirectFile(
+    StorageDocument source,
+    StorageTopicRef target,
+  ) => reuseDocument(source, target);
 
   @override
   Future<StorageSendReceipt> reuseDocument(
@@ -418,6 +673,26 @@ final class _Transport
 
   @override
   Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _LegacyTransport implements StorageTransport {
+  _LegacyTransport(this.remote);
+  final _Transport remote;
+
+  @override
+  Future<StorageSendReceipt> sendDocument(StorageTopicRef topic, File staged) =>
+      remote.sendDocument(topic, staged);
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listDocuments(
+    StorageTopicRef topic, {
+    int? cursor,
+    String? fileName,
+    bool includeNonstandardNames = false,
+  }) => remote.listDocuments(topic, cursor: cursor, fileName: fileName);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

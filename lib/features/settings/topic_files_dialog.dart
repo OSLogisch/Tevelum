@@ -109,7 +109,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   final _files = <StorageDocumentRef, StorageDocument>{};
   final _directFiles = <StorageDocumentRef, StorageDocument>{};
   final _selectedDirect = <StorageDocumentRef>{};
-  final _checkedDirect = <StorageDocumentRef>{};
+  final _directStatus = <StorageDocumentRef, DirectFileStatus>{};
+  final _cachedDirect = <StorageDocumentRef, CachedDirectFile>{};
+  int? _directCacheCursor;
+  bool _directCacheEnd = false;
+  bool _gallery = false;
   final _fileIssues = <StorageDocumentRef, String>{};
   final _contentVerified = <StorageDocumentRef>{};
   int? _cursor;
@@ -256,6 +260,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       _indexedMessages.clear();
       _files.clear();
       _cached.clear();
+      _directFiles.clear();
+      _cachedDirect.clear();
+      _directCacheEnd = false;
+      _directCacheCursor = null;
+      _selectedDirect.clear();
       _rechecked.clear();
       _cursor = null;
       _cacheCursor = null;
@@ -440,6 +449,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   bool _hasVisibleMessage(int id) =>
       _files.containsKey((topic: widget.topic.ref, messageId: id)) ||
       _directFiles.containsKey((topic: widget.topic.ref, messageId: id)) ||
+      _cachedDirect.containsKey((topic: widget.topic.ref, messageId: id)) ||
       _indexedMessages.contains(id);
 
   void _setOnline(bool online) {
@@ -470,12 +480,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       for (final id in update.messageIds) {
         final ref = (topic: widget.topic.ref, messageId: id);
         _fileIssues.remove(ref);
-        _checkedDirect.remove(ref);
+        _directStatus.remove(ref);
         _contentVerified.remove(ref);
       }
     });
     if (widget.storage is StorageDirectFiles && _online) {
-      unawaited(_updateDirectFiles(update, _changeSequence));
+      unawaited(
+        _updateDirectFiles(update, _changeSequence).catchError((Object _) {
+          // Keep the last known metadata when Telegram or the catalog is busy.
+        }),
+      );
     }
   }
 
@@ -499,9 +513,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           return;
       }
       if (!mounted || !_online || sequence != _changeSequence) return;
+      final isDirect =
+          document != null && TelegramDirectFiles.visible(document);
+      await widget.catalog?.putDirectFiles(widget.topic.ref, [
+        if (isDirect) (document: document, status: DirectFileStatus.unknown),
+      ], removed: isDirect ? const [] : [id]);
+      if (!mounted || !_online || sequence != _changeSequence) return;
       setState(() {
-        if (document != null && TelegramDirectFiles.visible(document)) {
-          _directFiles[ref] = document;
+        _cachedDirect.remove(ref);
+        if (isDirect) {
+          _directFiles[ref] = document!;
         } else {
           _directFiles.remove(ref);
           _selectedDirect.remove(ref);
@@ -534,7 +555,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             StorageTransportProblem.forbidden =>
               'Telegram hat die Aktion wegen fehlender Rechte abgewiesen.',
             StorageTransportProblem.outcomeUnknown =>
-              'Der Telegram-Stand ist unklar. Lade die Manifeste erneut.',
+              'Telegram hat den Transfer nicht eindeutig bestätigt. Die App sendet ihn nicht erneut.',
             _ => 'Die Telegram-Aktion konnte nicht abgeschlossen werden.',
           },
         );
@@ -573,6 +594,14 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           )
         : await storage.listDocuments(widget.topic.ref, cursor: _cursor);
     if (!mounted) return;
+    final direct = [
+      for (final item in page.items)
+        if (TelegramDirectFiles.visible(item))
+          (document: item, status: DirectFileStatus.unknown),
+    ];
+    if (direct.isNotEmpty)
+      await widget.catalog?.putDirectFiles(widget.topic.ref, direct);
+    if (!mounted) return;
     setState(() {
       for (final item in page.items) {
         if (_manifestName.stringMatch(item.name) == item.name)
@@ -597,22 +626,48 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       widget.storage,
       availableBytes: _freeBytes,
     );
-    await direct.use(document, (file) async {
-      if (!mounted) return;
-      setState(() => _checkedDirect.add(document.ref));
-      if (export) {
-        TvlManifest.checkName(document.name);
-        if (Platform.isWindows) {
-          final target = await getDirectoryPath(
-            confirmButtonText: 'Zielordner auswählen',
-          );
-          if (target == null || !mounted) return;
-          await exportVerifiedWindowsFile(
-            source: file,
-            destination: target,
-            name: document.name,
-          );
-        } else {
+    final mime = document.mimeType ?? '';
+    final video =
+        document.mediaKind == StorageMediaKind.video ||
+        mime.startsWith('video/');
+    try {
+      await direct.use(document, (file) async {
+        if (!mounted) return;
+        await _rememberDirectStatus(document, DirectFileStatus.plaintext);
+        if (!mounted) return;
+        if (export) {
+          TvlManifest.checkName(document.name);
+          if (Platform.isWindows) {
+            final target = await getDirectoryPath(
+              confirmButtonText: 'Zielordner auswählen',
+            );
+            if (target == null || !mounted) return;
+            await exportVerifiedWindowsFile(
+              source: file,
+              destination: target,
+              name: document.name,
+            );
+          } else {
+            final stage = await TelegramRestoreExportStage.create(
+              await TelegramRestoreJobs.restoreScratchDirectory(),
+            );
+            try {
+              final copy = await file.copy(
+                '${stage.directory.path}${Platform.pathSeparator}${document.name}',
+              );
+              if (!await const NativeDocumentSources().export([copy.path]))
+                return;
+            } finally {
+              await stage.discard();
+            }
+          }
+          if (mounted) setState(() => _status = 'Datei exportiert.');
+          return;
+        }
+        if (video && _mobile) {
+          if (await _freeBytes() < (document.size ?? 0) + _cacheReserve)
+            throw const ProviderSpaceException();
+          TvlManifest.checkName(document.name);
           final stage = await TelegramRestoreExportStage.create(
             await TelegramRestoreJobs.restoreScratchDirectory(),
           );
@@ -620,69 +675,194 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             final copy = await file.copy(
               '${stage.directory.path}${Platform.pathSeparator}${document.name}',
             );
-            if (!await const NativeDocumentSources().export([copy.path]))
-              return;
+            if (mounted &&
+                !await const NativeDocumentSources().previewVideo(copy.path) &&
+                mounted) {
+              setState(
+                () => _status = 'Für dieses Video ist der Export verfügbar.',
+              );
+            }
           } finally {
             await stage.discard();
           }
+          return;
         }
-        if (mounted) setState(() => _status = 'Datei exportiert.');
-        return;
-      }
-      final mime = document.mimeType ?? '';
-      final image =
-          document.mediaKind == StorageMediaKind.photo ||
-          const {
-            'image/jpeg',
-            'image/png',
-            'image/gif',
-            'image/webp',
-          }.contains(mime);
-      final text = mime.startsWith('text/');
-      if (!image && !text) {
-        setState(
-          () => _status = 'Für diesen Dateityp ist der Export verfügbar.',
-        );
-        return;
-      }
-      final bytes = await file.readAsBytes();
-      if (!mounted) return;
-      final provider = image
-          ? ResizeImage(
-              MemoryImage(bytes),
-              width: 1024,
-              height: 1024,
-              policy: ResizeImagePolicy.fit,
-              allowUpscaling: false,
-            )
-          : null;
-      try {
-        await showDialog<void>(
-          context: context,
-          builder: (dialog) => AlertDialog(
-            title: Text(document.name),
-            scrollable: true,
-            content: provider == null
-                ? SelectableText(utf8.decode(bytes, allowMalformed: true))
-                : Image(
-                    image: provider,
-                    errorBuilder: (_, _, _) => const Text(
-                      'Diese Vorschau konnte nicht geöffnet werden.',
+        final image =
+            document.mediaKind == StorageMediaKind.photo ||
+            const {
+              'image/jpeg',
+              'image/png',
+              'image/gif',
+              'image/webp',
+            }.contains(mime);
+        final text = mime.startsWith('text/');
+        if (!image && !text) {
+          setState(
+            () => _status = 'Für diesen Dateityp ist der Export verfügbar.',
+          );
+          return;
+        }
+        await _showFilePreview(file, document.name, image: image);
+      }, maximum: export || video && _mobile ? null : 16 * 1024 * 1024);
+    } on TvlException catch (error) {
+      final status = _directProblem(error);
+      if (status == null) rethrow;
+      await _rememberDirectStatus(document, status);
+      if (mounted) setState(() => _status = status.label);
+    }
+  });
+
+  static DirectFileStatus? _directProblem(TvlException error) =>
+      switch (error.code) {
+        TvlErrorCode.authenticationFailed => DirectFileStatus.locked,
+        TvlErrorCode.invalidFormat ||
+        TvlErrorCode.missingPart => DirectFileStatus.damaged,
+        _ => null,
+      };
+
+  Future<void> _showFilePreview(
+    File file,
+    String name, {
+    required bool image,
+  }) async {
+    final bytes = await file.readAsBytes();
+    if (!mounted) return;
+    final provider = image
+        ? ResizeImage(
+            MemoryImage(bytes),
+            width: 1024,
+            height: 1024,
+            policy: ResizeImagePolicy.fit,
+            allowUpscaling: false,
+          )
+        : null;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: Text(name),
+          scrollable: true,
+          content: provider == null
+              ? SelectableText(utf8.decode(bytes, allowMalformed: true))
+              : Image(
+                  image: provider,
+                  errorBuilder: (_, _, _) => const Text(
+                    'Diese Vorschau konnte nicht geöffnet werden.',
+                  ),
+                ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Schließen'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      await provider?.evict();
+    }
+  }
+
+  Future<void> _rememberDirectStatus(
+    StorageDocument document,
+    DirectFileStatus status,
+  ) async {
+    await widget.catalog?.putDirectFiles(widget.topic.ref, [
+      (document: document, status: status),
+    ]);
+    if (mounted) setState(() => _directStatus[document.ref] = status);
+  }
+
+  Widget _directTile(CachedDirectFile row, {required bool online}) {
+    final (:document, :status) = row;
+    final known = _directStatus[document.ref] ?? status;
+    final canUse =
+        online &&
+        !_busy &&
+        _canRestore &&
+        known != DirectFileStatus.locked &&
+        known != DirectFileStatus.damaged;
+    final canOrganize =
+        online && !_busy && _canEditFolders && document.revision != null;
+    final id = TelegramDirectFiles.id(document);
+    return ListTile(
+      leading: Icon(switch (known) {
+        DirectFileStatus.locked => Icons.lock_outline,
+        DirectFileStatus.damaged => Icons.warning_amber_outlined,
+        _ => switch (document.mediaKind) {
+          StorageMediaKind.photo => Icons.image_outlined,
+          StorageMediaKind.video => Icons.movie_outlined,
+          StorageMediaKind.document => Icons.insert_drive_file_outlined,
+        },
+      }),
+      title: Text(document.name),
+      subtitle: Text(
+        [
+          if (document.size case final size?)
+            '${MaterialLocalizations.of(context).formatDecimal(size)} Bytes',
+          if (document.mimeType case final mime? when mime.isNotEmpty) mime,
+          known.label,
+        ].join(' · '),
+      ),
+      selected: _selectedDirect.contains(document.ref),
+      onTap: canUse ? () => _directFileAction(document, export: false) : null,
+      trailing: canUse || canOrganize
+          ? PopupMenuButton<String>(
+              tooltip: 'Dateiaktionen',
+              onSelected: (action) {
+                switch (action) {
+                  case 'export':
+                    _directFileAction(document, export: true);
+                  case 'encrypt':
+                    _encryptDirect([document]);
+                  case 'copy':
+                  case 'move':
+                    _transferItems([id], copy: action == 'copy');
+                  case 'trash':
+                    _trashFiles([id]);
+                  case 'select':
+                    setState(() {
+                      if (!_selectedDirect.remove(document.ref))
+                        _selectedDirect.add(document.ref);
+                    });
+                }
+              },
+              itemBuilder: (_) => [
+                if (canUse)
+                  const PopupMenuItem(
+                    value: 'export',
+                    child: Text('Herunterladen und exportieren'),
+                  ),
+                if (canOrganize) ...[
+                  const PopupMenuItem(
+                    value: 'move',
+                    child: Text('Verschieben'),
+                  ),
+                  const PopupMenuItem(value: 'copy', child: Text('Kopieren')),
+                  const PopupMenuItem(
+                    value: 'trash',
+                    child: Text('In den Papierkorb'),
+                  ),
+                ],
+                if (canUse && _canUpload && widget.catalog != null) ...[
+                  const PopupMenuItem(
+                    value: 'encrypt',
+                    child: Text('Nachträglich verschlüsseln'),
+                  ),
+                  PopupMenuItem(
+                    value: 'select',
+                    child: Text(
+                      _selectedDirect.contains(document.ref)
+                          ? 'Auswahl entfernen'
+                          : 'Auswählen',
                     ),
                   ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialog),
-                child: const Text('Schließen'),
-              ),
-            ],
-          ),
-        );
-      } finally {
-        await provider?.evict();
-      }
-    }, maximum: export ? null : 8 * 1024 * 1024);
-  });
+                ],
+              ],
+            )
+          : null,
+    );
+  }
 
   Future<void> _encryptDirect(List<StorageDocument> originals) =>
       _run(() => _encryptSelected(originals));
@@ -711,14 +891,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           free - _cacheReserve - (original.size ?? free),
         );
         if (capacity < 1024) throw const ProviderSpaceException();
-        final encrypted = await direct.encrypt(
-          original: original,
-          vault: vault,
-          catalog: catalog,
-          password: password,
-          fragmentBytes: capacity,
-        );
+        final StorageDocument? encrypted;
+        try {
+          encrypted = await direct.encrypt(
+            original: original,
+            vault: vault,
+            catalog: catalog,
+            password: password,
+            fragmentBytes: capacity,
+          );
+        } on TvlException catch (error) {
+          final problem = _directProblem(error);
+          if (problem == null) rethrow;
+          await _rememberDirectStatus(original, problem);
+          if (mounted) setState(() => _status = problem.label);
+          return;
+        }
         if (encrypted == null) break;
+        await _rememberDirectStatus(original, DirectFileStatus.plaintext);
+        if (widget.folderSession case final session? when session.canWrite) {
+          final parent = session.folders.fileParent(
+            _topicId,
+            TelegramDirectFiles.id(original),
+          );
+          final id = encrypted.name.substring(0, 32);
+          if (parent != session.folders.fileParent(_topicId, id)) {
+            await session.publish(ForumFolderRecord.file(_topicId, id, parent));
+          }
+        }
         completed.add((original, encrypted));
         if (!mounted || _pauseRequested) return;
       }
@@ -760,11 +960,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         password: password,
         confirmed: true,
       );
+      await catalog.putDirectFiles(
+        widget.topic.ref,
+        [],
+        removed: completed.map((pair) => pair.$1.ref.messageId).toList(),
+      );
       if (mounted)
         setState(() {
           for (final (original, _) in completed) {
             _directFiles.remove(original.ref);
-            _checkedDirect.remove(original.ref);
+            _cachedDirect.remove(original.ref);
+            _directStatus.remove(original.ref);
           }
         });
     }
@@ -868,7 +1074,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ListTile(
                     title: Text(job.name),
                     subtitle: Text(
-                      '${job.confirmed} von ${job.fragments} Fragmenten bestätigt',
+                      '${job.confirmed} von ${job.fragments} Fragmenten bestätigt'
+                      '${job.legacy ? ' · Älteres Upload-Journal' : ''}',
                     ),
                     onTap: job.cancelled
                         ? null
@@ -876,14 +1083,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                             id: job.id,
                             cancel: false,
                           )),
-                    trailing: IconButton(
-                      tooltip: job.cancelled
-                          ? 'Bereinigung wiederholen'
-                          : 'Upload abbrechen',
-                      icon: const Icon(Icons.delete_outline),
-                      onPressed: () =>
-                          Navigator.pop(dialog, (id: job.id, cancel: true)),
-                    ),
+                    trailing: job.legacy
+                        ? null
+                        : IconButton(
+                            tooltip: job.cancelled
+                                ? 'Bereinigung wiederholen'
+                                : 'Upload abbrechen',
+                            icon: const Icon(Icons.delete_outline),
+                            onPressed: () => Navigator.pop(dialog, (
+                              id: job.id,
+                              cancel: true,
+                            )),
+                          ),
                   ),
               ],
             ),
@@ -1087,7 +1298,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   Future<void> _readCache() => _run(() async {
     final catalog = widget.catalog;
     final StoragePage<CachedRemoteManifest, RemoteCatalogCursor> result;
-    if (catalog != null) {
+    if (_cacheEnd) {
+      result = const StoragePage([], null);
+    } else if (catalog != null) {
       result = await catalog.cachedManifests(
         widget.topic.ref,
         after: _cacheCursor,
@@ -1104,6 +1317,12 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         isCancelled: () => !mounted,
       );
     }
+    final direct = _directCacheEnd
+        ? null
+        : await widget.catalog?.cachedDirectFiles(
+            widget.topic.ref,
+            after: _directCacheCursor,
+          );
     if (mounted)
       setState(() {
         for (final row in result.items) {
@@ -1111,6 +1330,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         }
         _cacheCursor = result.next;
         _cacheEnd = result.next == null;
+        if (direct != null) {
+          for (final row in direct.items) {
+            _cachedDirect[row.document.ref] = row;
+          }
+          _directCacheCursor = direct.next;
+        }
+        _directCacheEnd = direct?.next == null;
         _showCache = true;
       });
   });
@@ -1480,9 +1706,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     await widget.syncVault?.call();
     if (!mounted || _busy || widget.catalog == null) return;
     _cacheCursor = null;
+    _cacheEnd = false;
+    _directCacheCursor = null;
+    _directCacheEnd = false;
     _cached.clear();
+    _cachedDirect.clear();
     await _readCache();
   }
+
+  static bool _mediaMime(String? mime) =>
+      mime?.startsWith('image/') == true || mime?.startsWith('video/') == true;
 
   @override
   Widget build(BuildContext context) {
@@ -1496,6 +1729,25 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final documents = _files.values.where(
       (document) => _shownInFolder(document.name.substring(0, 32)),
     );
+    final direct =
+        <StorageDocumentRef, CachedDirectFile>{
+          ..._cachedDirect,
+          for (final document in _directFiles.values)
+            document.ref: (
+              document: document,
+              status:
+                  _directStatus[document.ref] ??
+                  (_cachedDirect[document.ref]?.document.revision ==
+                          document.revision
+                      ? _cachedDirect[document.ref]?.status
+                      : null) ??
+                  DirectFileStatus.unknown,
+            ),
+        }.values.where(
+          (row) =>
+              _shownInFolder(TelegramDirectFiles.id(row.document)) &&
+              (!_gallery || TelegramDirectFiles.isMedia(row.document)),
+        );
     final dialog = PopScope(
       canPop: !_busy,
       child: AlertDialog(
@@ -1516,6 +1768,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if (_busy) const LinearProgressIndicator(),
               if (widget.folderSession case final session?)
                 _folderNavigation(session),
+              if (widget.storage is StorageDirectFiles)
+                FilterChip(
+                  selected: _gallery,
+                  avatar: const Icon(Icons.photo_library_outlined),
+                  label: const Text('Galerie'),
+                  onSelected: _busy
+                      ? null
+                      : (value) => setState(() => _gallery = value),
+                ),
               if (_selecting)
                 Wrap(
                   children: [
@@ -1551,12 +1812,51 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     ),
                   ],
                 ),
-              if (_verified case final verified?)
+              if (_verified case final verified?) ...[
+                if (_mediaMime(verified.manifest.mime) ||
+                    RegExp(
+                      r'\.(?:jpg|jpeg|png|gif|webp|mp4|mov|m4v)$',
+                      caseSensitive: false,
+                    ).hasMatch(verified.manifest.name))
+                  TextButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _run(() async {
+                            final mime = verified.manifest.mime ?? '';
+                            final file = verified.files.single;
+                            if (mime.startsWith('video/') ||
+                                RegExp(
+                                  r'\.(?:mp4|mov|m4v)$',
+                                  caseSensitive: false,
+                                ).hasMatch(verified.manifest.name)) {
+                              if (_mobile &&
+                                  await const NativeDocumentSources()
+                                      .previewVideo(file.path))
+                                return;
+                            } else if (await file.length() <=
+                                16 * 1024 * 1024) {
+                              await _showFilePreview(
+                                file,
+                                verified.manifest.name,
+                                image: true,
+                              );
+                              return;
+                            }
+                            if (mounted)
+                              setState(
+                                () => _status =
+                                    'Für dieses Format oder diese Dateigröße ist der Export verfügbar.',
+                              );
+                          }),
+                    icon: const Icon(Icons.preview_outlined),
+                    label: const Text('Vorschau'),
+                  ),
                 FilledButton.icon(
                   onPressed: _busy ? null : () => _export(verified),
                   icon: const Icon(Icons.download_outlined),
                   label: const Text('Wiederhergestellte Datei exportieren'),
                 ),
+              ],
               if (_status case final status?)
                 Semantics(liveRegion: true, child: Text(status)),
               if (!_online)
@@ -1640,7 +1940,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   onPressed: _busy ? null : () => _upload(loadPending: true),
                   child: const Text('Gespeicherte Uploads'),
                 ),
-              if (_canRestore && !_cacheEnd)
+              if (_canRestore && (!_cacheEnd || !_directCacheEnd))
                 TextButton(
                   onPressed: _busy ? null : _readCache,
                   child: Text(
@@ -1687,7 +1987,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
                 if (cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in cached) _cachedEntry(row),
+                for (final row in cached)
+                  if (!_gallery || _mediaMime(row.metadata.mime))
+                    _cachedEntry(row),
               ],
               if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
@@ -1710,197 +2012,142 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ),
               if (_logicalFiles.isNotEmpty && (_online || !_showCache))
                 for (final row in logical)
-                  if (row.revisions.isEmpty)
-                    ListTile(
-                      leading: const Icon(Icons.lock_outline),
-                      title: const Text('Verschlüsseltes Manifest'),
-                      subtitle: Text(
-                        row.status == RemoteManifestStatus.missing
-                            ? 'Manifest fehlt'
-                            : switch (row.failure) {
-                                RemoteManifestFailure.malformed =>
-                                  'Beschädigt oder unvollständig',
-                                RemoteManifestFailure.authentication =>
-                                  'Entschlüsselung fehlgeschlagen',
-                                _ => 'Dateistatus ungeprüft',
-                              },
-                      ),
-                    )
-                  else
-                    for (final revision in row.revisions)
+                  if (!_gallery ||
+                      row.revisions.any(
+                        (revision) => _mediaMime(revision.manifest.mime),
+                      ))
+                    if (row.revisions.isEmpty)
                       ListTile(
                         leading: const Icon(Icons.lock_outline),
-                        title: Text(revision.manifest.name),
+                        title: const Text('Verschlüsseltes Manifest'),
                         subtitle: Text(
-                          _recheckAll ||
-                                  _invalidated.contains(
-                                    revision.document.ref.messageId,
-                                  )
-                              ? 'Neuprüfung erforderlich'
-                              : row.status == RemoteManifestStatus.conflict
-                              ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
-                              : _fileIssues[revision.document.ref] ??
-                                    '${revision.manifest.size} Bytes · ${_contentVerified.contains(revision.document.ref) ? 'Entschlüsselbar' : 'Manifest entschlüsselt'}',
-                        ),
-                        selected:
-                            _selecting && _selectedFiles.contains(row.objectId),
-                        onTap: _busy || !_online
-                            ? null
-                            : _selecting
-                            ? () => setState(() {
-                                if (!_selectedFiles.remove(row.objectId)) {
-                                  _selectedFiles.add(row.objectId);
-                                }
-                              })
-                            : () => _restore(revision.document),
-                        trailing: _canRestore
-                            ? PopupMenuButton<String>(
-                                enabled:
-                                    !_busy && _online && !widget.topic.isClosed,
-                                tooltip: 'Dateiaktionen',
-                                onSelected: (action) {
-                                  switch (action) {
-                                    case 'folder':
-                                      _transferItems([
-                                        row.objectId,
-                                      ], copy: false);
-                                    case 'copy':
-                                      _transferItems([
-                                        row.objectId,
-                                      ], copy: true);
-                                    case 'trash':
-                                      _trashFiles([row.objectId]);
-                                    case 'select':
-                                      setState(() {
-                                        _selecting = true;
-                                        _selectedFiles.add(row.objectId);
-                                      });
-                                    default:
-                                      _changeManifest(
-                                        revision,
-                                        remove: action == 'delete',
-                                      );
-                                  }
+                          row.status == RemoteManifestStatus.missing
+                              ? 'Manifest fehlt'
+                              : switch (row.failure) {
+                                  RemoteManifestFailure.malformed =>
+                                    'Beschädigt oder unvollständig',
+                                  RemoteManifestFailure.authentication =>
+                                    'Entschlüsselung fehlgeschlagen',
+                                  _ => 'Dateistatus ungeprüft',
                                 },
-                                itemBuilder: (_) => [
-                                  if (_canEditFolders)
+                        ),
+                      )
+                    else
+                      for (final revision in row.revisions)
+                        ListTile(
+                          leading: const Icon(Icons.lock_outline),
+                          title: Text(revision.manifest.name),
+                          subtitle: Text(
+                            _recheckAll ||
+                                    _invalidated.contains(
+                                      revision.document.ref.messageId,
+                                    )
+                                ? 'Neuprüfung erforderlich'
+                                : row.status == RemoteManifestStatus.conflict
+                                ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
+                                : _fileIssues[revision.document.ref] ??
+                                      '${revision.manifest.size} Bytes · ${_contentVerified.contains(revision.document.ref) ? 'Entschlüsselbar' : 'Manifest entschlüsselt'}',
+                          ),
+                          selected:
+                              _selecting &&
+                              _selectedFiles.contains(row.objectId),
+                          onTap: _busy || !_online
+                              ? null
+                              : _selecting
+                              ? () => setState(() {
+                                  if (!_selectedFiles.remove(row.objectId)) {
+                                    _selectedFiles.add(row.objectId);
+                                  }
+                                })
+                              : () => _restore(revision.document),
+                          trailing: _canRestore
+                              ? PopupMenuButton<String>(
+                                  enabled:
+                                      !_busy &&
+                                      _online &&
+                                      !widget.topic.isClosed,
+                                  tooltip: 'Dateiaktionen',
+                                  onSelected: (action) {
+                                    switch (action) {
+                                      case 'folder':
+                                        _transferItems([
+                                          row.objectId,
+                                        ], copy: false);
+                                      case 'copy':
+                                        _transferItems([
+                                          row.objectId,
+                                        ], copy: true);
+                                      case 'trash':
+                                        _trashFiles([row.objectId]);
+                                      case 'select':
+                                        setState(() {
+                                          _selecting = true;
+                                          _selectedFiles.add(row.objectId);
+                                        });
+                                      default:
+                                        _changeManifest(
+                                          revision,
+                                          remove: action == 'delete',
+                                        );
+                                    }
+                                  },
+                                  itemBuilder: (_) => [
+                                    if (_canEditFolders)
+                                      const PopupMenuItem(
+                                        value: 'folder',
+                                        child: Text('In Ordner verschieben'),
+                                      ),
                                     const PopupMenuItem(
-                                      value: 'folder',
-                                      child: Text('In Ordner verschieben'),
+                                      value: 'rename',
+                                      child: Text('Umbenennen'),
                                     ),
-                                  const PopupMenuItem(
-                                    value: 'rename',
-                                    child: Text('Umbenennen'),
-                                  ),
-                                  if (widget.folderSession == null)
-                                    const PopupMenuItem(
-                                      value: 'delete',
-                                      child: Text('Manifest löschen'),
-                                    ),
-                                  if (_canEditFolders) ...[
-                                    const PopupMenuItem(
-                                      value: 'copy',
-                                      child: Text('Kopieren'),
-                                    ),
-                                    const PopupMenuItem(
-                                      value: 'select',
-                                      child: Text('Auswählen'),
-                                    ),
-                                    const PopupMenuItem(
-                                      value: 'trash',
-                                      child: Text('In den Papierkorb'),
-                                    ),
+                                    if (widget.folderSession == null)
+                                      const PopupMenuItem(
+                                        value: 'delete',
+                                        child: Text('Manifest löschen'),
+                                      ),
+                                    if (_canEditFolders) ...[
+                                      const PopupMenuItem(
+                                        value: 'copy',
+                                        child: Text('Kopieren'),
+                                      ),
+                                      const PopupMenuItem(
+                                        value: 'select',
+                                        child: Text('Auswählen'),
+                                      ),
+                                      const PopupMenuItem(
+                                        value: 'trash',
+                                        child: Text('In den Papierkorb'),
+                                      ),
+                                    ],
                                   ],
-                                ],
-                              )
-                            : null,
-                      ),
-              if (_folderParent == null && _directFiles.isNotEmpty) ...[
-                if (_selectedDirect.isNotEmpty &&
-                    _canUpload &&
-                    widget.catalog != null)
-                  TextButton.icon(
-                    onPressed: _busy
-                        ? null
-                        : () => _encryptDirect([
-                            for (final ref in _selectedDirect)
-                              if (_directFiles[ref] case final file?) file,
-                          ]),
-                    icon: const Icon(Icons.lock_outline),
-                    label: Text(
-                      '${_selectedDirect.length} Dateien verschlüsseln',
-                    ),
+                                )
+                              : null,
+                        ),
+              if (_selectedDirect.isNotEmpty &&
+                  _canUpload &&
+                  widget.catalog != null)
+                TextButton.icon(
+                  onPressed: _busy
+                      ? null
+                      : () => _encryptDirect([
+                          for (final row in direct)
+                            if (_selectedDirect.contains(row.document.ref))
+                              row.document,
+                        ]),
+                  icon: const Icon(Icons.lock_outline),
+                  label: Text(
+                    '${_selectedDirect.length} Dateien verschlüsseln',
                   ),
-                for (final file in _directFiles.values)
-                  ListTile(
-                    leading: Icon(switch (file.mediaKind) {
-                      StorageMediaKind.photo => Icons.image_outlined,
-                      StorageMediaKind.video => Icons.movie_outlined,
-                      StorageMediaKind.document =>
-                        Icons.insert_drive_file_outlined,
-                    }),
-                    title: Text(file.name),
-                    subtitle: Text(
-                      [
-                        if (file.size case final size?) '$size Bytes',
-                        if (file.mimeType case final mime? when mime.isNotEmpty)
-                          mime,
-                        _checkedDirect.contains(file.ref)
-                            ? 'Unverschlüsselt'
-                            : 'Dateistatus ungeprüft',
-                      ].join(' · '),
-                    ),
-                    selected: _selectedDirect.contains(file.ref),
-                    onTap: _busy || !_online || !_canRestore
-                        ? null
-                        : () => _directFileAction(file, export: false),
-                    trailing: PopupMenuButton<String>(
-                      enabled: !_busy && _online,
-                      tooltip: 'Dateiaktionen',
-                      onSelected: (action) {
-                        switch (action) {
-                          case 'export':
-                            _directFileAction(file, export: true);
-                          case 'encrypt':
-                            _encryptDirect([file]);
-                          case 'select':
-                            setState(() {
-                              if (!_selectedDirect.remove(file.ref))
-                                _selectedDirect.add(file.ref);
-                            });
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        if (_canRestore)
-                          const PopupMenuItem(
-                            value: 'export',
-                            child: Text('Herunterladen und exportieren'),
-                          ),
-                        if (_canUpload && widget.catalog != null) ...[
-                          const PopupMenuItem(
-                            value: 'encrypt',
-                            child: Text('Nachträglich verschlüsseln'),
-                          ),
-                          PopupMenuItem(
-                            value: 'select',
-                            child: Text(
-                              _selectedDirect.contains(file.ref)
-                                  ? 'Auswahl entfernen'
-                                  : 'Auswählen',
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-              ],
+                ),
+              for (final row in direct) _directTile(row, online: _online),
               if (_logicalFiles.isEmpty &&
                   _files.isEmpty &&
-                  _directFiles.isEmpty &&
+                  direct.isEmpty &&
                   _finished &&
                   !_busy)
                 const Text('Keine Dateien gefunden.'),
-              if (_logicalFiles.isEmpty)
+              if (_logicalFiles.isEmpty && !_gallery)
                 for (final document in documents)
                   ListTile(
                     leading: const Icon(Icons.insert_drive_file_outlined),

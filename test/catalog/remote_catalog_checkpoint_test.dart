@@ -13,6 +13,7 @@ import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
 import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_direct_files.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 const _workspace = 'ffffffffffffffffffffffffffffffff';
@@ -65,6 +66,60 @@ void main() {
       'code',
       CatalogError.corrupt,
     ),
+  );
+
+  test(
+    'direct metadata is paged, scoped and invalidated on a new revision',
+    () {
+      final catalog = open();
+      StorageDocument doc({String revision = '0:file'}) => StorageDocument(
+        ref: (topic: _topic, messageId: 42),
+        name: 'private.jpg',
+        size: 500,
+        sentAt: DateTime.utc(2026),
+        revision: revision,
+        mediaKind: StorageMediaKind.photo,
+      );
+      catalog.putDirectFiles([
+        (document: doc(), status: DirectFileStatus.locked),
+      ]);
+      catalog.putDirectFiles([
+        (document: doc(), status: DirectFileStatus.unknown),
+      ]);
+      expect(
+        catalog.readDirectFiles().items.single.status,
+        DirectFileStatus.locked,
+      );
+      expect(
+        SqliteRemoteCatalog.readTopics(
+          path: path,
+          workspace: _workspace,
+          scope: _topic.scope,
+        ).items,
+        [11],
+      );
+      expect(
+        open(readOnly: true).readDirectFile(42)?.document.name,
+        'private.jpg',
+      );
+      expect(
+        open(topic: (scope: _topic.scope, topicId: 12)).readDirectFile(42),
+        isNull,
+      );
+      final wrongKey = sodium.secureRandom(32);
+      addTearDown(wrongKey.dispose);
+      expect(
+        () => open(key: wrongKey, readOnly: true).readDirectFile(42),
+        corrupt,
+      );
+      expect(catalog.readDirectFiles(after: 42).items, isEmpty);
+      catalog.putDirectFiles([
+        (document: doc(revision: '0:other'), status: DirectFileStatus.unknown),
+      ]);
+      expect(catalog.readDirectFile(42)?.status, DirectFileStatus.unknown);
+      catalog.putDirectFiles([], removed: [42]);
+      expect(catalog.readDirectFile(42), isNull);
+    },
   );
 
   test('persists the next cursor and distinguishes a completed rebuild', () {

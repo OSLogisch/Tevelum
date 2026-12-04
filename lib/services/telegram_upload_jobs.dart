@@ -18,6 +18,7 @@ import 'local_vault.dart';
 import 'remote_transfer_journal.dart';
 import 'storage_transport.dart';
 import 'telegram_archive_evidence.dart';
+import 'telegram_direct_files.dart';
 import 'transfer_activity.dart';
 import 'tvl_upload_staging.dart';
 import 'upload_coordinator.dart';
@@ -29,6 +30,7 @@ typedef _Move = ({
   List<StorageDocument> source,
   List<StorageDocument> destination,
 });
+typedef _RawCopy = (StorageDocument?, StorageDocumentRef);
 typedef _Progress = ({int confirmed, int total});
 
 typedef _WorkerInput = ({
@@ -52,6 +54,7 @@ typedef _WorkerInput = ({
   bool direct,
   String? sourceRevision,
   _Move? move,
+  _RawCopy? rawCopy,
 });
 
 typedef PendingTelegramUpload = ({
@@ -60,6 +63,7 @@ typedef PendingTelegramUpload = ({
   int confirmed,
   int fragments,
   bool cancelled,
+  bool legacy,
   StorageDocumentRef? directSource,
   String? sourceRevision,
 });
@@ -206,6 +210,31 @@ final class TelegramUploadJobs {
     move: (source: source, destination: destination),
   ))!;
 
+  Future<StorageDocument> copyDirect({
+    required String password,
+    required StorageTopicRef topic,
+    required String id,
+    required StorageDocumentRef sourceRef,
+    required StorageDocument? source,
+    String? folder,
+  }) async {
+    StorageDocument? confirmed;
+    final result = await _run(
+      password: password,
+      topic: topic,
+      fileId: id,
+      folder: folder,
+      rawCopy: (source, sourceRef),
+      onCopied: (value) => confirmed = value,
+    );
+    if (result?.status != UploadResult.done || confirmed == null) {
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
+    return confirmed!;
+  }
+
   Future<TelegramUploadResult?> _run({
     required String password,
     required StorageTopicRef topic,
@@ -223,6 +252,8 @@ final class TelegramUploadJobs {
     bool direct = false,
     String? sourceRevision,
     _Move? move,
+    _RawCopy? rawCopy,
+    void Function(StorageDocument)? onCopied,
     void Function(List<PendingTelegramUpload>)? onPending,
   }) async {
     if (_running)
@@ -270,6 +301,7 @@ final class TelegramUploadJobs {
         direct: direct,
         sourceRevision: sourceRevision,
         move: move,
+        rawCopy: rawCopy,
       );
       final wire = TdlibUploadWire(_storage);
       final store = TdlibTransferJournalStore(
@@ -323,6 +355,27 @@ final class TelegramUploadJobs {
                 case (final UploadPlan plan, final UploadPart part):
                   await wire.deleteConfirmedFragment(plan, part);
                   reply.send(true);
+                case (final UploadPlan plan, final UploadPart part, true):
+                  reply.send(await wire.verifyConfirmed(plan, part));
+                case (final StorageDocumentRef ref, true):
+                  reply.send(
+                    await _storage.inspectDocument(
+                      ref,
+                      includeNonstandardName: true,
+                    ),
+                  );
+                case (
+                  final StorageDocument document,
+                  final StorageTopicRef topic,
+                  true,
+                ):
+                  final reuse = _storage as StorageDirectFileCopy;
+                  reply.send(
+                    await (await reuse.copyDirectFile(
+                      document,
+                      topic,
+                    )).confirmed,
+                  );
                 case (
                   final StorageDocument document,
                   final StorageTopicRef topic,
@@ -342,6 +395,8 @@ final class TelegramUploadJobs {
                 ),
               );
             }
+          case final StorageDocument document:
+            onCopied?.call(document);
           case final List<PendingTelegramUpload> jobs:
             onPending?.call(jobs);
           case final DateTime deadline:
@@ -504,6 +559,15 @@ final class TelegramUploadJobs {
                   )
                 : null;
             await remote?.refresh();
+            if (input.rawCopy != null) {
+              if (remote == null)
+                throw const StorageTransportException(
+                  StorageTransportProblem.unavailable,
+                );
+              final document = await _copyDirect(input, remote, store, sodium);
+              input.events.send(document);
+              return (fileId: input.fileId!, status: UploadResult.done);
+            }
             if (input.move != null) {
               if (remote == null)
                 throw const StorageTransportException(
@@ -518,7 +582,8 @@ final class TelegramUploadJobs {
               input.events.send(<PendingTelegramUpload>[
                 for (final job
                     in remote?.jobs.values ?? const <RemoteTransferJob>[])
-                  if ((!job.archive || job.directSource != null) &&
+                  if (!job.raw &&
+                      (!job.archive || job.directSource != null) &&
                       !job.done &&
                       !job.cleaned)
                     (
@@ -527,8 +592,24 @@ final class TelegramUploadJobs {
                       confirmed: job.confirmed.length,
                       fragments: job.plan.fragmentCount,
                       cancelled: job.cancelled,
+                      legacy: job.nextOrdinal <= job.legacyParts,
                       directSource: job.directSource,
                       sourceRevision: job.sourceRevision,
+                    ),
+                for (final (:plan, :nextOrdinal) in journal.pendingForTopic(
+                  input.topic,
+                  legacyOnly: true,
+                ))
+                  if (remote?.jobs[plan.fileId] == null)
+                    (
+                      id: plan.fileId,
+                      name: staging.legacySourceName(plan),
+                      confirmed: nextOrdinal - 1,
+                      fragments: plan.fragmentCount,
+                      cancelled: false,
+                      legacy: true,
+                      directSource: null,
+                      sourceRevision: null,
                     ),
               ]);
               return null;
@@ -543,10 +624,11 @@ final class TelegramUploadJobs {
                       .firstOrNull
                       ?.plan
                       .fileId ??
-                  journal.pendingForTopic(
-                    input.topic,
-                    legacyOnly: remote != null,
-                  );
+                  journal
+                      .pendingForTopic(input.topic, legacyOnly: remote != null)
+                      .firstOrNull
+                      ?.plan
+                      .fileId;
               if (id == null) return null;
               input.events.send(id);
             }
@@ -564,6 +646,36 @@ final class TelegramUploadJobs {
                 await remote.finishCleanup(id);
               }
               return (fileId: id, status: UploadResult.cancelled);
+            }
+            if (remote != null &&
+                id != null &&
+                !input.createArchive &&
+                !input.cancel &&
+                (remoteJob == null ||
+                    remoteJob.nextOrdinal <= remoteJob.legacyParts)) {
+              final UploadCheckpoint previous;
+              try {
+                previous = journal.checkpoint(id);
+              } on UploadJournalException catch (error) {
+                if (error.code != UploadJournalError.missingJob ||
+                    remoteJob == null)
+                  rethrow;
+                return (fileId: id, status: UploadResult.uncertain);
+              }
+              if (!previous.plan.remoteJournal &&
+                  previous.plan.target == input.topic) {
+                remoteJob = await _migrateLegacy(
+                  previous,
+                  journal,
+                  remote,
+                  staging,
+                  store,
+                  _WorkerWire(input.events),
+                  remoteJob,
+                );
+                if (remoteJob == null)
+                  return (fileId: id, status: UploadResult.uncertain);
+              }
             }
             if (remoteJob != null) {
               if (remoteJob.cancelled)
@@ -695,6 +807,177 @@ final class TelegramUploadJobs {
     } finally {
       master.dispose();
     }
+  }
+
+  static Future<RemoteTransferJob?> _migrateLegacy(
+    UploadCheckpoint checkpoint,
+    SqliteUploadJournal local,
+    RemoteTransferJournal remote,
+    TvlUploadStaging staging,
+    _WorkerTransferStore store,
+    UploadWire wire,
+    RemoteTransferJob? existing,
+  ) async {
+    final plan = checkpoint.plan;
+    final id = plan.fileId;
+    var count = checkpoint.nextOrdinal - 1;
+    int? verifiedOrdinal;
+    if (existing == null && count < plan.manifestOrdinal) {
+      final part = local.readPart(id, count + 1);
+      if (part != null && part.retryAt == null) {
+        final evidence = await (part.confirmedMessageId == null
+            ? wire.reconcile(plan, part)
+            : store.verifyConfirmed(plan, part));
+        if (evidence is! UploadConfirmed) return null;
+        local.confirm(id, part.ordinal, evidence.ref.messageId);
+        await staging.release(plan, local.readPart(id, part.ordinal)!);
+        local.advance(id, part.ordinal);
+        verifiedOrdinal = part.ordinal;
+        count++;
+      } else if (part?.retryAt case final deadline?
+          when deadline.isAfter(DateTime.now())) {
+        return null;
+      }
+    }
+    final name = staging.legacySourceName(plan);
+    final job =
+        existing ??
+        await remote.start(
+          plan,
+          name,
+          archive: plan.sourceRef.startsWith(
+            TvlUploadStaging.archiveSourcePrefix,
+          ),
+          legacyParts: count,
+        );
+    if (job.legacyParts != count) throw archiveChanged;
+    for (var ordinal = job.nextOrdinal; ordinal <= count; ordinal++) {
+      final part = local.readPart(id, ordinal);
+      if (part == null ||
+          (verifiedOrdinal != ordinal &&
+              await store.verifyConfirmed(plan, part) is! UploadConfirmed))
+        return null;
+      await remote.adopt(id, part);
+    }
+    return job;
+  }
+
+  static Future<StorageDocument> _copyDirect(
+    _WorkerInput input,
+    RemoteTransferJournal journal,
+    _WorkerTransferStore store,
+    Sodium sodium,
+  ) async {
+    const unknown = StorageTransportException(
+      StorageTransportProblem.outcomeUnknown,
+    );
+    final (source, sourceRef) = input.rawCopy!;
+    final id = input.fileId!;
+    String? fingerprint(StorageDocument doc) {
+      final identity = doc.revision?.split(':').last;
+      if (identity == null ||
+          doc.size == null ||
+          !TelegramDirectFiles.visible(doc))
+        return null;
+      return LocalArchiveInputs.hex(
+        sodium.crypto.genericHash(
+          message: utf8.encode(
+            jsonEncode([
+              doc.mediaKind.name,
+              doc.size,
+              identity,
+              if (doc.mediaKind != StorageMediaKind.photo &&
+                  !(doc.mediaKind == StorageMediaKind.video &&
+                      doc.name == 'Video-${doc.ref.messageId}.mp4'))
+                doc.name,
+            ]),
+          ),
+          outLen: 32,
+        ),
+      );
+    }
+
+    var job = journal.jobs[id];
+    if (job == null) {
+      final hash = source == null ? null : fingerprint(source);
+      if (source == null || source.ref != sourceRef || hash == null)
+        throw unknown;
+      final plan = UploadPlan(
+        fileId: id,
+        sourceRef: 'document:archive:${source.name}',
+        sourceFingerprint: hash,
+        target: input.topic,
+        fragmentCount: 1,
+        sourceBytes: source.size!,
+        modifiedEpochMs: 0,
+        fragmentBytes: TvlArchive.defaultFragmentBytes,
+        compressionMode: TvlCompressionMode.off,
+      );
+      job = await journal.start(
+        plan,
+        source.name,
+        archive: true,
+        move: true,
+        direct: true,
+        raw: true,
+        source: sourceRef,
+        sourceRevision: source.revision,
+        folder: input.folder,
+      );
+    }
+    if (!job.raw ||
+        job.directSource != sourceRef ||
+        job.folder != input.folder ||
+        (source != null &&
+            (source.ref != sourceRef ||
+                source.revision != job.sourceRevision ||
+                fingerprint(source) != job.plan.sourceFingerprint)))
+      throw unknown;
+    if (job.done) {
+      final document = await store.inspect((
+        topic: input.topic,
+        messageId: job.confirmed.single.confirmedMessageId!,
+      ));
+      if (fingerprint(document) != job.plan.sourceFingerprint) throw unknown;
+      return document;
+    }
+    final now = DateTime.now();
+    if (job.retryAt case final deadline? when deadline.isAfter(now)) {
+      throw StorageTransportException(
+        StorageTransportProblem.rateLimited,
+        retryAfter: deadline.difference(now),
+      );
+    }
+    if (source == null || job.active != null) throw unknown;
+    final hash = job.plan.sourceFingerprint;
+    final claim = await journal.claim(
+      id,
+      UploadPart(1, (
+        path: remoteArtifactPath,
+        storedBytes: TvlHeader.length + 26,
+        containerHash: hash,
+        plaintextBytes: 0,
+        plaintextHash: hash,
+        compression: TvlCompression.raw,
+      )),
+    );
+    if (claim == null) throw unknown;
+    final StorageDocument result;
+    try {
+      result = await store.copyDirect(source, input.topic);
+    } on StorageTransportException catch (error) {
+      if (error.retryAfter case final Duration delay
+          when error.rejectedBeforeAcceptance && delay > Duration.zero) {
+        await journal.reject(id, claim, DateTime.now().add(delay));
+      }
+      rethrow;
+    }
+    if (result.ref.topic != input.topic ||
+        result.ref.messageId == sourceRef.messageId ||
+        fingerprint(result) != hash)
+      throw unknown;
+    await journal.confirm(id, claim, result.ref.messageId);
+    return result;
   }
 
   static Future<UploadResult> _move(
@@ -866,6 +1149,17 @@ final class _WorkerTransferStore implements TransferJournalStore {
     StorageDocument source,
     StorageTopicRef target,
   ) => _request((source, target));
+
+  Future<StorageDocument> inspect(StorageDocumentRef ref) =>
+      _request((ref, true));
+
+  Future<StorageDocument> copyDirect(
+    StorageDocument source,
+    StorageTopicRef target,
+  ) => _request((source, target, true));
+
+  Future<UploadEvidence> verifyConfirmed(UploadPlan plan, UploadPart part) =>
+      _request((plan, part, true));
 
   Future<bool> checkNoManifest(UploadPlan plan) => _request(plan);
 

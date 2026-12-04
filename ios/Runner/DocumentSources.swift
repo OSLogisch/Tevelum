@@ -1,3 +1,4 @@
+import AVKit
 import Darwin
 import Flutter
 import UIKit
@@ -13,6 +14,7 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
   // Access sources only on worker; the picker is owned by the main thread.
   private var sources: [String: DocumentReadLease] = [:]
   private var pickerRequest: DocumentPickerRequest?
+  private var videoOpen = false
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let arguments = call.arguments as? [String: Any] ?? [:]
@@ -23,6 +25,9 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     case "exportFiles":
       let paths = arguments["paths"] as? [String] ?? []
       DispatchQueue.main.async { self.export(paths: paths, result: result) }
+    case "previewVideo":
+      let path = arguments["path"] as? String ?? ""
+      DispatchQueue.main.async { self.previewVideo(path: path, result: result) }
     case "cacheAvailableBytes":
       dispatch(result) {
         let cache = try FileManager.default.url(
@@ -94,10 +99,30 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
     }
   }
 
+  private func previewVideo(path: String, result: @escaping FlutterResult) {
+    guard !videoOpen, pickerRequest == nil else {
+      result(FlutterError(code: "busy", message: nil, details: nil))
+      return
+    }
+    guard let url = try? Self.exportURLs([path]).first,
+          let presenter = foregroundPresenter() else {
+      result(ioFailure())
+      return
+    }
+    videoOpen = true
+    let preview = VideoPreview(url: url) { [weak self] playable in
+      self?.videoOpen = false
+      result(playable)
+    }
+    let navigation = UINavigationController(rootViewController: preview)
+    navigation.modalPresentationStyle = .fullScreen
+    presenter.present(navigation, animated: true)
+  }
+
   private func beginPicker(
     _ result: @escaping FlutterResult, exportCount: Int? = nil
   ) -> DocumentPickerRequest? {
-    guard pickerRequest == nil else {
+    guard pickerRequest == nil, !videoOpen else {
       result(FlutterError(code: "busy", message: nil, details: nil))
       return nil
     }
@@ -269,6 +294,46 @@ final class DocumentSources: NSObject, UIDocumentPickerDelegate {
       }
       DispatchQueue.main.async { result(value) }
     }
+  }
+}
+
+private final class VideoPreview: UIViewController {
+  private let playerView = AVPlayerViewController()
+  private var completion: ((Bool) -> Void)?
+
+  init(url: URL, completion: @escaping (Bool) -> Void) {
+    self.completion = completion
+    super.init(nibName: nil, bundle: nil)
+    playerView.player = AVPlayer(url: url)
+    playerView.allowsPictureInPicturePlayback = false
+    playerView.player?.allowsExternalPlayback = false
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    navigationItem.rightBarButtonItem = UIBarButtonItem(
+      title: "Schließen", style: .done, target: self, action: #selector(close)
+    )
+    addChild(playerView)
+    view.addSubview(playerView.view)
+    playerView.view.frame = view.bounds
+    playerView.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    playerView.didMove(toParent: self)
+  }
+
+  @objc private func close() { dismiss(animated: true) }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    guard isBeingDismissed || navigationController?.isBeingDismissed == true ||
+          view.window == nil else { return }
+    let playable = playerView.player?.currentItem?.status != .failed
+    playerView.player?.pause()
+    playerView.player = nil
+    completion?(playable)
+    completion = nil
   }
 }
 

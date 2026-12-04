@@ -7,6 +7,7 @@ import 'forum_folder_session.dart';
 import 'forum_folders.dart';
 import 'storage_transport.dart';
 import 'telegram_archive_evidence.dart';
+import 'telegram_direct_files.dart';
 import 'telegram_restore_jobs.dart';
 import 'telegram_upload_jobs.dart';
 import 'upload_coordinator.dart';
@@ -184,6 +185,23 @@ final class ForumArchiveOperations {
       return kind == ForumTransferKind.topic ||
           folders.contains(_folders.fileParent(operation.topic, id));
     }).toList();
+    final direct = sourceHistory.where((doc) {
+      if (!TelegramDirectFiles.visible(doc)) return false;
+      final id = TelegramDirectFiles.id(doc);
+      if (kind == ForumTransferKind.file) return id == source;
+      return (kind == ForumTransferKind.topic ||
+              folders.contains(_folders.fileParent(operation.topic, id))) &&
+          (!copy || !_folders.isFileHidden(operation.topic, id));
+    }).toList();
+    if (!copy &&
+        direct.any(
+          (doc) => _folders.isFileHidden(
+            operation.topic,
+            TelegramDirectFiles.id(doc),
+          ),
+        )) {
+      throw archiveChanged;
+    }
     if (!copy &&
         kind != ForumTransferKind.file &&
         (tree.any(
@@ -202,6 +220,7 @@ final class ForumArchiveOperations {
         sourceHistory.any(
           (doc) =>
               !manifests.contains(doc) &&
+              !direct.contains(doc) &&
               !manifests.any(
                 (manifest) =>
                     doc.name.startsWith('${manifest.name.substring(0, 32)}_'),
@@ -234,6 +253,41 @@ final class ForumArchiveOperations {
         mapped[child.id] = id;
       }
     }
+    // Keep the logical operation open until the exact destination is
+    // confirmed and any requested source removal has been reconciled.
+    if (kind == ForumTransferKind.file &&
+        manifests.isEmpty &&
+        (direct.isNotEmpty || TelegramDirectFiles.messageId(source!) != null)) {
+      final message = TelegramDirectFiles.messageId(source!)!;
+      final original = direct.singleOrNull;
+      if (original == null &&
+          sourceHistory.any((doc) => doc.ref.messageId == message))
+        throw archiveChanged;
+      await _transferDirect(
+        operation,
+        (topic: from.ref, messageId: message),
+        original,
+        to.ref,
+        target.parent,
+        copy,
+      );
+      await _finishTransfer(operation);
+      return;
+    }
+    for (final document in direct) {
+      await _transferDirect(
+        operation,
+        document.ref,
+        document,
+        to.ref,
+        mapped[_folders.fileParent(
+          operation.topic,
+          TelegramDirectFiles.id(document),
+        )],
+        copy,
+      );
+    }
+
     var destinationHistory = from.ref == to.ref
         ? sourceHistory
         : await topicHistory(_storage, to.ref);
@@ -300,10 +354,20 @@ final class ForumArchiveOperations {
         final remaining = await topicHistory(_storage, from.ref);
         if (remaining.any(
           (doc) =>
-              tvlManifestDocument.stringMatch(doc.name) == doc.name &&
-              folders.contains(
-                _folders.fileParent(operation.topic, doc.name.substring(0, 32)),
-              ),
+              (tvlManifestDocument.stringMatch(doc.name) == doc.name &&
+                  folders.contains(
+                    _folders.fileParent(
+                      operation.topic,
+                      doc.name.substring(0, 32),
+                    ),
+                  )) ||
+              (TelegramDirectFiles.visible(doc) &&
+                  folders.contains(
+                    _folders.fileParent(
+                      operation.topic,
+                      TelegramDirectFiles.id(doc),
+                    ),
+                  )),
         )) {
           throw archiveChanged;
         }
@@ -322,6 +386,58 @@ final class ForumArchiveOperations {
       }
     }
     await _finishTransfer(operation);
+  }
+
+  Future<void> _transferDirect(
+    ForumFolderRecord operation,
+    StorageDocumentRef ref,
+    StorageDocument? source,
+    StorageTopicRef target,
+    String? parent,
+    bool copy,
+  ) async {
+    final storage = _storage;
+    if (storage is! StorageDirectFiles || storage is! StorageDirectFileCopy)
+      throw archiveChanged;
+    if (source != null) {
+      await (storage as StorageDirectFiles).requireDirectFileAccess(source);
+      if (!copy && storage is StorageTopicHistory) {
+        await (storage as StorageTopicHistory).requireDocumentDeletionAllowed(
+          source,
+        );
+      }
+    }
+    final id = await session.catalog.deriveTransferId(
+      operation.id!,
+      'direct/${ref.messageId}',
+    );
+    final destination = await TelegramUploadJobs(session.vault, storage)
+        .copyDirect(
+          password: password,
+          topic: target,
+          id: id,
+          sourceRef: ref,
+          source: source,
+          folder: parent,
+        );
+    await _placeFile(
+      target.topicId,
+      TelegramDirectFiles.id(destination),
+      parent,
+    );
+    await session.catalog.putDirectFiles(target, [
+      (document: destination, status: DirectFileStatus.unknown),
+    ]);
+    if (!copy && source != null) {
+      await (storage as StorageDirectFiles).deleteDirectFiles([
+        source,
+      ], confirmed: true);
+      await session.catalog.putDirectFiles(
+        ref.topic,
+        [],
+        removed: [ref.messageId],
+      );
+    }
   }
 
   Future<void> _finishTransfer(ForumFolderRecord operation) {
@@ -606,10 +722,27 @@ final class ForumArchiveOperations {
               selected(doc.name.substring(0, 32)),
         )
         .toList();
+    final direct = history
+        .where(
+          (doc) =>
+              TelegramDirectFiles.visible(doc) &&
+              selected(TelegramDirectFiles.id(doc)),
+        )
+        .toList();
+    final directRef = removesFile
+        ? TelegramDirectFiles.messageId(entry.id!)
+        : null;
+    if (directRef != null &&
+        manifests.isEmpty &&
+        direct.isEmpty &&
+        history.any((doc) => doc.ref.messageId == directRef)) {
+      throw archiveChanged;
+    }
     if (removesTopic &&
         history.any(
           (doc) =>
               !manifests.contains(doc) &&
+              !direct.contains(doc) &&
               !manifests.any(
                 (manifest) =>
                     doc.name.startsWith('${manifest.name.substring(0, 32)}_'),
@@ -631,6 +764,27 @@ final class ForumArchiveOperations {
         ),
       );
       started = true;
+    }
+
+    if (direct.isNotEmpty) {
+      final storage = _storage;
+      if (storage is! StorageDirectFiles ||
+          direct.any((doc) => doc.revision == null))
+        throw archiveChanged;
+      await startPurge();
+      await (storage as StorageDirectFiles).deleteDirectFiles(
+        direct,
+        confirmed: true,
+      );
+      await session.catalog.putDirectFiles(
+        topic.ref,
+        [],
+        removed: [for (final doc in direct) doc.ref.messageId],
+      );
+      for (final doc in direct) {
+        await _finishFile(entry.topic, TelegramDirectFiles.id(doc));
+      }
+      history = history.where((doc) => !direct.contains(doc)).toList();
     }
 
     for (final manifest in manifests) {

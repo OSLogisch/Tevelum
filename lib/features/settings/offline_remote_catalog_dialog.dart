@@ -7,6 +7,7 @@ import '../../services/forum_folders.dart';
 import '../../services/local_catalog.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
+import '../../services/telegram_direct_files.dart';
 import '../files/vault_password_dialog.dart';
 import 'telegram_group_dialog.dart';
 
@@ -74,6 +75,10 @@ class _OfflineRemoteCatalogDialogState
   ForumFolders? _folders;
   final _topics = <int>[];
   final _manifests = <CachedRemoteManifest>[];
+  final _direct = <CachedDirectFile>[];
+  int? _directCursor;
+  bool _directFinished = false;
+  bool _manifestsFinished = false;
   int? _topic;
   final _folderPath = <ForumFolderRecord>[];
   int? _topicCursor;
@@ -144,16 +149,36 @@ class _OfflineRemoteCatalogDialogState
   });
 
   Future<void> _loadManifests(int topic) => _load(() async {
-    final page = await _catalog.cachedManifests((
-      scope: widget.scope,
-      topicId: topic,
-    ), after: _manifestCursor);
+    final ref = (scope: widget.scope, topicId: topic);
+    final page = _manifestsFinished
+        ? null
+        : await _catalog.cachedManifests(ref, after: _manifestCursor);
+    final direct = _directFinished
+        ? null
+        : await _catalog.cachedDirectFiles(ref, after: _directCursor);
     if (!mounted) return;
     setState(() {
-      _manifests.addAll(page.items);
-      _manifestCursor = page.next;
+      if (page != null) {
+        _manifests.addAll(page.items);
+        _manifestCursor = page.next;
+        _manifestsFinished = page.next == null;
+      }
+      if (direct != null) {
+        _direct.addAll(direct.items);
+        _directCursor = direct.next;
+        _directFinished = direct.next == null;
+      }
     });
   });
+
+  void _resetFiles() {
+    _manifests.clear();
+    _direct.clear();
+    _manifestCursor = null;
+    _directCursor = null;
+    _directFinished = false;
+    _manifestsFinished = false;
+  }
 
   Future<void> _load(Future<void> Function() action) async {
     setState(() {
@@ -182,8 +207,7 @@ class _OfflineRemoteCatalogDialogState
   void _back() {
     setState(() {
       _topic = null;
-      _manifests.clear();
-      _manifestCursor = null;
+      _resetFiles();
       _error = null;
     });
     if (_topics.isEmpty && (_ownedCatalog != null || widget.catalog != null))
@@ -231,7 +255,10 @@ class _OfflineRemoteCatalogDialogState
                   ),
                 ),
             ] else ...[
-              if (_manifests.isEmpty && !_busy && _error == null)
+              if (_manifests.isEmpty &&
+                  _direct.isEmpty &&
+                  !_busy &&
+                  _error == null)
                 const Text('Keine gespeicherten Dateien.'),
               if (folders != null)
                 for (final child in folders.children(topic, folder?.id))
@@ -255,7 +282,41 @@ class _OfflineRemoteCatalogDialogState
                     '${localizations.formatMediumDate(row.metadata.uploaded.toLocal())}',
                   ),
                 ),
-              if (_manifestCursor != null || _error != null)
+              for (final row in _direct)
+                if (folders == null ||
+                    (!folders.isFileHidden(
+                          topic,
+                          TelegramDirectFiles.id(row.document),
+                        ) &&
+                        folders.fileParent(
+                              topic,
+                              TelegramDirectFiles.id(row.document),
+                            ) ==
+                            folder?.id))
+                  ListTile(
+                    leading: Icon(switch (row.status) {
+                      DirectFileStatus.locked => Icons.lock_outline,
+                      DirectFileStatus.damaged => Icons.warning_amber_outlined,
+                      _ => switch (row.document.mediaKind) {
+                        StorageMediaKind.photo => Icons.image_outlined,
+                        StorageMediaKind.video => Icons.movie_outlined,
+                        StorageMediaKind.document =>
+                          Icons.insert_drive_file_outlined,
+                      },
+                    }),
+                    title: Text(row.document.name),
+                    subtitle: Text(
+                      [
+                        if (row.document.size case final size?)
+                          '${localizations.formatDecimal(size)} Bytes',
+                        if (row.document.mimeType case final mime?
+                            when mime.isNotEmpty)
+                          mime,
+                        row.status.label,
+                      ].join(' · '),
+                    ),
+                  ),
+              if (!_manifestsFinished || !_directFinished || _error != null)
                 TextButton(
                   onPressed: _busy ? null : () => _loadManifests(topic),
                   child: Text(
@@ -289,8 +350,7 @@ class _OfflineRemoteCatalogDialogState
         await widget.syncVault?.call();
         if (!mounted || _busy) return;
         if (_topic case final topic?) {
-          _manifests.clear();
-          _manifestCursor = null;
+          _resetFiles();
           await _loadManifests(topic);
         } else {
           _topics.clear();

@@ -138,12 +138,19 @@ final class SqliteUploadJournal implements UploadJournal {
       }
       _db.execute(
         'UPDATE jobs SET payload = ? WHERE workspace = ? AND id = ?',
-        [_sealJob(plan, remote.nextOrdinal), _workspace, id],
+        [
+          _sealJob(plan, remote.nextOrdinal, remoteJournal: true),
+          _workspace,
+          id,
+        ],
       );
     });
   }
 
-  String? pendingForTopic(StorageTopicRef topic, {bool legacyOnly = false}) {
+  Iterable<UploadCheckpoint> pendingForTopic(
+    StorageTopicRef topic, {
+    bool legacyOnly = false,
+  }) sync* {
     String? cursor;
     while (true) {
       final rows = _db.select(
@@ -158,11 +165,11 @@ final class SqliteUploadJournal implements UploadJournal {
             (!legacyOnly || !job.plan.remoteJournal) &&
             !job.plan.sourceRef.startsWith('document:archive:') &&
             job.nextOrdinal <= job.plan.manifestOrdinal) {
-          return id;
+          yield job;
         }
         cursor = id;
       }
-      if (rows.length < 50) return null;
+      if (rows.length < 50) return;
     }
   }
 
@@ -423,24 +430,25 @@ final class SqliteUploadJournal implements UploadJournal {
     );
   }
 
-  Uint8List _sealJob(UploadPlan plan, int nextOrdinal) => _seal(
-    'jobs',
-    [plan.fileId],
-    [
-      plan.sourceRef,
-      plan.sourceFingerprint,
-      plan.target.scope.accountId,
-      plan.target.scope.chatId,
-      plan.target.topicId,
-      plan.fragmentCount,
-      plan.sourceBytes,
-      plan.modifiedEpochMs,
-      plan.fragmentBytes,
-      plan.compressionMode.index,
-      nextOrdinal,
-      if (plan.remoteJournal) true,
-    ],
-  );
+  Uint8List _sealJob(UploadPlan plan, int nextOrdinal, {bool? remoteJournal}) =>
+      _seal(
+        'jobs',
+        [plan.fileId],
+        [
+          plan.sourceRef,
+          plan.sourceFingerprint,
+          plan.target.scope.accountId,
+          plan.target.scope.chatId,
+          plan.target.topicId,
+          plan.fragmentCount,
+          plan.sourceBytes,
+          plan.modifiedEpochMs,
+          plan.fragmentBytes,
+          plan.compressionMode.index,
+          nextOrdinal,
+          if (remoteJournal ?? plan.remoteJournal) true,
+        ],
+      );
 
   Uint8List _sealPart(String fileId, UploadPart part) => _seal(
     'job_parts',

@@ -19,6 +19,7 @@ import 'remote_manifest_index.dart';
 import 'storage_transport.dart';
 import 'telegram_manifest_mutations.dart';
 import 'telegram_archive_evidence.dart';
+import 'telegram_direct_files.dart';
 import 'telegram_restore.dart';
 import 'telegram_restore_export_stage.dart';
 import 'transfer_activity.dart';
@@ -26,6 +27,7 @@ import 'transfer_activity.dart';
 enum _Operation {
   inspect,
   list,
+  history,
   download,
   release,
   availableBytes,
@@ -73,6 +75,7 @@ typedef _WorkerInput = ({
   StorageTopicRef topic,
   int? pageCursor,
   bool readCache,
+  bool directHistory,
   RemoteCatalogCursor? cacheCursor,
   bool checkSpace,
 });
@@ -321,6 +324,8 @@ final class TelegramRestoreJobs {
         topic: topic,
         pageCursor: pageCursor,
         readCache: readCache,
+        directHistory:
+            _storage is StorageDirectFiles && _storage is StorageTopicHistory,
         cacheCursor: cacheCursor,
         checkSpace: _availableBytes != null,
       );
@@ -475,6 +480,15 @@ final class TelegramRestoreJobs {
             fileName: request.name,
             includeNonstandardNames: request.nonstandard,
           );
+        case _Operation.history:
+          final storage = _storage;
+          result =
+              storage is StorageDirectFiles && storage is StorageTopicHistory
+              ? await (storage as StorageTopicHistory).listTopicHistory(
+                  boundTopic,
+                  cursor: request.cursor,
+                )
+              : const StoragePage<StorageDocument, int>([], null);
         case _Operation.download:
           if (leases.isNotEmpty) {
             throw const TvlException(
@@ -783,9 +797,72 @@ final class TelegramRestoreJobs {
         }
         after = page.next;
       } while (after != null);
+      if (input.directHistory) await _syncDirectFiles(wire, catalog);
     } finally {
       catalog.close();
     }
+  }
+
+  static Future<void> _syncDirectFiles(
+    _RestoreWire wire,
+    SqliteRemoteCatalog catalog,
+  ) async {
+    final seen = <int>{};
+    int? cursor;
+    do {
+      final page = await wire.history(catalog.topic, cursor);
+      final next = page.next;
+      if (cursor != null && next != null && next >= cursor) {
+        throw const StorageTransportException(
+          StorageTransportProblem.malformedResponse,
+        );
+      }
+      final files = <CachedDirectFile>[];
+      for (final document in page.items) {
+        if (document.ref.topic != catalog.topic) {
+          throw const StorageTransportException(
+            StorageTransportProblem.outOfScope,
+          );
+        }
+        if (TelegramDirectFiles.visible(document)) {
+          seen.add(document.ref.messageId);
+          files.add((document: document, status: DirectFileStatus.unknown));
+        }
+      }
+      await wire.checkCacheWrite();
+      if (files.isNotEmpty) catalog.putDirectFiles(files);
+      cursor = next;
+    } while (cursor != null);
+
+    int? after;
+    do {
+      final page = catalog.readDirectFiles(after: after);
+      final removed = <int>[];
+      for (final row in page.items) {
+        final ref = row.document.ref;
+        if (seen.contains(ref.messageId)) continue;
+        try {
+          final current = await wire.inspectDocument(
+            ref,
+            includeNonstandardName: true,
+          );
+          if (current.ref != ref) {
+            throw const StorageTransportException(
+              StorageTransportProblem.outOfScope,
+            );
+          }
+          if (!TelegramDirectFiles.visible(current)) removed.add(ref.messageId);
+        } on StorageTransportException catch (error) {
+          if (error.problem != StorageTransportProblem.notFound) rethrow;
+          removed.add(ref.messageId);
+        }
+      }
+      if (removed.isNotEmpty) {
+        await wire.checkCacheWrite();
+        catalog.putDirectFiles([], removed: removed);
+      }
+      after = page.next;
+    } while (after != null);
   }
 
   static Future<TelegramCatalogRebuildStep> _rebuildCatalog(
@@ -999,6 +1076,11 @@ final class _RestoreWire implements StorageTransport, BoundedStorageDownloads {
   }
 
   Future<int> availableBytes() => _call(_Operation.availableBytes);
+
+  Future<StoragePage<StorageDocument, int>> history(
+    StorageTopicRef topic,
+    int? cursor,
+  ) => _call(_Operation.history, topic: topic, cursor: cursor);
 
   Future<void> checkCacheWrite() => _call<void>(_Operation.checkCacheWrite);
 

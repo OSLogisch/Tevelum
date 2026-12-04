@@ -85,6 +85,8 @@ final class RemoteTransferJournal {
     String? folder,
     StorageDocumentRef? source,
     String? sourceRevision,
+    bool raw = false,
+    int legacyParts = 0,
   }) async {
     TvlManifest.checkName(name);
     final payload = [
@@ -101,6 +103,7 @@ final class RemoteTransferJournal {
       move,
       direct,
       sourceRevision,
+      if (raw || legacyParts != 0) ...[raw, legacyParts],
     ];
     final current = jobs[plan.fileId];
     if (current == null) await _publish(plan.fileId, 'start', payload);
@@ -110,9 +113,35 @@ final class RemoteTransferJournal {
     return job;
   }
 
+  Future<void> adopt(String id, UploadPart part) async {
+    final job = jobs[id];
+    if (job == null ||
+        part.confirmedMessageId == null ||
+        part.ordinal > job.legacyParts)
+      throw _unavailable;
+    if (part.ordinal == job.nextOrdinal) {
+      final artifact = part.artifact;
+      await _publish(id, 'adopt', [
+        part.ordinal,
+        artifact.storedBytes,
+        artifact.containerHash,
+        artifact.plaintextBytes,
+        artifact.plaintextHash,
+        artifact.compression.name,
+        part.confirmedMessageId,
+      ]);
+    }
+    final recorded = job.confirmed.elementAtOrNull(part.ordinal - 1);
+    if (recorded?.confirmedMessageId != part.confirmedMessageId ||
+        recorded?.artifact.containerHash != part.artifact.containerHash) {
+      throw _unavailable;
+    }
+  }
+
   Future<int?> claim(String id, UploadPart part, {DateTime? now}) async {
     final job = jobs[id]!;
     if (job.cancelled ||
+        job.nextOrdinal <= job.legacyParts ||
         job.nextOrdinal != part.ordinal ||
         job.active != null ||
         (job.retryAt?.isAfter(now ?? DateTime.now()) ?? false))
@@ -145,7 +174,12 @@ final class RemoteTransferJournal {
 
   Future<bool> cancel(String id) async {
     final job = jobs[id];
-    if (job == null || job.done || job.active != null) return false;
+    if (job == null ||
+        job.done ||
+        job.active != null ||
+        job.raw ||
+        job.nextOrdinal <= job.legacyParts)
+      return false;
     if (job.cancelled) return true;
     await _publish(id, 'cancel', const []);
     return jobs[id]?.cancelled == true;
@@ -243,7 +277,8 @@ final class RemoteTransferJournal {
     final action = body[1] as String;
     final payload = body[2] as List<Object?>;
     if (action == 'start') {
-      if (payload
+      final fields = payload.length == 13 ? [...payload, false, 0] : payload;
+      if (fields
           case [
             String name,
             String fingerprint,
@@ -258,8 +293,18 @@ final class RemoteTransferJournal {
             bool move,
             bool direct,
             String? sourceRevision,
+            bool raw,
+            int legacyParts,
           ]
-          when _hashPattern.stringMatch(fingerprint) == fingerprint &&
+          when legacyParts >= 0 &&
+              legacyParts <= count + 1 &&
+              (!raw ||
+                  archive &&
+                      move &&
+                      direct &&
+                      count == 1 &&
+                      legacyParts == 0) &&
+              _hashPattern.stringMatch(fingerprint) == fingerprint &&
               count > 0 &&
               count <= TvlHeader.maxFragments &&
               size >= 0 &&
@@ -310,6 +355,8 @@ final class RemoteTransferJournal {
                   )
                 : null,
             sourceRevision,
+            raw,
+            legacyParts,
             payload,
           ),
         );
@@ -324,8 +371,42 @@ final class RemoteTransferJournal {
     }
     final active = job.active;
     switch (action) {
+      case 'adopt':
+        if (active != null || job.nextOrdinal > job.legacyParts) return;
+        if (payload
+            case [
+              int ordinal,
+              int stored,
+              String hash,
+              int plain,
+              String plainHash,
+              String compression,
+              int document,
+            ]
+            when ordinal == job.nextOrdinal &&
+                document > 0 &&
+                stored >= TvlHeader.length + 26 &&
+                stored <= TvlHeader.maxFragmentBytes &&
+                plain >= 0 &&
+                _hashPattern.stringMatch(hash) == hash &&
+                _hashPattern.stringMatch(plainHash) == plainHash) {
+          final codec = TvlCompression.values
+              .where((value) => value.name == compression)
+              .firstOrNull;
+          if (codec == null) return;
+          job.confirmed.add(
+            UploadPart(ordinal, (
+              path: remoteArtifactPath,
+              storedBytes: stored,
+              containerHash: hash,
+              plaintextBytes: plain,
+              plaintextHash: plainHash,
+              compression: codec,
+            ), confirmedMessageId: document),
+          );
+        }
       case 'claim':
-        if (active != null) return;
+        if (active != null || job.nextOrdinal <= job.legacyParts) return;
         if (payload
             case [
               int ordinal,
@@ -385,7 +466,11 @@ final class RemoteTransferJournal {
           );
         }
       case 'cancel':
-        if (payload.isEmpty && active == null) job.cancelled = true;
+        if (payload.isEmpty &&
+            active == null &&
+            job.nextOrdinal > job.legacyParts &&
+            !job.raw)
+          job.cancelled = true;
     }
   }
 }
@@ -399,6 +484,8 @@ final class RemoteTransferJob {
     this.folder,
     this.directSource,
     this.sourceRevision,
+    this.raw,
+    this.legacyParts,
     this._identity,
   );
   final UploadPlan plan;
@@ -406,6 +493,8 @@ final class RemoteTransferJob {
   final String? folder;
   final StorageDocumentRef? directSource;
   final String? sourceRevision;
+  final bool raw;
+  final int legacyParts;
   final List<Object?> _identity;
   final confirmed = <UploadPart>[];
   ({int message, UploadPart part})? active;
@@ -414,7 +503,7 @@ final class RemoteTransferJob {
   bool cleaned = false;
   String get name => _identity[0] as String;
   int get nextOrdinal => confirmed.length + 1;
-  bool get done => nextOrdinal > plan.manifestOrdinal;
+  bool get done => nextOrdinal > (raw ? 1 : plan.manifestOrdinal);
 }
 
 typedef TransferJournalEntry = ({StorageDocument document, Uint8List bytes});

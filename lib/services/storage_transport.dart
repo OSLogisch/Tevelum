@@ -231,6 +231,14 @@ abstract interface class StorageDirectFiles {
   });
 }
 
+/// Copies the exact Telegram message media without downloading its bytes.
+abstract interface class StorageDirectFileCopy {
+  Future<StorageSendReceipt> copyDirectFile(
+    StorageDocument source,
+    StorageTopicRef target,
+  );
+}
+
 /// Reuses Telegram's server-side document without an upload.
 abstract interface class StorageDocumentReuse {
   Future<void> requireDocumentReuseAllowed(StorageDocument source);

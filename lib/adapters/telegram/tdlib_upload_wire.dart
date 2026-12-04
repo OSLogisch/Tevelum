@@ -117,6 +117,23 @@ final class TdlibUploadWire implements UploadWire {
     }
   }
 
+  Future<UploadEvidence> verifyConfirmed(
+    UploadPlan plan,
+    UploadPart part,
+  ) async {
+    final id = part.confirmedMessageId;
+    if (id == null) return const UploadConflict();
+    final ref = (topic: plan.target, messageId: id);
+    final document = await _transport.inspectDocument(ref);
+    if (document.ref != ref) return const UploadConflict();
+    return _verifyRemote(
+      plan,
+      part,
+      plan.containerName(part.ordinal),
+      document,
+    );
+  }
+
   /// Cancelled transfers may remove only a confirmed, exact fragment, never
   /// a manifest or anything found solely by name.
   Future<void> deleteConfirmedFragment(UploadPlan plan, UploadPart part) async {

@@ -13,6 +13,7 @@ import 'forum_folders.dart';
 import '../adapters/sqlite/remote_catalog.dart';
 import 'local_vault.dart';
 import 'storage_transport.dart';
+import 'telegram_direct_files.dart';
 
 enum _Action {
   children,
@@ -32,6 +33,8 @@ enum _Action {
   removeMissingTopics,
   topicIds,
   cachedManifests,
+  cachedDirectFiles,
+  putDirectFiles,
   trashFiles,
   cachedTopics,
   sealForumSnapshot,
@@ -189,6 +192,21 @@ final class LocalCatalog {
   Future<StoragePage<CachedRemoteManifest, RemoteCatalogCursor>>
   cachedManifests(StorageTopicRef topic, {RemoteCatalogCursor? after}) =>
       _request(_Action.cachedManifests, {'topic': topic, 'after': after});
+
+  Future<StoragePage<CachedDirectFile, int>> cachedDirectFiles(
+    StorageTopicRef topic, {
+    int? after,
+  }) => _request(_Action.cachedDirectFiles, {'topic': topic, 'after': after});
+
+  Future<void> putDirectFiles(
+    StorageTopicRef topic,
+    List<CachedDirectFile> files, {
+    List<int> removed = const [],
+  }) => _request(_Action.putDirectFiles, {
+    'topic': topic,
+    'files': files,
+    'removed': removed,
+  });
 
   Future<Map<String, ({String? name, bool deleted})>> trashFiles(
     StorageTopicRef topic,
@@ -448,6 +466,33 @@ final class LocalCatalog {
                   selected.close();
                 }
               }
+            case _Action.cachedDirectFiles:
+              if (!File(remotePath).existsSync()) {
+                result = const StoragePage<CachedDirectFile, int>([], null);
+              } else {
+                final selected = remote(
+                  data['topic'] as StorageTopicRef,
+                  readOnly: true,
+                );
+                try {
+                  result = selected.readDirectFiles(
+                    after: data['after'] as int?,
+                  );
+                } finally {
+                  selected.close();
+                }
+              }
+            case _Action.putDirectFiles:
+              final selected = remote(data['topic'] as StorageTopicRef);
+              try {
+                selected.putDirectFiles(
+                  data['files'] as List<CachedDirectFile>,
+                  removed: data['removed'] as List<int>,
+                );
+              } finally {
+                selected.close();
+              }
+              result = null;
             case _Action.trashFiles:
               final lookup = <String, ({String? name, bool deleted})>{};
               if (File(remotePath).existsSync()) {
@@ -457,7 +502,18 @@ final class LocalCatalog {
                 );
                 try {
                   for (final id in data['ids'] as Set<String>) {
-                    lookup[id] = selected.lookupTrashFile(id);
+                    final manifest = selected.lookupTrashFile(id);
+                    final message = TelegramDirectFiles.messageId(id);
+                    final direct = message == null
+                        ? null
+                        : selected.readDirectFile(message)?.document;
+                    lookup[id] =
+                        manifest.name == null &&
+                            !manifest.deleted &&
+                            direct != null &&
+                            TelegramDirectFiles.id(direct) == id
+                        ? (name: direct.name, deleted: false)
+                        : manifest;
                   }
                 } finally {
                   selected.close();

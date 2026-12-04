@@ -16,6 +16,7 @@ final class TdlibStorageTransport
         BoundedStorageDownloads,
         StorageTopicHistory,
         StorageDirectFiles,
+        StorageDirectFileCopy,
         StorageDocumentReuse {
   TdlibStorageTransport(
     this._client, {
@@ -695,12 +696,35 @@ final class TdlibStorageTransport
     return current.fileId;
   }
 
+  @override
+  Future<StorageSendReceipt> copyDirectFile(
+    StorageDocument source,
+    StorageTopicRef target,
+  ) => _mapped(() async {
+    _permit(source.ref.topic.scope == target.scope && source.size != null);
+    await requireDirectFileAccess(source);
+    return _sendDocument(target, source.name, source.size!, {
+      '@type': 'inputMessageForwarded',
+      'from_chat_id': source.ref.topic.scope.chatId,
+      'message_id': source.ref.messageId,
+      'in_game_share': false,
+      'replace_video_start_timestamp': false,
+      'new_video_start_timestamp': 0,
+      'copy_options': {
+        '@type': 'messageCopyOptions',
+        'send_copy': true,
+        'replace_caption': false,
+      },
+    }, direct: source.mediaKind);
+  });
+
   Future<StorageSendReceipt> _sendDocument(
     StorageTopicRef topic,
     String name,
     int size,
-    TdlibJson content,
-  ) => _mapped(() async {
+    TdlibJson content, {
+    StorageMediaKind? direct,
+  }) => _mapped(() async {
     final group = (await _loadGroup(topic.scope)).group;
     final info = await _readTopic(topic);
     _permit(group.canSendDocuments && !info.isClosed && !info.isHidden);
@@ -714,6 +738,7 @@ final class TdlibStorageTransport
       size,
       confirmationTimeout,
       _isAccountReady,
+      direct: direct,
     );
     var awaitingConfirmation = false;
     try {
@@ -1046,9 +1071,10 @@ final class TdlibStorageTransport
       _mapped(() async {
         final ref = document.ref;
         await _loadGroup(ref.topic.scope);
-        final current = (await _loadDocument(ref, false, exact: true)).document;
+        final current = (await _loadDocument(ref, true, exact: true)).document;
         _permit(
-          current.name == document.name &&
+          current.mediaKind == document.mediaKind &&
+              current.name == document.name &&
               current.size == document.size &&
               document.revision != null &&
               current.revision == document.revision,
@@ -1385,8 +1411,9 @@ final class _SendWatch {
     this.name,
     this.size,
     this.timeout,
-    this.isReady,
-  ) {
+    this.isReady, {
+    this.direct,
+  }) {
     _subscription = updates.listen(_onUpdate, onDone: () => _finishUnknown());
     // This may resolve before the caller can journal the temporary ID.
     // Observe errors immediately while preserving the future for the caller.
@@ -1398,6 +1425,7 @@ final class _SendWatch {
   final int size;
   final Duration timeout;
   final bool Function() isReady;
+  final StorageMediaKind? direct;
   final _result = Completer<StorageDocument>();
   final _early = <int, TdlibJson>{};
   late final StreamSubscription<TdlibJson> _subscription;
@@ -1411,11 +1439,14 @@ final class _SendWatch {
       topic,
       message,
       allowPending: true,
+      includeNonstandardName: direct != null,
     )?.document;
     if (message['is_outgoing'] != true ||
         document == null ||
-        document.name != name ||
-        document.size != size) {
+        (direct == null && (document.name != name || document.size != size)) ||
+        (direct != null &&
+            (document.mediaKind != direct ||
+                (message['sending_state'] == null && document.size != size)))) {
       throw const StorageTransportException(
         StorageTransportProblem.outcomeUnknown,
       );
@@ -1455,7 +1486,7 @@ final class _SendWatch {
           message['is_outgoing'] == true &&
           TdlibStorageTransport._map(message['topic_id'])?['forum_topic_id'] ==
               topic.topicId &&
-          document?['file_name'] == name) {
+          (direct != null || document?['file_name'] == name)) {
         _early[old] = update;
       }
       return;

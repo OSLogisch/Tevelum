@@ -86,6 +86,15 @@ final class TvlUploadStaging implements UploadStaging {
 
   String sourceName(UploadPlan plan) => _resolve(plan.sourceRef).name;
 
+  String legacySourceName(UploadPlan plan) {
+    final ref = plan.sourceRef;
+    if (ref.startsWith(archiveSourcePrefix))
+      return ref.substring(archiveSourcePrefix.length);
+    if (ref.startsWith(_documentPrefix))
+      return ref.substring(_documentPrefix.length);
+    return sourceName(plan);
+  }
+
   Future<String> _fingerprint(
     _UploadSource source,
     _UploadMetadata initial,

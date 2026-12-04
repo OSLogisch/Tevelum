@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/platform/document_sources.dart';
@@ -14,6 +16,21 @@ import 'telegram_archive_evidence.dart';
 import 'telegram_restore_jobs.dart';
 import 'telegram_upload_jobs.dart';
 import 'upload_coordinator.dart';
+
+enum DirectFileStatus {
+  unknown('Dateistatus ungeprüft'),
+  plaintext('Unverschlüsselt'),
+  locked('Verschlüsselt · Entschlüsselung fehlgeschlagen'),
+  damaged('Beschädigt oder unvollständig');
+
+  const DirectFileStatus(this.label);
+  final String label;
+}
+
+typedef CachedDirectFile = ({
+  StorageDocument document,
+  DirectFileStatus status,
+});
 
 /// Direct uploads have no trusted TVL manifest. A nonstandard filename never
 /// establishes plaintext. Read the signature only when a user requests use.
@@ -36,6 +53,36 @@ final class TelegramDirectFiles {
       !_reserved.hasMatch(document.name) &&
       !_idHint.hasMatch(document.name) &&
       !RemoteTransferJournal.namePattern.hasMatch(document.name);
+
+  static final _directId = RegExp(r'^d17e[0-9a-f]{28}$');
+
+  // Bind folder metadata to a specific immutable Telegram media revision.
+  // A replacement/edit must never inherit authorization to delete it.
+  static String id(StorageDocument document) {
+    final message = document.ref.messageId.toRadixString(16).padLeft(14, '0');
+    final fingerprint = sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([
+              document.name,
+              document.size,
+              document.mediaKind.name,
+              document.revision,
+            ]),
+          ),
+        )
+        .toString();
+    return 'd17e$message${fingerprint.substring(0, 14)}';
+  }
+
+  static int? messageId(String id) => _directId.hasMatch(id)
+      ? int.tryParse(id.substring(4, 18), radix: 16)
+      : null;
+
+  static bool isMedia(StorageDocument document) =>
+      document.mediaKind != StorageMediaKind.document ||
+      document.mimeType?.startsWith('image/') == true ||
+      document.mimeType?.startsWith('video/') == true;
 
   Future<T> use<T>(
     StorageDocument document,
@@ -80,7 +127,12 @@ final class TelegramDirectFiles {
             'TVL container without a canonical name',
           );
         }
-        if (await input.length() != size) throw archiveChanged;
+        if (await input.length() != size) {
+          throw const TvlException(
+            TvlErrorCode.invalidFormat,
+            'Direct file has inconsistent size',
+          );
+        }
       } finally {
         await input.close();
       }

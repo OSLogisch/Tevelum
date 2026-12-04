@@ -8,6 +8,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/remote_manifest_index.dart';
 import '../../services/storage_transport.dart';
+import '../../services/telegram_direct_files.dart';
 import 'catalog_repository.dart';
 
 typedef RemoteCatalogCursor = ({String objectId, int messageId});
@@ -37,8 +38,22 @@ final class SqliteRemoteCatalog {
   );
 
   static const _legacySchemaVersion = 1;
+  static const _directSchema =
+      """
+    CREATE TABLE remote_direct_files (
+      workspace TEXT NOT NULL,
+      account_id INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL,
+      topic_id INTEGER NOT NULL,
+      message_id INTEGER NOT NULL,
+      payload BLOB NOT NULL CHECK (length(payload) BETWEEN 40 AND ${_maximumPayload + 40}),
+      PRIMARY KEY (workspace, account_id, chat_id, topic_id, message_id)
+    ) WITHOUT ROWID;
+  """;
+
   static const _checkpointSchemaVersion = 2;
-  static const _schemaVersion = 3;
+  static const _previousSchemaVersion = 3;
+  static const _schemaVersion = 4;
   // A new SQLite schema must preserve the AEAD domains of existing rows.
   static const _manifestRowVersion = 1;
   static const _checkpointRowVersion = 2;
@@ -112,11 +127,15 @@ final class SqliteRemoteCatalog {
     }
     final db = _connect(path, readOnly: true);
     try {
+      const filter =
+          'WHERE workspace = ? AND account_id = ? AND chat_id = ? AND topic_id > ?';
+      final scopeKey = [workspace, scope.accountId, scope.chatId, after ?? 0];
+      final direct = db.userVersion >= _schemaVersion;
       final rows = db.select(
-        'SELECT DISTINCT topic_id FROM remote_manifests '
-        'WHERE workspace = ? AND account_id = ? AND chat_id = ? '
-        'AND topic_id > ? AND deleted = 0 ORDER BY topic_id LIMIT ?',
-        [workspace, scope.accountId, scope.chatId, after ?? 0, limit + 1],
+        'SELECT DISTINCT topic_id FROM remote_manifests $filter AND deleted = 0 '
+        '${direct ? "UNION SELECT topic_id FROM remote_direct_files $filter " : ""}'
+        'ORDER BY topic_id LIMIT ?',
+        [...scopeKey, if (direct) ...scopeKey, limit + 1],
       );
       final items = List<int>.unmodifiable(
         rows.take(limit).map((row) => row['topic_id'] as int),
@@ -139,6 +158,7 @@ final class SqliteRemoteCatalog {
           (_readApplicationId(db) != _applicationId ||
               (db.userVersion != _legacySchemaVersion &&
                   db.userVersion != _checkpointSchemaVersion &&
+                  db.userVersion != _previousSchemaVersion &&
                   db.userVersion != _schemaVersion))) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
@@ -261,6 +281,108 @@ final class SqliteRemoteCatalog {
         );
       }
     });
+  }
+
+  void putDirectFiles(
+    List<CachedDirectFile> files, {
+    List<int> removed = const [],
+  }) {
+    if (files.length > 100 || removed.length > 100)
+      throw ArgumentError('Too many direct file updates');
+    _write(() {
+      for (final id in removed) {
+        _db.execute(
+          'DELETE FROM remote_direct_files WHERE $_where AND message_id = ?',
+          [..._scope, id],
+        );
+      }
+      for (final (:document, :status) in files) {
+        _checkRef(document.ref);
+        if (!TelegramDirectFiles.visible(document) ||
+            document.name.length > 1024)
+          continue;
+        final id = document.ref.messageId;
+        final prior = readDirectFile(id);
+        final state =
+            status == DirectFileStatus.unknown &&
+                document.revision != null &&
+                document.revision == prior?.document.revision &&
+                TelegramDirectFiles.id(document) ==
+                    TelegramDirectFiles.id(prior!.document)
+            ? prior.status
+            : status;
+        _db.execute(
+          'INSERT OR REPLACE INTO remote_direct_files VALUES (?, ?, ?, ?, ?, ?)',
+          [
+            ..._scope,
+            id,
+            _seal(_directAd(id), [
+              document.name,
+              document.size,
+              document.sentAt.millisecondsSinceEpoch,
+              document.mediaKind.name,
+              document.mimeType,
+              document.revision,
+              state.name,
+            ]),
+          ],
+        );
+      }
+    });
+  }
+
+  StoragePage<CachedDirectFile, int> readDirectFiles({int? after}) {
+    if (_db.userVersion < _schemaVersion) return const StoragePage([], null);
+    final rows = _db.select(
+      'SELECT message_id, $_payloadProjection FROM remote_direct_files '
+      'WHERE $_where AND message_id > ? ORDER BY message_id LIMIT ?',
+      [..._scope, after ?? 0, _pageSize + 1],
+    );
+    final files = rows.take(_pageSize).map(_decodeDirect).toList();
+    return StoragePage(
+      files,
+      rows.length > _pageSize ? files.last.document.ref.messageId : null,
+    );
+  }
+
+  CachedDirectFile? readDirectFile(int id) {
+    if (_db.userVersion < _schemaVersion) return null;
+    final rows = _db.select(
+      'SELECT message_id, $_payloadProjection FROM remote_direct_files WHERE $_where AND message_id = ?',
+      [..._scope, id],
+    );
+    return rows.isEmpty ? null : _decodeDirect(rows.single);
+  }
+
+  Uint8List _directAd(int id) =>
+      _ad(1, 'remote_direct_files', 'payload', [..._scope, id]);
+
+  CachedDirectFile _decodeDirect(Row row) {
+    final id = row['message_id'] as int;
+    final data = _unseal(row['payload'], _directAd(id));
+    if (data case [
+      String name,
+      int? size,
+      int sent,
+      String kind,
+      String? mime,
+      String? revision,
+      String status,
+    ]) {
+      return (
+        document: StorageDocument(
+          ref: (topic: topic, messageId: id),
+          name: name,
+          size: size,
+          sentAt: DateTime.fromMillisecondsSinceEpoch(sent, isUtc: true),
+          revision: revision,
+          mediaKind: StorageMediaKind.values.byName(kind),
+          mimeType: mime,
+        ),
+        status: DirectFileStatus.values.byName(status),
+      );
+    }
+    throw _corrupt;
   }
 
   /// Only an authenticated row with a matching transport revision can skip
@@ -632,13 +754,16 @@ final class SqliteRemoteCatalog {
       final applicationId = _readApplicationId(_db);
       if (applicationId == _applicationId) {
         if (version == _schemaVersion) return;
-        if (version == _checkpointSchemaVersion) {
+        if (version == _previousSchemaVersion ||
+            version == _checkpointSchemaVersion) {
+          _db.execute(_directSchema);
           _db.userVersion = _schemaVersion;
           return;
         }
         if (version == _legacySchemaVersion) {
           _backupBeforeMigration(path);
           _db.execute(_checkpointSchema);
+          _db.execute(_directSchema);
           _db.userVersion = _schemaVersion;
           return;
         }
@@ -665,6 +790,7 @@ final class SqliteRemoteCatalog {
         ) WHERE deleted = 0;
       ''');
       _db.execute(_checkpointSchema);
+      _db.execute(_directSchema);
       _db.execute('PRAGMA application_id = $_applicationId');
       _db.userVersion = _schemaVersion;
     });

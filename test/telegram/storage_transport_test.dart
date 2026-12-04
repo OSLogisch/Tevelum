@@ -286,6 +286,68 @@ void main() {
     },
   );
 
+  test(
+    'copies a direct photo on Telegram and correlates its pending send',
+    () async {
+      const sourceTopic = (scope: _scope, topicId: 11);
+      const target = (scope: _scope, topicId: 12);
+      TdlibJson photo(int id, int topic, {bool pending = false}) => {
+        ..._message(id, topicId: topic, pending: pending),
+        'edit_date': 0,
+        'content': {
+          '@type': 'messagePhoto',
+          'photo': {
+            'sizes': [
+              {
+                'width': 50,
+                'height': 60,
+                'photo': {
+                  '@type': 'file',
+                  'id': 12,
+                  'size': 89,
+                  'remote': {'unique_id': 'same-media'},
+                },
+              },
+            ],
+          },
+        },
+      };
+      wire.responders['getChat'] = (_) => {
+        ..._chat(_scope.chatId, -_scope.chatId),
+        'has_protected_content': false,
+      };
+      wire.responders['getMessage'] = (_) => photo(78, 11);
+      wire.responders['getMessageProperties'] = (_) => {
+        '@type': 'messageProperties',
+        'can_be_forwarded': true,
+        'has_protected_content_by_current_user': false,
+        'has_protected_content_by_other_user': false,
+      };
+      wire.responders['sendMessage'] = (request) {
+        final content = request['input_message_content'] as TdlibJson;
+        expect(content['@type'], 'inputMessageForwarded');
+        expect(content['message_id'], 78);
+        expect((content['copy_options'] as TdlibJson)['send_copy'], isTrue);
+        wire.update({
+          '@type': 'updateMessageSendSucceeded',
+          'old_message_id': 79,
+          'message': photo(80, 12),
+        });
+        return photo(79, 12, pending: true);
+      };
+      final photoSource = await transport.inspectDocument((
+        topic: sourceTopic,
+        messageId: 78,
+      ), includeNonstandardName: true);
+      final receipt = await transport.copyDirectFile(photoSource, target);
+      expect(receipt.pending?.temporaryMessageId, 79);
+      final result = await receipt.confirmed;
+      expect(result.ref, (topic: target, messageId: 80));
+      expect(result.name, 'Bild-80.jpg');
+      expect(result.revision, photoSource.revision);
+    },
+  );
+
   test('an unrelated topic message prevents final topic deletion', () async {
     const target = (scope: _scope, topicId: 12);
     wire.responders['getForumTopic'] = (_) => {
