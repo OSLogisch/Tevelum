@@ -13,7 +13,9 @@ import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/upload_journal.dart';
 import '../adapters/telegram/tdlib_transfer_journal_store.dart';
 import '../adapters/telegram/tdlib_upload_wire.dart';
+import 'encrypted_local_payload.dart';
 import 'local_archive_inputs.dart';
+import 'local_catalog.dart';
 import 'local_vault.dart';
 import 'remote_transfer_journal.dart';
 import 'storage_transport.dart';
@@ -36,8 +38,11 @@ typedef _Progress = ({int confirmed, int total});
 typedef _WorkerInput = ({
   SendPort events,
   String root,
-  String password,
-  Uint8List wrapper,
+  String? password,
+  Uint8List? wrapper,
+  TransferableTypedData? unlockedKey,
+  EncryptedLocalPayload? staged,
+  String? stagedName,
   StorageTopicRef topic,
   String? fileId,
   String? source,
@@ -72,10 +77,12 @@ typedef TelegramUploadResult = ({String fileId, UploadResult status});
 /// Runs the durable ledger and crypto off the UI isolate. The authenticated
 /// TDLib client remains on its owning isolate and only sees encrypted files.
 final class TelegramUploadJobs {
-  const TelegramUploadJobs(this._vault, this._storage);
+  const TelegramUploadJobs(this._vault, this._storage, {LocalCatalog? catalog})
+    : _catalog = catalog;
 
   final LocalVault _vault;
   final StorageTransport _storage;
+  final LocalCatalog? _catalog;
   static bool _running = false;
   static bool _pauseRequested = false;
 
@@ -172,7 +179,8 @@ final class TelegramUploadJobs {
   ))!;
 
   Future<TelegramUploadResult> copyArchive({
-    required String password,
+    required String? password,
+    bool Function()? shouldPause,
     required StorageTopicRef topic,
     required String fileId,
     required ArchiveUploadSource source,
@@ -184,6 +192,7 @@ final class TelegramUploadJobs {
     String? sourceRevision,
   }) async => (await _run(
     password: password,
+    shouldPause: shouldPause,
     topic: topic,
     fileId: fileId,
     document: source,
@@ -196,7 +205,8 @@ final class TelegramUploadJobs {
   ))!;
 
   Future<TelegramUploadResult> moveArchive({
-    required String password,
+    required String? password,
+    bool Function()? shouldPause,
     required StorageTopicRef topic,
     required String id,
     required List<StorageDocument> source,
@@ -204,6 +214,7 @@ final class TelegramUploadJobs {
     String? folder,
   }) async => (await _run(
     password: password,
+    shouldPause: shouldPause,
     topic: topic,
     fileId: id,
     folder: folder,
@@ -211,7 +222,8 @@ final class TelegramUploadJobs {
   ))!;
 
   Future<StorageDocument> copyDirect({
-    required String password,
+    required String? password,
+    bool Function()? shouldPause,
     required StorageTopicRef topic,
     required String id,
     required StorageDocumentRef sourceRef,
@@ -221,6 +233,7 @@ final class TelegramUploadJobs {
     StorageDocument? confirmed;
     final result = await _run(
       password: password,
+      shouldPause: shouldPause,
       topic: topic,
       fileId: id,
       folder: folder,
@@ -235,8 +248,37 @@ final class TelegramUploadJobs {
     return confirmed!;
   }
 
+  Future<TelegramUploadResult> runStaged({
+    required StorageTopicRef topic,
+    required EncryptedLocalPayload payload,
+    required String name,
+    required int fragmentBytes,
+    String? folder,
+    required bool Function() shouldPause,
+    required Future<void> Function(String, String) placeFolder,
+    bool cancel = false,
+  }) async {
+    if (_catalog == null || _storage is! StorageTopicHistory) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+    return (await _run(
+      password: null,
+      topic: topic,
+      staged: payload,
+      stagedName: name,
+      fileId: payload.id,
+      fragmentBytes: fragmentBytes,
+      folder: folder,
+      placeFolder: placeFolder,
+      shouldPause: shouldPause,
+      cancel: cancel,
+    ))!;
+  }
+
   Future<TelegramUploadResult?> _run({
-    required String password,
+    required String? password,
     required StorageTopicRef topic,
     String? source,
     DocumentSource? document,
@@ -255,6 +297,9 @@ final class TelegramUploadJobs {
     _RawCopy? rawCopy,
     void Function(StorageDocument)? onCopied,
     void Function(List<PendingTelegramUpload>)? onPending,
+    EncryptedLocalPayload? staged,
+    String? stagedName,
+    bool Function()? shouldPause,
   }) async {
     if (_running)
       throw const TvlException(TvlErrorCode.conflict, 'Upload active');
@@ -267,6 +312,7 @@ final class TelegramUploadJobs {
     var phase = TransferPhase.preparing;
     final events = ReceivePort();
     Isolate? worker;
+    TransferableTypedData? key;
     try {
       final directory = await _vault.directory();
       final nativeDocument =
@@ -280,11 +326,15 @@ final class TelegramUploadJobs {
           'Provider channel unavailable',
         );
       }
+      key = password == null ? await _catalog!.syncKey() : null;
       final _WorkerInput input = (
         events: events.sendPort,
         root: directory.path,
         password: password,
-        wrapper: await _vault.readWrapper(),
+        wrapper: password == null ? null : await _vault.readWrapper(),
+        unlockedKey: key,
+        staged: staged,
+        stagedName: stagedName,
         topic: topic,
         fileId: fileId,
         source: source,
@@ -317,7 +367,7 @@ final class TelegramUploadJobs {
       await for (final event in events) {
         switch (event) {
           case (_Signal.checkPause, final SendPort reply):
-            reply.send(_pauseRequested);
+            reply.send(_pauseRequested || shouldPause?.call() == true);
           case (
             _Signal.transferJournal,
             final SendPort reply,
@@ -343,16 +393,39 @@ final class TelegramUploadJobs {
                   final int after,
                   final String prefix,
                 ):
-                  reply.send(
-                    await store.read(topic, after: after, namePrefix: prefix),
+                  final checkpoint = await _catalog?.transferCheckpoint(
+                    topic.scope,
                   );
+                  final cursor = checkpoint?.cursor ?? 0;
+                  reply.send([
+                    if (after < cursor)
+                      for (final entry in checkpoint!.entries)
+                        if (entry.document.ref.messageId > after &&
+                            entry.document.name.startsWith(prefix))
+                          entry,
+                    ...await store.read(
+                      topic,
+                      after: max(after, cursor),
+                      namePrefix: prefix,
+                    ),
+                  ]);
                 case (
                   final StorageTopicRef topic,
                   final String name,
                   final Uint8List ciphertext,
                 ):
+                  if (shouldPause?.call() == true) {
+                    throw const StorageTransportException(
+                      StorageTransportProblem.unavailable,
+                    );
+                  }
                   reply.send(await store.write(topic, name, ciphertext));
                 case (final UploadPlan plan, final UploadPart part):
+                  if (shouldPause?.call() == true) {
+                    throw const StorageTransportException(
+                      StorageTransportProblem.unavailable,
+                    );
+                  }
                   await wire.deleteConfirmedFragment(plan, part);
                   reply.send(true);
                 case (final UploadPlan plan, final UploadPart part, true):
@@ -369,6 +442,11 @@ final class TelegramUploadJobs {
                   final StorageTopicRef topic,
                   true,
                 ):
+                  if (shouldPause?.call() == true) {
+                    throw const StorageTransportException(
+                      StorageTransportProblem.unavailable,
+                    );
+                  }
                   final reuse = _storage as StorageDirectFileCopy;
                   reply.send(
                     await (await reuse.copyDirectFile(
@@ -380,6 +458,11 @@ final class TelegramUploadJobs {
                   final StorageDocument document,
                   final StorageTopicRef topic,
                 ):
+                  if (shouldPause?.call() == true) {
+                    throw const StorageTransportException(
+                      StorageTransportProblem.unavailable,
+                    );
+                  }
                   final reuse = _storage as StorageDocumentReuse;
                   final receipt = await reuse.reuseDocument(document, topic);
                   reply.send(await receipt.confirmed);
@@ -413,6 +496,11 @@ final class TelegramUploadJobs {
           case final _WireRequest request:
             final (reply, sending, plan, part) = request;
             try {
+              if (sending && shouldPause?.call() == true) {
+                throw const StorageTransportException(
+                  StorageTransportProblem.unavailable,
+                );
+              }
               phase = sending
                   ? TransferPhase.transferring
                   : TransferPhase.confirming;
@@ -473,6 +561,14 @@ final class TelegramUploadJobs {
     } finally {
       events.close();
       worker?.kill();
+      if (key != null) {
+        try {
+          final unused = key.materialize().asUint8List();
+          unused.fillRange(0, unused.length, 0);
+        } on Object {
+          // The worker received and consumed the transfer.
+        }
+      }
       _pauseRequested = false;
       _running = false;
     }
@@ -500,7 +596,15 @@ final class TelegramUploadJobs {
     final sodium = await LocalVault.openSodium();
     final library = LocalVault.sodiumLibrary();
     final zstd = LocalVault.zstdLibrary();
-    final master = TvlVaultCrypto(sodium).unwrap(input.wrapper, input.password);
+    final transferred = input.unlockedKey?.materialize().asUint8List();
+    final SecureKey master;
+    try {
+      master = transferred == null
+          ? TvlVaultCrypto(sodium).unwrap(input.wrapper!, input.password!)
+          : sodium.secureCopy(transferred);
+    } finally {
+      transferred?.fillRange(0, transferred.length, 0);
+    }
     try {
       final workspace = LocalArchiveInputs.hex(
         Uint8List.fromList(
@@ -540,12 +644,20 @@ final class TelegramUploadJobs {
           final scratch = Directory('${directory.path}${separator}scratch');
           await scratch.create();
           final codec = TvlCodec(sodium, library, compression: ZstdCodec(zstd));
+          final stagedSource = input.staged == null
+              ? null
+              : EncryptedUploadSource(
+                  input.staged!,
+                  input.stagedName!,
+                  codec,
+                  master,
+                );
           final staging = TvlUploadStaging(
             sodium,
             codec,
             master,
             scratch,
-            documentSource: input.document,
+            documentSource: stagedSource ?? input.document,
           );
           try {
             final store = _WorkerTransferStore(input.events);
@@ -650,6 +762,7 @@ final class TelegramUploadJobs {
             if (remote != null &&
                 id != null &&
                 !input.createArchive &&
+                input.staged == null &&
                 !input.cancel &&
                 (remoteJob == null ||
                     remoteJob.nextOrdinal <= remoteJob.legacyParts)) {
@@ -702,6 +815,14 @@ final class TelegramUploadJobs {
               }
             }
             var needsPlan = id == null;
+            if (id != null && stagedSource != null && remoteJob == null) {
+              try {
+                journal.checkpoint(id);
+              } on UploadJournalException catch (error) {
+                if (error.code != UploadJournalError.missingJob) rethrow;
+                needsPlan = true;
+              }
+            }
             if (id != null && input.document is ArchiveUploadSource) {
               try {
                 final existing = journal.checkpoint(id);
@@ -795,6 +916,7 @@ final class TelegramUploadJobs {
             return (fileId: id, status: status);
           } finally {
             await staging.close();
+            await stagedSource?.close();
             if (input.document case final FileDocumentSource source)
               await source.close();
           }

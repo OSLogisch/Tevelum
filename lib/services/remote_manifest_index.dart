@@ -298,7 +298,7 @@ final class RemoteManifestIndex {
     final revision = RemoteManifestRevision._(
       document,
       metadata,
-      await _fingerprint(manifest),
+      await fingerprint(_sodium, manifest),
       envelopeFingerprint,
     );
     return RemoteManifestFile._(
@@ -315,8 +315,8 @@ final class RemoteManifestIndex {
     }
   }
 
-  Future<String> _fingerprint(TvlManifest manifest) async {
-    final digest = _sodium.crypto.genericHash.createConsumer(outLen: 32);
+  static Future<String> fingerprint(Sodium sodium, TvlManifest manifest) async {
+    final digest = sodium.crypto.genericHash.createConsumer(outLen: 32);
     try {
       digest.add(
         utf8.encode(

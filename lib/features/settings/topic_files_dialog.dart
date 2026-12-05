@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -10,9 +11,9 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
 import '../../adapters/sqlite/remote_catalog.dart';
+import '../../services/encrypted_local_payload.dart';
 import '../../services/local_vault.dart';
 import '../../services/forum_folder_session.dart';
-import '../../services/forum_archive_operations.dart';
 import '../files/forum_transfer_dialog.dart';
 import '../../services/forum_folders.dart';
 import '../../services/local_catalog.dart';
@@ -37,7 +38,7 @@ import 'telegram_group_dialog.dart';
 
 Future<void> showTopicFiles(
   BuildContext context,
-  StorageTransport storage,
+  StorageTransport? storage,
   StorageTopic topic,
   LocalVault? vault, {
   required TelegramWorkspace workspace,
@@ -53,19 +54,35 @@ Future<void> showTopicFiles(
   context,
   workspace,
   topic.ref.scope,
-  (_) => _TopicFilesDialog(
-    storage: storage,
-    topic: topic,
-    vault: vault,
-    workspace: workspace,
-    canSend: canSend,
-    connectivity: connectivity,
-    backupBound: backupBound,
-    canBindBackup: canBindBackup,
-    bindBackup: bindBackup,
-    folderSession: folderSession,
-    syncVault: syncVault,
-    catalog: catalog,
+  (dialog) => FutureBuilder<void>(
+    future: catalog?.whenClosed,
+    builder: (_, _) {
+      if (catalog?.isOpen == false) {
+        return AlertDialog(
+          content: const Text('Der Tresor ist gesperrt.'),
+          actions: [
+            TextButton(
+              onPressed: Navigator.of(dialog).pop,
+              child: const Text('Schließen'),
+            ),
+          ],
+        );
+      }
+      return _TopicFilesDialog(
+        storage: storage,
+        topic: topic,
+        vault: vault,
+        workspace: workspace,
+        canSend: canSend,
+        connectivity: connectivity,
+        backupBound: backupBound,
+        canBindBackup: canBindBackup,
+        bindBackup: bindBackup,
+        folderSession: folderSession,
+        syncVault: syncVault,
+        catalog: catalog,
+      );
+    },
   ),
 );
 
@@ -87,7 +104,7 @@ class _TopicFilesDialog extends StatefulWidget {
 
   final Future<void> Function()? syncVault;
   final LocalCatalog? catalog;
-  final StorageTransport storage;
+  final StorageTransport? storage;
   final StorageTopic topic;
   final LocalVault? vault;
   final TelegramWorkspace workspace;
@@ -127,12 +144,18 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   final _logicalFiles = <String, RemoteManifestFile>{};
   final _indexedMessages = <int>{};
   final _invalidated = <int>{};
-  late final RemoteManifestUpdates _updates;
+  RemoteManifestUpdates? _updates;
+  StreamSubscription<void>? _folderChanges;
+  StorageTransport get _storage =>
+      widget.storage ?? widget.folderSession!.folders.storage;
   late final StreamSubscription<bool> _connection;
   var _changeSequence = 0;
   var _recheckAll = false;
-  var _online = true;
+  late bool _connected = widget.storage != null;
+  bool get _online => _connected && _topicId > 0;
   VerifiedTelegramRestore? _verified;
+  String? _verifiedFingerprint;
+  final _retained = <String, EncryptedLocalPayload>{};
   var _exporting = false;
   String? _job;
   String? _status;
@@ -149,15 +172,73 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   TelegramCatalogRebuildStep? _rebuildStep;
 
   final _folderPath = <String>[];
-  int get _topicId => widget.topic.ref.topicId;
+  int get _topicId =>
+      widget.folderSession?.resolveTopic(widget.topic.ref.topicId) ??
+      widget.topic.ref.topicId;
+  StorageTopicRef get _topicRef =>
+      (scope: widget.topic.ref.scope, topicId: _topicId);
   String? get _folderParent => _folderPath.lastOrNull;
-  bool get _canEditFolders => _online && widget.folderSession?.canWrite == true;
+  bool get _canEditFolders => widget.folderSession?.canQueue == true;
 
   final _selectedFiles = <String>{};
   bool _selecting = false;
 
+  String _fileLabel(String id, String? revision, String fallback) =>
+      widget.folderSession?.view.fileLabel(_topicId, id, revision, fallback) ??
+      fallback;
+
+  Future<void> _queueRename(String id, String revision, String fallback) =>
+      _run(() async {
+        final session = widget.folderSession;
+        if (session == null || !_canEditFolders) return;
+        final current = _fileLabel(id, revision, fallback);
+        var value = current;
+        final form = GlobalKey<FormState>();
+        final selected = await showDialog<String>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('Datei umbenennen'),
+            content: Form(
+              key: form,
+              child: TextFormField(
+                initialValue: current,
+                autofocus: true,
+                decoration: const InputDecoration(labelText: 'Dateiname'),
+                onChanged: (text) => value = text,
+                validator: (text) {
+                  try {
+                    TvlManifest.checkName(text ?? '');
+                    return null;
+                  } on TvlException {
+                    return 'Gib einen gültigen Dateinamen ein.';
+                  }
+                },
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: Navigator.of(dialog).pop,
+                child: const Text('Abbrechen'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (form.currentState!.validate())
+                    Navigator.pop(dialog, value);
+                },
+                child: const Text('Speichern'),
+              ),
+            ],
+          ),
+        );
+        if (selected == null || selected == current || !mounted) return;
+        await session.queue([
+          ForumFolderRecord.fileName(_topicId, id, selected, revision),
+        ]);
+        if (_online) unawaited(widget.syncVault?.call());
+      });
+
   bool _shownInFolder(String id) {
-    final folders = widget.folderSession?.folders;
+    final folders = widget.folderSession?.view;
     return folders?.isFileHidden(_topicId, id) != true &&
         folders?.fileParent(_topicId, id) == _folderParent;
   }
@@ -166,12 +247,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final session = widget.folderSession;
     if (session == null || !_canEditFolders) return;
     final entries = ids.where(_shownInFolder).toList();
-    for (final (index, id) in entries.indexed) {
-      if (!mounted || !_canEditFolders) break;
-      setState(
-        () => _status = 'Papierkorb · ${index + 1} von ${entries.length}',
-      );
-      await session.trashItems([
+    await session.trashItems([
+      for (final id in entries)
         ForumFolderRecord.trash(
           ForumFolderAction.trashFile,
           _topicId,
@@ -179,9 +256,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _folderParent,
           null,
         ),
-      ]);
-      _selectedFiles.remove(id);
-    }
+    ], defer: true);
+    _selectedFiles.removeAll(entries);
+    if (_online) unawaited(widget.syncVault?.call());
     if (_selectedFiles.isEmpty) _selecting = false;
   });
 
@@ -196,7 +273,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     );
     if (edit == null || !mounted) return;
     final id = record?.id ?? await session.catalog.newFolderId();
-    await session.publish(
+    await session.queue([
       ForumFolderRecord.folder(
         _topicId,
         id,
@@ -205,7 +282,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         edit.icon,
         edit.color,
       ),
-    );
+    ]);
+    if (_online) unawaited(widget.syncVault?.call());
   });
 
   Future<void> _transferItems(
@@ -220,7 +298,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         : ForumTransferKind.folder;
     final target = await showForumTransferDestination(
       context,
-      session.folders,
+      session.view,
       sourceTopic: _topicId,
       kind: kind,
       sourceFolder: folder?.id,
@@ -229,52 +307,21 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (target == null || !mounted || !_canEditFolders) return;
     final moving = ids.where(_shownInFolder).toList();
     if (copy || target.topic != _topicId) {
-      final password = await showLocalVaultPassword(context);
-      if (!mounted || password == null || !_canEditFolders) return;
-      await ForumArchiveOperations(
-        session,
-        password,
-        availableBytes: _mobile
-            ? const NativeDocumentSources().availableCacheBytes
-            : Platform.isWindows
-            ? () async => windowsAvailableBytes(await session.vault.directory())
-            : null,
-      ).transfer(
+      await session.queueTransfers(
         sourceTopic: _topicId,
         kind: kind,
         sources: folder == null ? moving : [folder.id],
         target: target,
         copy: copy,
-        progress: (done, total) {
-          if (mounted)
-            setState(
-              () => _status =
-                  '${copy ? "Kopieren" : "Verschieben"} · ${done + 1} von $total',
-            );
-        },
       );
       if (!mounted) return;
       _selectedFiles.clear();
       _selecting = false;
-      _logicalFiles.clear();
-      _indexedMessages.clear();
-      _files.clear();
-      _cached.clear();
-      _directFiles.clear();
-      _cachedDirect.clear();
-      _directCacheEnd = false;
-      _directCacheCursor = null;
-      _selectedDirect.clear();
-      _rechecked.clear();
-      _cursor = null;
-      _cacheCursor = null;
-      _manifestCursor = null;
-      _manifestEnd = false;
-      _cacheEnd = false;
-      await _page();
+      setState(() => _status = 'Transfer vorgemerkt.');
+      if (_online) unawaited(widget.syncVault?.call());
       return;
     }
-    final folders = session.folders;
+    final folders = session.view;
     if (folders.isFolderHidden(
       _topicId,
       target.parent,
@@ -291,7 +338,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           )) {
         throw const TvlException(TvlErrorCode.conflict, 'Folder name exists');
       }
-      await session.publish(
+      await session.queue([
         ForumFolderRecord.folder(
           _topicId,
           folder.id!,
@@ -300,26 +347,22 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           folder.icon,
           folder.color,
         ),
-      );
+      ]);
+      if (_online) unawaited(widget.syncVault?.call());
       return;
     }
-    for (final (index, id) in moving.indexed) {
-      if (!mounted || !_canEditFolders) break;
-      if (target.parent != folders.fileParent(_topicId, id)) {
-        setState(
-          () => _status = 'Verschieben · ${index + 1} von ${moving.length}',
-        );
-        await session.publish(
+    await session.queue([
+      for (final id in moving)
+        if (target.parent != folders.fileParent(_topicId, id))
           ForumFolderRecord.file(_topicId, id, target.parent),
-        );
-      }
-      _selectedFiles.remove(id);
-    }
+    ]);
+    _selectedFiles.removeAll(moving);
+    if (_online) unawaited(widget.syncVault?.call());
     if (_selectedFiles.isEmpty) _selecting = false;
   });
 
   Widget _folderNavigation(ForumFolderSession session) {
-    final folders = session.folders;
+    final folders = session.view;
     return Column(
       children: [
         Row(
@@ -381,8 +424,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   case 'copy':
                     _transferItems(const [], folder: folder, copy: true);
                   case 'trash':
-                    _run(
-                      () => session.trashItems([
+                    _run(() async {
+                      await session.trashItems([
                         ForumFolderRecord.trash(
                           ForumFolderAction.trashFolder,
                           _topicId,
@@ -390,15 +433,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                           folder.parent,
                           null,
                         ),
-                      ]),
-                    );
+                      ], defer: true);
+                      if (_online) unawaited(widget.syncVault?.call());
+                    });
                 }
               },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'edit', child: Text('Anpassen')),
-                PopupMenuItem(value: 'move', child: Text('Verschieben')),
-                PopupMenuItem(value: 'copy', child: Text('Kopieren')),
-                PopupMenuItem(value: 'trash', child: Text('In den Papierkorb')),
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'edit', child: Text('Anpassen')),
+                const PopupMenuItem(value: 'move', child: Text('Verschieben')),
+                const PopupMenuItem(value: 'copy', child: Text('Kopieren')),
+                const PopupMenuItem(
+                  value: 'trash',
+                  child: Text('In den Papierkorb'),
+                ),
               ],
             ),
           ),
@@ -421,7 +468,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   @override
   void dispose() {
-    unawaited(_updates.dispose());
+    unawaited(_folderChanges?.cancel());
+    unawaited(_updates?.dispose());
     unawaited(_connection.cancel());
     final verified = _verified;
     if (verified != null && !_exporting) _discard(verified);
@@ -431,13 +479,25 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   @override
   void initState() {
     super.initState();
-    _updates = RemoteManifestUpdates(
-      widget.storage,
-      widget.topic.ref,
-      isVisible: _hasVisibleMessage,
-      onInvalidated: _receiveChanges,
-    );
+    if (widget.storage case final storage?) {
+      _updates = RemoteManifestUpdates(
+        storage,
+        _topicRef,
+        isVisible: _hasVisibleMessage,
+        onInvalidated: _receiveChanges,
+      );
+    }
     _connection = widget.connectivity.listen(_setOnline);
+    _folderChanges = widget.folderSession?.changes.listen((_) {
+      if (!mounted) return;
+      final folders = widget.folderSession!.view;
+      setState(() {
+        while (_folderPath.isNotEmpty &&
+            folders.isFolderHidden(_topicId, _folderPath.last)) {
+          _folderPath.removeLast();
+        }
+      });
+    });
     unawaited(_openFiles());
   }
 
@@ -447,15 +507,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   }
 
   bool _hasVisibleMessage(int id) =>
-      _files.containsKey((topic: widget.topic.ref, messageId: id)) ||
-      _directFiles.containsKey((topic: widget.topic.ref, messageId: id)) ||
-      _cachedDirect.containsKey((topic: widget.topic.ref, messageId: id)) ||
+      _files.containsKey((topic: _topicRef, messageId: id)) ||
+      _directFiles.containsKey((topic: _topicRef, messageId: id)) ||
+      _cachedDirect.containsKey((topic: _topicRef, messageId: id)) ||
       _indexedMessages.contains(id);
 
   void _setOnline(bool online) {
-    if (!mounted || _online == online) return;
+    if (!mounted || _connected == online) return;
     setState(() {
-      _online = online;
+      _connected = online;
       _changeSequence++;
       _recheckAll = true;
       _invalidated.clear();
@@ -474,17 +534,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _rechecked.clear();
       } else {
         for (final id in update.messageIds) {
-          _rechecked.remove((topic: widget.topic.ref, messageId: id));
+          _rechecked.remove((topic: _topicRef, messageId: id));
         }
       }
       for (final id in update.messageIds) {
-        final ref = (topic: widget.topic.ref, messageId: id);
+        final ref = (topic: _topicRef, messageId: id);
         _fileIssues.remove(ref);
         _directStatus.remove(ref);
         _contentVerified.remove(ref);
       }
     });
-    if (widget.storage is StorageDirectFiles && _online) {
+    if (_storage is StorageDirectFiles && _online) {
       unawaited(
         _updateDirectFiles(update, _changeSequence).catchError((Object _) {
           // Keep the last known metadata when Telegram or the catalog is busy.
@@ -499,10 +559,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   ) async {
     if (update.reloadRequired || update.messageIds.length > 8) return;
     for (final id in update.messageIds) {
-      final ref = (topic: widget.topic.ref, messageId: id);
+      final ref = (topic: _topicRef, messageId: id);
       StorageDocument? document;
       try {
-        final item = await widget.storage.inspectDocument(
+        final item = await _storage.inspectDocument(
           ref,
           includeNonstandardName: true,
         );
@@ -515,7 +575,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       if (!mounted || !_online || sequence != _changeSequence) return;
       final isDirect =
           document != null && TelegramDirectFiles.visible(document);
-      await widget.catalog?.putDirectFiles(widget.topic.ref, [
+      await widget.catalog?.putDirectFiles(_topicRef, [
         if (isDirect) (document: document, status: DirectFileStatus.unknown),
       ], removed: isDirect ? const [] : [id]);
       if (!mounted || !_online || sequence != _changeSequence) return;
@@ -586,13 +646,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   }
 
   Future<void> _page() async {
-    final storage = widget.storage;
+    final storage = _storage;
     final page = storage is StorageDirectFiles && storage is StorageTopicHistory
         ? await (storage as StorageTopicHistory).listTopicHistory(
-            widget.topic.ref,
+            _topicRef,
             cursor: _cursor,
           )
-        : await storage.listDocuments(widget.topic.ref, cursor: _cursor);
+        : await storage.listDocuments(_topicRef, cursor: _cursor);
     if (!mounted) return;
     final direct = [
       for (final item in page.items)
@@ -600,7 +660,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           (document: item, status: DirectFileStatus.unknown),
     ];
     if (direct.isNotEmpty)
-      await widget.catalog?.putDirectFiles(widget.topic.ref, direct);
+      await widget.catalog?.putDirectFiles(_topicRef, direct);
     if (!mounted) return;
     setState(() {
       for (final item in page.items) {
@@ -618,14 +678,144 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       ? const NativeDocumentSources().availableCacheBytes()
       : windowsAvailableBytes(await widget.vault!.directory());
 
+  String _directKey(StorageDocument document) =>
+      'direct/${document.ref.messageId}/${document.revision}';
+
+  Future<EncryptedLocalPayload> _payload(String revision, int size) async {
+    final id = await widget.catalog!.deriveTransferId(
+      'offline-retained-v1',
+      '${_topicRef.scope.accountId}/${_topicRef.scope.chatId}/$_topicId/$revision',
+    );
+    final root = await widget.vault!.directory();
+    final separator = Platform.pathSeparator;
+    return EncryptedLocalPayload(
+      File('${root.path}${separator}offline-content-v1$separator$id.tvlf'),
+      id,
+      size,
+    );
+  }
+
+  Future<void> _retain(
+    File file,
+    String name,
+    String revision,
+    int size,
+  ) async {
+    if (size > EncryptedLocalPayload.maxBytes ||
+        await _freeBytes() < size + _cacheReserve) {
+      throw const ProviderSpaceException();
+    }
+    final payload = await _payload(revision, size);
+    final source = FileDocumentSource(file, name, size);
+    try {
+      await widget.catalog!.retainPayload(payload, source);
+    } finally {
+      await source.close();
+    }
+    if (mounted)
+      setState(() {
+        _retained[revision] = payload;
+        _status = 'Verschlüsselt für die Offline-Nutzung gespeichert.';
+      });
+  }
+
+  Future<void> _openRetained(String revision, String name, String? mime) =>
+      _run(() async {
+        final catalog = widget.catalog;
+        final payload = _retained[revision];
+        if (catalog == null || payload == null) return;
+        final type = mime ?? '';
+        final image =
+            type.startsWith('image/') ||
+            RegExp(
+              r'\.(jpg|jpeg|png|gif|webp)$',
+              caseSensitive: false,
+            ).hasMatch(name);
+        final text =
+            type.startsWith('text/') ||
+            RegExp(
+              r'\.(txt|md|csv|json)$',
+              caseSensitive: false,
+            ).hasMatch(name);
+        if ((!image && !text) || payload.size > 16 * 1024 * 1024) {
+          await _exportOfflinePayload(payload, name);
+          return;
+        }
+        final bytes = await catalog.previewPayload(payload);
+        try {
+          if (mounted && catalog.isOpen)
+            await _showPreviewBytes(
+              bytes,
+              name,
+              image: image,
+              export: () => _exportOfflinePayload(payload, name),
+            );
+        } finally {
+          bytes.fillRange(0, bytes.length, 0);
+        }
+      });
+
+  Future<void> _exportOfflinePayload(
+    EncryptedLocalPayload payload,
+    String name,
+  ) async {
+    final catalog = widget.catalog!;
+    TvlManifest.checkName(name);
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Offline-Datei exportieren'),
+        content: Text(name),
+        actions: [
+          TextButton(
+            onPressed: Navigator.of(dialog).pop,
+            child: const Text('Abbrechen'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Speichern'),
+          ),
+        ],
+      ),
+    );
+    if (approved != true || !mounted || !catalog.isOpen) return;
+    final target = Platform.isWindows
+        ? await getDirectoryPath(confirmButtonText: 'Zielordner auswählen')
+        : null;
+    if (!mounted || !catalog.isOpen || Platform.isWindows && target == null)
+      return;
+    if (await _freeBytes() < payload.size + _cacheReserve)
+      throw const ProviderSpaceException();
+    final stage = await TelegramRestoreExportStage.create(
+      await TelegramRestoreJobs.restoreScratchDirectory(),
+    );
+    try {
+      final file = File(
+        '${stage.directory.path}${Platform.pathSeparator}$name',
+      );
+      await catalog.exportPayload(payload, file);
+      if (!mounted || !catalog.isOpen) return;
+      if (Platform.isWindows) {
+        await exportVerifiedWindowsFile(
+          source: file,
+          destination: target!,
+          name: name,
+        );
+      } else if (!await const NativeDocumentSources().export([file.path])) {
+        return;
+      }
+      if (mounted) setState(() => _status = 'Offline-Datei exportiert.');
+    } finally {
+      await stage.discard();
+    }
+  }
+
   Future<void> _directFileAction(
     StorageDocument document, {
     required bool export,
+    bool retain = false,
   }) => _run(() async {
-    final direct = TelegramDirectFiles(
-      widget.storage,
-      availableBytes: _freeBytes,
-    );
+    final direct = TelegramDirectFiles(_storage, availableBytes: _freeBytes);
     final mime = document.mimeType ?? '';
     final video =
         document.mediaKind == StorageMediaKind.video ||
@@ -635,6 +825,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         if (!mounted) return;
         await _rememberDirectStatus(document, DirectFileStatus.plaintext);
         if (!mounted) return;
+        if (retain) {
+          await _retain(
+            file,
+            document.name,
+            _directKey(document),
+            document.size!,
+          );
+          return;
+        }
         if (export) {
           TvlManifest.checkName(document.name);
           if (Platform.isWindows) {
@@ -703,7 +902,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           return;
         }
         await _showFilePreview(file, document.name, image: image);
-      }, maximum: export || video && _mobile ? null : 16 * 1024 * 1024);
+      }, maximum: retain || export || video && _mobile ? null : 16 * 1024 * 1024);
     } on TvlException catch (error) {
       final status = _directProblem(error);
       if (status == null) rethrow;
@@ -726,7 +925,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     required bool image,
   }) async {
     final bytes = await file.readAsBytes();
-    if (!mounted) return;
+    try {
+      if (mounted) await _showPreviewBytes(bytes, name, image: image);
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  Future<void> _showPreviewBytes(
+    Uint8List bytes,
+    String name, {
+    required bool image,
+    Future<void> Function()? export,
+  }) async {
     final provider = image
         ? ResizeImage(
             MemoryImage(bytes),
@@ -737,27 +948,50 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           )
         : null;
     try {
-      await showDialog<void>(
+      final exporting = await showDialog<bool>(
         context: context,
-        builder: (dialog) => AlertDialog(
-          title: Text(name),
-          scrollable: true,
-          content: provider == null
-              ? SelectableText(utf8.decode(bytes, allowMalformed: true))
-              : Image(
-                  image: provider,
-                  errorBuilder: (_, _, _) => const Text(
-                    'Diese Vorschau konnte nicht geöffnet werden.',
+        builder: (dialog) => FutureBuilder<void>(
+          future: widget.catalog?.whenClosed,
+          builder: (_, _) {
+            if (widget.catalog?.isOpen == false) {
+              bytes.fillRange(0, bytes.length, 0);
+              return AlertDialog(
+                content: const Text('Der Tresor ist gesperrt.'),
+                actions: [
+                  TextButton(
+                    onPressed: Navigator.of(dialog).pop,
+                    child: const Text('Schließen'),
                   ),
+                ],
+              );
+            }
+            return AlertDialog(
+              title: Text(name),
+              scrollable: true,
+              content: provider == null
+                  ? SelectableText(utf8.decode(bytes, allowMalformed: true))
+                  : Image(
+                      image: provider,
+                      errorBuilder: (_, _, _) => const Text(
+                        'Diese Vorschau konnte nicht geöffnet werden.',
+                      ),
+                    ),
+              actions: [
+                if (export != null)
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialog, true),
+                    child: const Text('Exportieren'),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(dialog),
+                  child: const Text('Schließen'),
                 ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialog),
-              child: const Text('Schließen'),
-            ),
-          ],
+              ],
+            );
+          },
         ),
       );
+      if (exporting == true && mounted) await export?.call();
     } finally {
       await provider?.evict();
     }
@@ -767,7 +1001,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     StorageDocument document,
     DirectFileStatus status,
   ) async {
-    await widget.catalog?.putDirectFiles(widget.topic.ref, [
+    await widget.catalog?.putDirectFiles(_topicRef, [
       (document: document, status: status),
     ]);
     if (mounted) setState(() => _directStatus[document.ref] = status);
@@ -782,9 +1016,11 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _canRestore &&
         known != DirectFileStatus.locked &&
         known != DirectFileStatus.damaged;
-    final canOrganize =
-        online && !_busy && _canEditFolders && document.revision != null;
+    final canOrganize = !_busy && _canEditFolders && document.revision != null;
     final id = TelegramDirectFiles.id(document);
+    final offlineKey = _directKey(document);
+    final label = _fileLabel(id, document.revision, document.name);
+    final retained = _retained.containsKey(offlineKey);
     return ListTile(
       leading: Icon(switch (known) {
         DirectFileStatus.locked => Icons.lock_outline,
@@ -795,22 +1031,34 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           StorageMediaKind.document => Icons.insert_drive_file_outlined,
         },
       }),
-      title: Text(document.name),
+      title: Text(label),
       subtitle: Text(
         [
           if (document.size case final size?)
             '${MaterialLocalizations.of(context).formatDecimal(size)} Bytes',
           if (document.mimeType case final mime? when mime.isNotEmpty) mime,
+          if (retained)
+            'Offline gespeichert'
+          else if (!online)
+            'Inhalt offline nicht verfügbar',
           known.label,
         ].join(' · '),
       ),
       selected: _selectedDirect.contains(document.ref),
-      onTap: canUse ? () => _directFileAction(document, export: false) : null,
+      onTap: canUse
+          ? () => _directFileAction(document, export: false)
+          : retained && !_busy
+          ? () => _openRetained(offlineKey, document.name, document.mimeType)
+          : null,
       trailing: canUse || canOrganize
           ? PopupMenuButton<String>(
               tooltip: 'Dateiaktionen',
               onSelected: (action) {
                 switch (action) {
+                  case 'rename':
+                    _queueRename(id, document.revision!, document.name);
+                  case 'retain':
+                    _directFileAction(document, export: false, retain: true);
                   case 'export':
                     _directFileAction(document, export: true);
                   case 'encrypt':
@@ -833,7 +1081,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     value: 'export',
                     child: Text('Herunterladen und exportieren'),
                   ),
+                if (canUse &&
+                    widget.catalog != null &&
+                    document.size != null &&
+                    document.revision != null)
+                  const PopupMenuItem(
+                    value: 'retain',
+                    child: Text('Offline behalten'),
+                  ),
                 if (canOrganize) ...[
+                  const PopupMenuItem(
+                    value: 'rename',
+                    child: Text('Umbenennen'),
+                  ),
                   const PopupMenuItem(
                     value: 'move',
                     child: Text('Verschieben'),
@@ -877,10 +1137,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       return;
     final password = unlocked ?? await showLocalVaultPassword(context);
     if (password == null || !mounted) return;
-    final direct = TelegramDirectFiles(
-      widget.storage,
-      availableBytes: _freeBytes,
-    );
+    final direct = TelegramDirectFiles(_storage, availableBytes: _freeBytes);
     final completed = <(StorageDocument, StorageDocument)>[];
     _markUploadStarted();
     try {
@@ -961,7 +1218,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         confirmed: true,
       );
       await catalog.putDirectFiles(
-        widget.topic.ref,
+        _topicRef,
         [],
         removed: completed.map((pair) => pair.$1.ref.messageId).toList(),
       );
@@ -990,6 +1247,52 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     });
     await _page();
   }
+
+  Future<void> _queueUpload() => _run(() async {
+    final session = widget.folderSession;
+    if (session == null || !session.canQueue) return;
+    final free = await _freeBytes();
+    if (!mounted || free < _cacheReserve + 1024)
+      throw const ProviderSpaceException();
+    final List<DocumentSource> documents;
+    if (_mobile) {
+      documents = await const NativeDocumentSources().pick(multiple: false);
+    } else {
+      final selected = await openFile();
+      documents = selected == null
+          ? []
+          : [
+              FileDocumentSource(
+                File(selected.path),
+                selected.name,
+                await selected.length(),
+              ),
+            ];
+    }
+    try {
+      for (final source in documents) {
+        if (!mounted) return;
+        if (source.size + _cacheReserve > free)
+          throw const ProviderSpaceException();
+        final capacity = min(
+          TvlArchive.defaultFragmentBytes,
+          free - source.size - _cacheReserve,
+        );
+        if (capacity < 1024) throw const ProviderSpaceException();
+        await session.queueUpload(
+          topic: _topicId,
+          parent: _folderParent,
+          source: source,
+          fragmentBytes: capacity,
+        );
+        if (mounted)
+          setState(() => _status = 'Upload verschlüsselt vorgemerkt.');
+      }
+    } finally {
+      await _closeDocuments(documents);
+    }
+    if (documents.isNotEmpty) unawaited(widget.syncVault?.call());
+  });
 
   Future<void> _upload({
     String? resume,
@@ -1056,12 +1359,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     try {
       password = await showLocalVaultPassword(context);
       if (!mounted || password == null) return;
-      final service = TelegramUploadJobs(vault, widget.storage);
+      final service = TelegramUploadJobs(
+        vault,
+        _storage,
+        catalog: widget.catalog,
+      );
       final document = documents.singleOrNull;
       if (loadPending) {
         final jobs = await service.pending(
           password: password,
-          topic: widget.topic.ref,
+          topic: _topicRef,
         );
         if (!mounted) return;
         if (jobs.isNotEmpty) {
@@ -1123,7 +1430,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             if (confirmed != true || !mounted) return;
             final cancelled = await service.cancel(
               password: password,
-              topic: widget.topic.ref,
+              topic: _topicRef,
               fileId: choice.id,
             );
             if (mounted)
@@ -1140,7 +1447,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           final job = jobs.firstWhere((job) => job.id == choice.id);
           if (job.directSource case final ref?) {
             try {
-              final original = await widget.storage.inspectDocument(
+              final original = await _storage.inspectDocument(
                 ref,
                 includeNonstandardName: true,
               );
@@ -1169,7 +1476,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _markUploadStarted();
           result = await service.resume(
             password: password,
-            topic: widget.topic.ref,
+            topic: _topicRef,
             fileId: choice.id,
             placeFolder: placeFolder,
           );
@@ -1178,7 +1485,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           _markUploadStarted();
           final pending = await service.resumePending(
             password: password,
-            topic: widget.topic.ref,
+            topic: _topicRef,
             document: document,
             placeFolder: placeFolder,
           );
@@ -1194,7 +1501,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _markUploadStarted();
         result = await service.resume(
           password: password,
-          topic: widget.topic.ref,
+          topic: _topicRef,
           fileId: resume,
           document: document,
           placeFolder: placeFolder,
@@ -1223,7 +1530,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         result = await service.startDocument(
           password: password,
           document: document!,
-          topic: widget.topic.ref,
+          topic: _topicRef,
           effectiveFragmentBytes: capacity,
           onCreated: created,
           folder: folder,
@@ -1287,7 +1594,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
 
   TelegramRestoreJobs _restoreWorker(LocalVault vault) => TelegramRestoreJobs(
     vault,
-    widget.storage,
+    _storage,
     availableBytes: Platform.isWindows
         ? () async => windowsAvailableBytes(
             await TelegramRestoreJobs.restoreScratchDirectory(),
@@ -1296,15 +1603,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   );
 
   Future<void> _readCache() => _run(() async {
+    if (_topicId < 0) return;
     final catalog = widget.catalog;
     final StoragePage<CachedRemoteManifest, RemoteCatalogCursor> result;
     if (_cacheEnd) {
       result = const StoragePage([], null);
     } else if (catalog != null) {
-      result = await catalog.cachedManifests(
-        widget.topic.ref,
-        after: _cacheCursor,
-      );
+      result = await catalog.cachedManifests(_topicRef, after: _cacheCursor);
     } else {
       final vault = widget.vault;
       if (vault == null || !await vault.exists() || !mounted) return;
@@ -1312,7 +1617,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       if (!mounted || password == null) return;
       result = await _restoreWorker(vault).cachedPage(
         password: password,
-        topic: widget.topic.ref,
+        topic: _topicRef,
         after: _cacheCursor,
         isCancelled: () => !mounted,
       );
@@ -1320,9 +1625,23 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final direct = _directCacheEnd
         ? null
         : await widget.catalog?.cachedDirectFiles(
-            widget.topic.ref,
+            _topicRef,
             after: _directCacheCursor,
           );
+    if (catalog != null && widget.vault != null) {
+      final candidates = {
+        for (final item in result.items) item.fingerprint: item.metadata.size,
+        for (final item in direct?.items ?? const <CachedDirectFile>[])
+          if (item.document.size case final size?
+              when item.document.revision != null)
+            _directKey(item.document): size,
+      };
+      for (final candidate in candidates.entries) {
+        if (!mounted || !catalog.isOpen) return;
+        final payload = await _payload(candidate.key, candidate.value);
+        if (await payload.file.exists()) _retained[candidate.key] = payload;
+      }
+    }
     if (mounted)
       setState(() {
         for (final row in result.items) {
@@ -1354,7 +1673,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     try {
       final result = await _restoreWorker(vault).rebuildCatalog(
         password: password,
-        topic: widget.topic.ref,
+        topic: _topicRef,
         restart: restart,
         isCancelled: () => !mounted || _pauseRebuild,
       );
@@ -1421,23 +1740,54 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
   Widget _cachedEntry(CachedRemoteManifest row) {
     final checked = _rechecked[row.ref];
     final revision = checked?.revisions.singleOrNull;
-    final subtitle = !_online || checked == null
-        ? 'Gespeichert · Telegram-Stand ungeprüft'
+    final retained = _retained.containsKey(row.fingerprint);
+    final subtitle = retained
+        ? 'Offline gespeichert'
+        : !_online || checked == null
+        ? (_online
+              ? 'Gespeichert · Telegram-Stand ungeprüft'
+              : 'Inhalt offline nicht verfügbar')
         : revision == null
         ? 'Aktuelles Manifest konnte nicht verifiziert werden'
         : 'Manifest geprüft · Fragmente noch ungeprüft';
     return ListTile(
       leading: const Icon(Icons.history),
-      title: Text(row.metadata.name),
+      title: Text(_fileLabel(row.objectId, row.fingerprint, row.metadata.name)),
       subtitle: Text(subtitle),
       trailing: !_online
-          ? null
+          ? _canEditFolders && !_busy
+                ? PopupMenuButton<String>(
+                    tooltip: 'Dateiaktionen',
+                    onSelected: (action) {
+                      if (action == 'move') {
+                        _transferItems([row.objectId], copy: false);
+                      } else {
+                        _trashFiles([row.objectId]);
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'move', child: Text('Verschieben')),
+                      PopupMenuItem(
+                        value: 'trash',
+                        child: Text('In den Papierkorb'),
+                      ),
+                    ],
+                  )
+                : null
           : IconButton(
               onPressed: _busy ? null : () => _recheckCached(row),
               tooltip: 'Telegram-Stand prüfen',
               icon: const Icon(Icons.refresh),
             ),
-      onTap: !_online || _busy || revision == null
+      onTap: _busy
+          ? null
+          : !_online && retained
+          ? () => _openRetained(
+              row.fingerprint,
+              row.metadata.name,
+              row.metadata.mime,
+            )
+          : !_online || revision == null
           ? null
           : () => _restore(revision.document),
     );
@@ -1457,7 +1807,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final requestedAt = _changeSequence;
     final page = await _restoreWorker(vault).inspectPage(
       password: password,
-      topic: widget.topic.ref,
+      topic: _topicRef,
       cursor: refresh ? null : _manifestCursor,
       isCancelled: () => !mounted,
     );
@@ -1551,8 +1901,17 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
       return;
     }
     final previous = _verified;
+    final fingerprint = await RemoteManifestIndex.fingerprint(
+      await LocalVault.openSodium(),
+      verified.manifest,
+    );
+    if (!mounted) {
+      await _discard(verified);
+      return;
+    }
     setState(() {
       _verified = verified;
+      _verifiedFingerprint = fingerprint;
       _fileIssues.remove(document.ref);
       _contentVerified.add(document.ref);
       _status =
@@ -1573,7 +1932,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final selected = await showTelegramGroupDialog<String>(
       context,
       widget.workspace,
-      widget.topic.ref.scope,
+      _topicRef.scope,
       (dialog) => AlertDialog(
         title: Text(remove ? '„$name“ löschen' : 'Datei umbenennen'),
         content: remove
@@ -1754,10 +2113,12 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         scrollable: true,
         title: Text(
           _folderParent == null
-              ? widget.topic.name
-              : widget.folderSession?.folders
+              ? widget.folderSession?.view.topic(_topicId)?.name ??
+                    widget.topic.name
+              : widget.folderSession?.view
                         .folder(_topicId, _folderParent!)
                         ?.name ??
+                    widget.folderSession?.view.topic(_topicId)?.name ??
                     widget.topic.name,
         ),
         content: SizedBox(
@@ -1768,7 +2129,9 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               if (_busy) const LinearProgressIndicator(),
               if (widget.folderSession case final session?)
                 _folderNavigation(session),
-              if (widget.storage is StorageDirectFiles)
+              if (_online
+                  ? _storage is StorageDirectFiles
+                  : _cachedDirect.isNotEmpty)
                 FilterChip(
                   selected: _gallery,
                   avatar: const Icon(Icons.photo_library_outlined),
@@ -1813,6 +2176,22 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   ],
                 ),
               if (_verified case final verified?) ...[
+                if (_verifiedFingerprint case final fingerprint?
+                    when widget.catalog != null)
+                  TextButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _run(
+                            () => _retain(
+                              verified.files.single,
+                              verified.manifest.name,
+                              fingerprint,
+                              verified.manifest.size,
+                            ),
+                          ),
+                    icon: const Icon(Icons.offline_pin_outlined),
+                    label: const Text('Offline behalten'),
+                  ),
                 if (_mediaMime(verified.manifest.mime) ||
                     RegExp(
                       r'\.(?:jpg|jpeg|png|gif|webp|mp4|mov|m4v)$',
@@ -1892,16 +2271,24 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                       ? null
                       : () => showTopicBackups(
                           context,
-                          widget.storage,
+                          _storage,
                           widget.topic,
                           widget.vault!,
                           workspace: widget.workspace,
                           alreadyBound: widget.backupBound,
-                          bind: () => widget.bindBackup(widget.topic.ref),
+                          bind: () => widget.bindBackup(_topicRef),
                         ),
                   child: const Text('Ordner-Backups öffnen'),
                 ),
-              if (_canUpload)
+              if (widget.folderSession?.canQueue == true &&
+                  (Platform.isWindows || _mobile) &&
+                  !widget.topic.isClosed)
+                FilledButton.icon(
+                  onPressed: _busy ? null : _queueUpload,
+                  icon: const Icon(Icons.upload_outlined),
+                  label: Text(_online ? 'Datei hochladen' : 'Upload vormerken'),
+                ),
+              if (_canUpload && (widget.folderSession == null || _job != null))
                 FilledButton.icon(
                   onPressed: _busy ? null : () => _upload(resume: _job),
                   icon: const Icon(Icons.upload_outlined),
@@ -2036,7 +2423,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                       for (final revision in row.revisions)
                         ListTile(
                           leading: const Icon(Icons.lock_outline),
-                          title: Text(revision.manifest.name),
+                          title: Text(
+                            _fileLabel(
+                              row.objectId,
+                              revision.fingerprint,
+                              revision.manifest.name,
+                            ),
+                          ),
                           subtitle: Text(
                             _recheckAll ||
                                     _invalidated.contains(
@@ -2084,6 +2477,13 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                           _selecting = true;
                                           _selectedFiles.add(row.objectId);
                                         });
+                                      case 'rename'
+                                          when widget.folderSession != null:
+                                        _queueRename(
+                                          row.objectId,
+                                          revision.fingerprint,
+                                          revision.manifest.name,
+                                        );
                                       default:
                                         _changeManifest(
                                           revision,

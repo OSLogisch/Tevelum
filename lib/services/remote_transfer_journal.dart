@@ -23,7 +23,7 @@ final class RemoteTransferJournal {
   );
 
   final StorageTopicRef topic;
-  final TransferJournalStore _store;
+  final TransferJournalStore? _store;
   final TvlCodec _codec;
   final Sodium _sodium;
   final SecureKey _key;
@@ -58,7 +58,7 @@ final class RemoteTransferJournal {
   );
 
   Future<void> refresh({int? expect}) async {
-    final entries = await _store.read(
+    final entries = await _store!.read(
       _metadata,
       after: _cursor,
       namePrefix: _namePrefix,
@@ -216,17 +216,89 @@ final class RemoteTransferJournal {
     } finally {
       clear.fillRange(0, clear.length, 0);
     }
-    final confirmed = await _store.write(_metadata, name, bytes.takeBytes());
+    final confirmed = await _store!.write(_metadata, name, bytes.takeBytes());
     await refresh(expect: confirmed);
     return confirmed;
   }
 
   Future<List<Object?>> _open(TransferJournalEntry entry) async {
+    try {
+      final (target, body) = await _decode(entry, topic.scope, _codec, _key);
+      if (target != topic.topicId) throw _unavailable;
+      return body;
+    } on TvlException catch (error) {
+      if (error.code == TvlErrorCode.ioFailure) rethrow;
+      throw _unavailable;
+    } on FormatException {
+      throw _unavailable;
+    }
+  }
+
+  static Future<List<TransferJournalEntry>> validateCheckpoint(
+    StorageScope scope,
+    Iterable<int> knownTopics,
+    Iterable<TransferJournalEntry> entries,
+    TvlCodec codec,
+    Sodium sodium,
+    SecureKey key,
+  ) async {
+    final journals = <int, RemoteTransferJournal>{};
+    RemoteTransferJournal journal(int id) => journals.putIfAbsent(
+      id,
+      () => RemoteTransferJournal(
+        (scope: scope, topicId: id),
+        null,
+        codec,
+        sodium,
+        key,
+      ),
+    );
+    final prefixes = {for (final id in knownTopics) journal(id)._namePrefix};
+    final confirmed = <TransferJournalEntry>[];
+    var last = 0;
+    for (final entry in entries) {
+      final doc = entry.document;
+      if (doc.ref.topic != (scope: scope, topicId: forumRootTopicId) ||
+          doc.ref.messageId <= last ||
+          !namePattern.hasMatch(doc.name) ||
+          entry.bytes.length > maxBytes) {
+        throw const FormatException('Invalid journal checkpoint entry');
+      }
+      last = doc.ref.messageId;
+      final (int, List<Object?>) decoded;
+      try {
+        decoded = await _decode(entry, scope, codec, key);
+      } on TvlException catch (error) {
+        if (error.code == TvlErrorCode.ioFailure ||
+            prefixes.any(doc.name.startsWith))
+          rethrow;
+        continue;
+      } on FormatException {
+        if (prefixes.any(doc.name.startsWith)) rethrow;
+        continue;
+      }
+      final (target, body) = decoded;
+      final receiver = journal(target);
+      if (!doc.name.startsWith(receiver._namePrefix)) {
+        throw const FormatException('Invalid journal checkpoint target');
+      }
+      receiver._apply(last, body);
+      confirmed.add(entry);
+    }
+    return confirmed;
+  }
+
+  static Future<(int, List<Object?>)> _decode(
+    TransferJournalEntry entry,
+    StorageScope scope,
+    TvlCodec codec,
+    SecureKey key,
+  ) async {
     final clear = BytesBuilder();
     try {
-      await for (final chunk in _codec.decode(
+      await for (final chunk in codec.decode(
         Stream.value(entry.bytes),
-        masterKey: _key,
+        masterKey: key,
         expectedKind: TvlKind.backup,
         plaintextLimit: maxBytes,
         onAuthenticatedHeader: (header) {
@@ -250,22 +322,16 @@ final class RemoteTransferJournal {
               String action,
               List<Object?> payload,
             ]
-            when chat == topic.scope.chatId &&
-                target == topic.topicId &&
+            when chat == scope.chatId &&
+                target > 0 &&
+                target <= 0x7fffffff &&
                 _idPattern.stringMatch(id) == id) {
-          return [id, action, payload];
+          return (target, [id, action, payload]);
         }
         throw const FormatException('Invalid transfer journal payload');
       } finally {
         bytes.fillRange(0, bytes.length, 0);
       }
-    } on TvlException catch (error) {
-      if (error.code == TvlErrorCode.ioFailure) rethrow;
-      throw _unavailable;
-    } on FormatException {
-      // The keyed name prefix selects this vault and destination. A damaged
-      // entry in that range could be a dispatch claim, so stop reconciliation.
-      throw _unavailable;
     } finally {
       final partial = clear.takeBytes();
       partial.fillRange(0, partial.length, 0);
@@ -517,4 +583,57 @@ abstract interface class TransferJournalStore {
     required String namePrefix,
   });
   Future<int> write(StorageTopicRef topic, String name, Uint8List ciphertext);
+}
+
+/// The journal's ciphertext remains authenticated independently of the snapshot.
+final class TransferJournalCheckpoint {
+  TransferJournalCheckpoint(this.entries);
+
+  final List<TransferJournalEntry> entries;
+  int get cursor => entries.lastOrNull?.document.ref.messageId ?? 0;
+
+  List<Object?> encode() => [
+    for (final entry in entries)
+      [
+        entry.document.ref.messageId,
+        entry.document.name,
+        base64.encode(entry.bytes),
+      ],
+  ];
+
+  static TransferJournalCheckpoint parse(StorageScope scope, Object? data) {
+    if (data is! List)
+      throw const FormatException('Invalid transfer checkpoint');
+    final result = <TransferJournalEntry>[];
+    var last = 0;
+    for (final item in data) {
+      if (item case [int id, String name, String payload]
+          when id > last &&
+              RemoteTransferJournal.namePattern.hasMatch(name) &&
+              payload.length <=
+                  ((RemoteTransferJournal.maxBytes + 2) ~/ 3) * 4) {
+        final bytes = base64.decode(payload);
+        if (bytes.length > RemoteTransferJournal.maxBytes ||
+            bytes.length < 82) {
+          throw const FormatException('Invalid transfer checkpoint payload');
+        }
+        result.add((
+          document: StorageDocument(
+            ref: (
+              topic: (scope: scope, topicId: forumRootTopicId),
+              messageId: id,
+            ),
+            name: name,
+            size: bytes.length,
+            sentAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          ),
+          bytes: bytes,
+        ));
+        last = id;
+      } else {
+        throw const FormatException('Invalid transfer checkpoint record');
+      }
+    }
+    return TransferJournalCheckpoint(result);
+  }
 }

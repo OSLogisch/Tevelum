@@ -456,6 +456,8 @@ void main() {
     legacy.execute('DROP TABLE backup_state');
     legacy.execute('DROP TABLE vault_sync');
     legacy.execute('DROP TABLE forum_cache');
+    legacy.execute('DROP TABLE forum_pending');
+    legacy.execute('DROP TABLE forum_transfer_checkpoint');
     legacy.userVersion = 1;
     legacy.dispose();
     final reopened = open();
@@ -463,7 +465,7 @@ void main() {
     reopened.close();
 
     final inspection = sqlite3.open(path);
-    expect(inspection.userVersion, 3);
+    expect(inspection.userVersion, 4);
     inspection.userVersion = 999;
     inspection.dispose();
     expect(

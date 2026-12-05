@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/telegram/telegram_auth_controller.dart';
 import '../../services/forum_folder_session.dart';
@@ -13,7 +15,8 @@ import '../../services/local_vault.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_workspace.dart';
 import '../../services/telegram_restore_jobs.dart';
-import '../settings/offline_remote_catalog_dialog.dart';
+import '../../services/upload_coordinator.dart';
+import '../../services/provider_archive.dart';
 import '../settings/topic_files_dialog.dart';
 import 'forum_folder_controls.dart';
 import 'forum_transfer_dialog.dart';
@@ -45,12 +48,11 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   bool _refreshPending = false;
   Future<void>? _syncing;
   DateTime? _lastSync;
-  DateTime? _retryAfter;
   String? _progress;
   Timer? _periodic;
   DateTime? _snapshotAttempt;
-  bool _createUncertain = false;
   String? _error;
+  final _transferProblems = <String, String>{};
 
   @override
   void initState() {
@@ -66,7 +68,10 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       if (_online == state.onlineReady && !reset) return;
       setState(() {
         _online = state.onlineReady;
-        if (reset) _session = null;
+        if (reset) {
+          session.dispose();
+          _session = null;
+        }
       });
       if (_online) unawaited(sync(reconcile: false));
     });
@@ -81,6 +86,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   @override
   void dispose() {
     _periodic?.cancel();
+    _session?.dispose();
     unawaited(_auth.cancel());
     super.dispose();
   }
@@ -140,11 +146,13 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
 
   Future<void> _sync({required bool reconcile}) async {
     final workspace = widget.workspace;
+    ForumFolderSession? runningSession;
     try {
       final scope = await workspace.readGroup();
       if (!mounted) return;
       if (scope == null) {
         setState(() {
+          _session?.dispose();
           _session = null;
           _lastSync = null;
         });
@@ -158,18 +166,22 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       session.folders.updateTransport(storage);
       if (!identical(current, session)) await session.loadLocal();
       final previous = await widget.catalog.lastSync(scope);
-      if (!mounted || await workspace.readGroup() != scope || !mounted) return;
+      if (!mounted || await workspace.readGroup() != scope || !mounted) {
+        if (!identical(current, session)) session.dispose();
+        return;
+      }
       setState(() {
+        if (!identical(current, session)) current?.dispose();
         _session = session;
         _lastSync = previous;
-        _createUncertain = false;
         _progress = storage == null
             ? 'Telegram ist offline.'
             : 'Ordner werden abgeglichen …';
         _error = null;
       });
       if (storage == null) return;
-      if (_retryAfter?.isAfter(DateTime.now()) == true) {
+      runningSession = session;
+      if (session.rateLimited) {
         setState(() => _progress = 'Telegram begrenzt Anfragen vorübergehend.');
         return;
       }
@@ -182,6 +194,52 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       await session.refreshTopics(backup);
       final restored = await session.bootstrapSnapshot();
       await session.refreshMetadata(backup);
+      await session.drainTopics(cancelled: cancelled);
+      await session.drainPending(cancelled: cancelled);
+      final operations = ForumArchiveOperations(
+        session,
+        null,
+        shouldPause: cancelled,
+        availableBytes: Platform.isIOS || Platform.isAndroid
+            ? const NativeDocumentSources().availableCacheBytes
+            : Platform.isWindows
+            ? () async => windowsAvailableBytes(await session.vault.directory())
+            : null,
+      );
+      for (final intent
+          in session.folders.pendingTransfers
+              .where(session.folders.isQueuedTransfer)
+              .toList()) {
+        if (cancelled()) return;
+        try {
+          await operations.resume(
+            intent,
+            progress: (done, total) {
+              if (mounted)
+                setState(() => _progress = 'Transfer · ${done + 1} von $total');
+            },
+          );
+          _transferProblems.remove(intent.id);
+        } on TvlException catch (error) {
+          if (error.code != TvlErrorCode.conflict) rethrow;
+          _transferProblems[intent.id!] =
+              'Quelle oder Ziel hat sich geändert. Transfer prüfen.';
+        } on ProviderSpaceException {
+          _transferProblems[intent.id!] = 'Zu wenig Speicher für den Transfer.';
+        } on StorageTransportException catch (error) {
+          if (error.problem != StorageTransportProblem.outcomeUnknown &&
+              error.problem != StorageTransportProblem.forbidden)
+            rethrow;
+          _transferProblems[intent.id!] =
+              error.problem == StorageTransportProblem.forbidden
+              ? 'Telegram verweigert den Transfer wegen fehlender Rechte.'
+              : 'Telegram-Bestätigung ausstehend. Der Transfer wird geprüft.';
+        }
+      }
+      if (session.pendingUploads.isNotEmpty && !cancelled()) {
+        setState(() => _progress = 'Ausstehende Uploads werden abgeglichen …');
+        await session.drainUploads(cancelled: cancelled);
+      }
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;
       setState(() {});
@@ -227,8 +285,18 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           _progress = 'Metadaten abgeglichen';
         });
     } on StorageTransportException catch (error) {
-      final delay = error.retryAfter;
-      if (delay != null) _retryAfter = DateTime.now().add(delay);
+      final delay =
+          error.retryAfter ??
+          (error.problem == StorageTransportProblem.rateLimited
+              ? const Duration(seconds: 30)
+              : null);
+      if (delay != null && runningSession != null && widget.catalog.isOpen) {
+        try {
+          await runningSession.delaySync(delay);
+        } on Object {
+          // Keep the transport error visible even if local storage fails.
+        }
+      }
       if (mounted)
         setState(
           () => _progress = delay == null
@@ -241,8 +309,8 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   }
 
   Future<void> _edit(ForumFolderSession session, [StorageTopic? topic]) =>
-      _run(() async {
-        final folders = session.folders;
+      _queueEdit(() async {
+        final folders = session.view;
         final edit = await showForumFolderEdit(
           context,
           title: topic == null ? 'Neuer Hauptordner' : 'Hauptordner anpassen',
@@ -250,63 +318,34 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           style: topic == null
               ? (icon: 0, color: 0)
               : folders.style(topic.ref.topicId),
-          appearance: session.canWrite,
+          appearance: session.canQueue,
           rename:
+              !_online ||
               topic == null ||
               session.group?.canManageTopics == true ||
               topic.isOwned,
         );
-        if (edit == null || !mounted || !_online) return;
-        StorageTopic updated;
-        if (topic == null) {
-          try {
-            updated = await folders.create(edit.name);
-          } on StorageTransportException catch (error) {
-            if (error.problem == StorageTransportProblem.unavailable ||
-                error.problem == StorageTransportProblem.outcomeUnknown ||
-                error.problem == StorageTransportProblem.failed ||
-                error.problem == StorageTransportProblem.malformedResponse) {
-              _createUncertain = true;
-              throw const StorageTransportException(
-                StorageTransportProblem.outcomeUnknown,
-              );
-            }
-            rethrow;
-          }
-        } else {
-          if (topic.name != edit.name) await folders.rename(topic, edit.name);
-          updated = topic;
+        if (edit == null || !mounted || !identical(_session, session)) return;
+        if (topic?.name != edit.name) {
+          await session.queueTopic(id: topic?.ref.topicId, name: edit.name);
         }
-        await session.saveLocal();
-        final previous = folders.style(updated.ref.topicId);
-        if (session.canWrite &&
-            (previous.icon != edit.icon || previous.color != edit.color)) {
-          await session.publish(
-            ForumFolderRecord.appearance(
-              updated.ref.topicId,
-              edit.icon,
-              edit.color,
-            ),
-          );
+        final id =
+            topic?.ref.topicId ??
+            session.view.mainFolders
+                .singleWhere((entry) => entry.name == edit.name)
+                .ref
+                .topicId;
+        final previous = session.view.style(id);
+        if (previous.icon != edit.icon || previous.color != edit.color) {
+          await session.queue([
+            ForumFolderRecord.appearance(id, edit.icon, edit.color),
+          ]);
         }
       });
 
   Future<void> _open(ForumFolderSession session, StorageTopic topic) async {
     final workspace = widget.workspace;
-    if (!_online) {
-      await showOfflineRemoteCatalog(
-        context,
-        widget.vault,
-        topic.ref.scope,
-        workspace: workspace,
-        topicId: topic.ref.topicId,
-        syncVault: sync,
-        catalog: widget.catalog,
-        folders: session.folders,
-      );
-      return;
-    }
-    final storage = session.folders.storage;
+    final storage = topic.ref.topicId < 0 ? null : workspace.storage;
     await showTopicFiles(
       context,
       storage,
@@ -314,7 +353,9 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       widget.vault,
       workspace: workspace,
       canSend: session.group?.canSendDocuments == true,
-      connectivity: workspace.connectivityFor(storage),
+      connectivity: storage == null
+          ? workspace.auth.states.map((state) => state.onlineReady).distinct()
+          : workspace.connectivityFor(storage),
       backupBound: false,
       canBindBackup: false,
       bindBackup: workspace.bindBackupTopic,
@@ -322,10 +363,11 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       catalog: widget.catalog,
       syncVault: sync,
     );
+    if (mounted) setState(() {});
   }
 
   Future<void> _openTrash(ForumFolderSession session) async {
-    final folders = session.folders;
+    final folders = session.view;
     final names = <(int, String), String>{};
     final entries = folders.trash.toList()
       ..sort((a, b) => b.deletedAt!.compareTo(a.deletedAt!));
@@ -400,8 +442,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                           tooltip: 'Wiederherstellen',
                           icon: const Icon(Icons.restore),
                           onPressed:
-                              !_online ||
-                                  !session.canWrite ||
+                              !session.canQueue ||
                                   item.purgePhase != 0 ||
                                   (item.action !=
                                           ForumFolderAction.trashTopic &&
@@ -450,7 +491,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     );
     if (!mounted || selected == null || !identical(_session, session)) return;
     if (!selected.purge) {
-      await _run(() => session.restoreTrash(selected.item!));
+      await _queueEdit(() => session.restoreTrash(selected.item!, defer: true));
       return;
     }
     final confirmed = await showDialog<bool>(
@@ -505,16 +546,13 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       copy: copy,
     );
     if (!mounted || target == null || !identical(_session, session)) return;
-    await _operate(
-      session,
-      copy,
-      (jobs, progress) => jobs.transfer(
+    await _queueEdit(
+      () => session.queueTransfers(
         sourceTopic: topic.ref.topicId,
         kind: ForumTransferKind.topic,
         sources: const [null],
         target: target,
         copy: copy,
-        progress: progress,
       ),
     );
   }
@@ -552,6 +590,184 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     }
   });
 
+  Future<void> _queueEdit(Future<void> Function() edit) => _run(() async {
+    await edit();
+    if (_online) _refreshPending = true;
+  });
+
+  Future<void> _showPending(ForumFolderSession session) async {
+    final entries = session.pending;
+    final discard = await showDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Ausstehende Änderungen'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final upload in session.pendingUploads)
+              ListTile(
+                title: Text(upload.name),
+                subtitle: Text(switch (upload.status) {
+                  UploadResult.needsSource => 'Verschlüsselte Quelle fehlt',
+                  UploadResult.conflict =>
+                    'Ziel oder Transferstatus hat sich geändert',
+                  UploadResult.waitingRetry =>
+                    'Telegram verlangt eine Wartezeit',
+                  UploadResult.uncertain =>
+                    'Sendeausgang ungeklärt. Fragmente werden geprüft.',
+                  _ =>
+                    upload.cancel ? 'Abbruch vorgemerkt' : 'Upload vorgemerkt',
+                }),
+                trailing: Wrap(
+                  children: [
+                    if (upload.status == UploadResult.needsSource)
+                      IconButton(
+                        tooltip: 'Originalquelle erneut auswählen',
+                        icon: const Icon(Icons.file_open_outlined),
+                        onPressed: () =>
+                            Navigator.pop(dialog, 'source:${upload.id}'),
+                      )
+                    else if (upload.status != null || upload.cancel)
+                      IconButton(
+                        tooltip: 'Upload erneut prüfen',
+                        icon: const Icon(Icons.refresh),
+                        onPressed: () =>
+                            Navigator.pop(dialog, 'retry:${upload.id}'),
+                      ),
+                    IconButton(
+                      tooltip: 'Upload sicher abbrechen',
+                      icon: const Icon(Icons.cancel_outlined),
+                      onPressed: () =>
+                          Navigator.pop(dialog, 'upload:${upload.id}'),
+                    ),
+                  ],
+                ),
+              ),
+            for (final topic in session.pendingTopics)
+              ListTile(
+                title: Text(topic.name),
+                subtitle: Text(switch (topic.status) {
+                  ForumChangeStatus.queued =>
+                    'Hauptordner wartet auf Synchronisierung',
+                  ForumChangeStatus.awaitingConfirmation ||
+                  ForumChangeStatus.awaitingRename =>
+                    'Telegram-Bestätigung für Hauptordner ausstehend',
+                  ForumChangeStatus.conflict =>
+                    'Hauptordner wurde in Telegram geändert',
+                }),
+                trailing:
+                    topic.status == ForumChangeStatus.queued ||
+                        topic.status == ForumChangeStatus.conflict &&
+                            topic.confirmed == null
+                    ? IconButton(
+                        tooltip: 'Änderung und abhängige Änderungen verwerfen',
+                        icon: const Icon(Icons.cancel_outlined),
+                        onPressed: () =>
+                            Navigator.pop(dialog, 'topic:${topic.id}'),
+                      )
+                    : null,
+              ),
+            for (final entry in entries)
+              ListTile(
+                title: Text(
+                  entry.batch.changes
+                      .map((change) {
+                        final record = change.record;
+                        final target = session.view.topic(record.topic)?.name;
+                        return switch (record.action) {
+                              ForumFolderAction.folder => record.name!,
+                              ForumFolderAction.file => 'Datei verschieben',
+                              ForumFolderAction.fileName =>
+                                'Umbenennen · ${record.fileName.label}',
+                              ForumFolderAction.appearance =>
+                                'Ordnerdarstellung',
+                              ForumFolderAction.transfer =>
+                                record.transfer.copy
+                                    ? 'Kopieren'
+                                    : 'Verschieben',
+                              ForumFolderAction.layout => 'Tresoransicht',
+                              _ =>
+                                record.name == null
+                                    ? 'Wiederherstellen'
+                                    : 'Papierkorb',
+                            } +
+                            (target == null ? '' : ' · $target');
+                      })
+                      .join('\n'),
+                ),
+                subtitle: Text(switch (entry.status) {
+                  ForumChangeStatus.queued => 'Wartet auf Synchronisierung',
+                  ForumChangeStatus.awaitingConfirmation ||
+                  ForumChangeStatus.awaitingRename =>
+                    'Telegram-Bestätigung ausstehend. Kein erneuter Versand.',
+                  ForumChangeStatus.conflict =>
+                    'Ziel oder Papierkorbstand hat sich geändert. Telegram-Stand behalten oder Änderung nach dem Abgleich neu vornehmen.',
+                }),
+                trailing: entry.status == ForumChangeStatus.awaitingConfirmation
+                    ? null
+                    : IconButton(
+                        tooltip: 'Diese und nachfolgende Änderungen verwerfen',
+                        icon: const Icon(Icons.cancel_outlined),
+                        onPressed: () => Navigator.pop(dialog, entry.batch.id),
+                      ),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: Navigator.of(dialog).pop,
+            child: const Text('Schließen'),
+          ),
+          if (_online)
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, ''),
+              child: const Text('Abgleichen'),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || discard == null || !identical(session, _session)) return;
+    if (discard.isEmpty) {
+      await sync(reconcile: false);
+      return;
+    }
+    await _queueEdit(() async {
+      if (discard.startsWith('upload:')) {
+        await session.updatePendingUpload(discard.substring(7), cancel: true);
+      } else if (discard.startsWith('retry:')) {
+        await session.updatePendingUpload(discard.substring(6), cancel: false);
+      } else if (discard.startsWith('source:')) {
+        final List<DocumentSource> sources;
+        if (Platform.isIOS || Platform.isAndroid) {
+          sources = await const NativeDocumentSources().pick(multiple: false);
+        } else {
+          final selected = await openFile();
+          sources = selected == null
+              ? []
+              : [
+                  FileDocumentSource(
+                    File(selected.path),
+                    selected.name,
+                    await selected.length(),
+                  ),
+                ];
+        }
+        for (final source in sources) {
+          try {
+            await session.replaceUploadSource(discard.substring(7), source);
+          } finally {
+            await source.close();
+          }
+        }
+      } else if (discard.startsWith('topic:')) {
+        await session.cancelPendingTopic(int.parse(discard.substring(6)));
+      } else {
+        await session.cancelPending(discard);
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final session = _session;
@@ -567,7 +783,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     }
     final visible =
         session != null && widget.workspace.canReadGroup(session.folders.scope);
-    final folders = visible ? session.folders : null;
+    final folders = visible ? session.view : null;
     return Column(
       children: [
         ListTile(
@@ -579,16 +795,17 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           ),
           trailing: Wrap(
             children: [
-              if (visible && session.group?.canCreateTopics == true)
+              if (visible &&
+                  session.canQueue &&
+                  (!_online || session.group?.canCreateTopics == true))
                 IconButton(
                   tooltip: 'Neuer Hauptordner',
                   icon: const Icon(Icons.create_new_folder_outlined),
-                  onPressed:
-                      _busy || _syncing != null || !_online || _createUncertain
+                  onPressed: _busy || _syncing != null
                       ? null
                       : () => _edit(session),
                 ),
-              if (visible && session.canWrite)
+              if (visible && session.canQueue)
                 IconButton(
                   tooltip: folders!.compact
                       ? 'Ordneransicht vergrößern'
@@ -598,12 +815,12 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                         ? Icons.density_medium
                         : Icons.density_small,
                   ),
-                  onPressed: _busy || !_online
+                  onPressed: _busy || _syncing != null
                       ? null
-                      : () => _run(
-                          () => session.publish(
+                      : () => _queueEdit(
+                          () => session.queue([
                             ForumFolderRecord.layout(!folders.compact),
-                          ),
+                          ]),
                         ),
                 ),
               IconButton(
@@ -629,12 +846,22 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
             'Wähle in den Einstellungen eine Telegram-Speichergruppe.',
           ),
         if (visible) ...[
+          if (session.pending.isNotEmpty ||
+              session.pendingTopics.isNotEmpty ||
+              session.pendingUploads.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.pending_actions_outlined),
+              title: Text(
+                'Ausstehende Änderungen: ${session.pending.length + session.pendingTopics.length + session.pendingUploads.length}',
+              ),
+              onTap: () => _showPending(session),
+            ),
           ListTile(
             leading: const Icon(Icons.delete_outline),
             title: const Text('Papierkorb'),
             onTap: _busy || _syncing != null ? null : () => _openTrash(session),
           ),
-          for (final operation in folders!.pendingTransfers)
+          for (final operation in session.folders.pendingTransfers)
             ListTile(
               leading: const Icon(Icons.sync),
               title: Text(
@@ -642,7 +869,11 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                     ? 'Kopie fortsetzen'
                     : 'Verschieben fortsetzen',
               ),
-              subtitle: Text(folders.topic(operation.topic)?.name ?? 'Tresor'),
+              subtitle: Text(
+                _transferProblems[operation.id] ??
+                    folders!.topic(operation.topic)?.name ??
+                    'Tresor',
+              ),
               onTap: _busy || _syncing != null || !_online || !session.canWrite
                   ? null
                   : () => _operate(
@@ -652,7 +883,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                           jobs.resume(operation, progress: progress),
                     ),
             ),
-          if (folders.root case final root?)
+          if (folders!.root case final root?)
             if (!folders.isSystemTopic(root.ref.topicId))
               ListTile(
                 leading: const Icon(Icons.insert_drive_file_outlined),
@@ -674,8 +905,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                 enabled:
                     !_busy &&
                     _syncing == null &&
-                    _online &&
-                    (session.canWrite ||
+                    (session.canQueue ||
                         session.group?.canManageTopics == true ||
                         topic.isOwned),
                 onSelected: (action) {
@@ -684,7 +914,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                   } else if (action == 'copy' || action == 'move') {
                     _transferTopic(session, topic, action == 'copy');
                   } else {
-                    _run(
+                    _queueEdit(
                       () => session.trashItems([
                         ForumFolderRecord.trash(
                           ForumFolderAction.trashTopic,
@@ -693,23 +923,24 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
                           null,
                           null,
                         ),
-                      ]),
+                      ], defer: true),
                     );
                   }
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(value: 'edit', child: Text('Anpassen')),
-                  if (session.canWrite) ...[
+                  if (session.canQueue) ...[
                     const PopupMenuItem(value: 'copy', child: Text('Kopieren')),
                     const PopupMenuItem(
                       value: 'move',
                       child: Text('Verschieben'),
                     ),
+                  ],
+                  if (session.canQueue)
                     const PopupMenuItem(
                       value: 'trash',
                       child: Text('In den Papierkorb'),
                     ),
-                  ],
                 ],
               ),
             ),

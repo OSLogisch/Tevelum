@@ -7,11 +7,14 @@ import 'dart:typed_data';
 import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import '../adapters/platform/document_sources.dart';
 import '../adapters/sqlite/native_sqlite.dart';
 import '../adapters/sqlite/catalog_repository.dart';
+import 'encrypted_local_payload.dart';
 import 'forum_folders.dart';
 import '../adapters/sqlite/remote_catalog.dart';
 import 'local_vault.dart';
+import 'remote_transfer_journal.dart';
 import 'storage_transport.dart';
 import 'telegram_direct_files.dart';
 
@@ -28,6 +31,8 @@ enum _Action {
   moveTopics,
   sealFolder,
   openFolder,
+  sealChanges,
+  openChanges,
   newFolderId,
   deriveTransferId,
   removeMissingTopics,
@@ -38,6 +43,7 @@ enum _Action {
   trashFiles,
   cachedTopics,
   sealForumSnapshot,
+  checkpointTransfers,
   openForumSnapshot,
   readForumState,
   writeForumState,
@@ -59,6 +65,8 @@ final class LocalCatalog {
 
   final SendPort _port;
   bool _closed = false;
+  final _closedSignal = Completer<void>();
+  Future<void> get whenClosed => _closedSignal.future;
 
   static Future<LocalCatalog> unlock(LocalVault vault, String password) async {
     final root = await vault.directory();
@@ -220,8 +228,36 @@ final class LocalCatalog {
 
   Future<({String name, Uint8List bytes})> sealForumSnapshot(
     StorageScope scope,
-    String state,
-  ) => _request(_Action.sealForumSnapshot, {'scope': scope, 'state': state});
+    String state, {
+    Object? journal,
+  }) => _request(_Action.sealForumSnapshot, {
+    'scope': scope,
+    'state': state,
+    'journal': journal,
+  });
+
+  Future<TransferJournalCheckpoint> transferCheckpoint(
+    StorageScope scope,
+  ) async {
+    final raw = await _request<String?>(_Action.readForumState, {
+      'scope': scope,
+      'transfer': true,
+    });
+    return TransferJournalCheckpoint.parse(
+      scope,
+      raw == null ? [] : jsonDecode(raw),
+    );
+  }
+
+  Future<TransferJournalCheckpoint> checkpointTransfers(
+    StorageScope scope,
+    List<int> topics,
+    List<TransferJournalEntry> delta,
+  ) => _request(_Action.checkpointTransfers, {
+    'scope': scope,
+    'topics': topics,
+    'delta': delta,
+  });
 
   Future<String> openForumSnapshot(
     StorageScope scope,
@@ -231,7 +267,7 @@ final class LocalCatalog {
   }) async =>
       (await readForumSnapshot(scope, name, bytes, restore: restore)).state;
 
-  Future<({String state, int version})> readForumSnapshot(
+  Future<({String state, int version, int transferCursor})> readForumSnapshot(
     StorageScope scope,
     String name,
     Uint8List bytes, {
@@ -249,6 +285,91 @@ final class LocalCatalog {
   Future<void> writeForumState(StorageScope scope, String state) =>
       _request(_Action.writeForumState, {'scope': scope, 'state': state});
 
+  bool get isOpen => !_closed;
+
+  Future<String?> readForumPending(StorageScope scope) =>
+      _request(_Action.readForumState, {'scope': scope, 'pending': true});
+
+  Future<void> writeForumPending(StorageScope scope, String state) => _request(
+    _Action.writeForumState,
+    {'scope': scope, 'state': state, 'pending': true},
+  );
+
+  Future<({String name, Uint8List bytes})> sealForumChanges(
+    int chat,
+    ForumChangeBatch batch,
+  ) => _request(_Action.sealChanges, {'chat': chat, 'batch': batch});
+
+  Future<Object> openForumChanges(int chat, String name, Uint8List bytes) =>
+      _request(_Action.openChanges, {
+        'chat': chat,
+        'name': name,
+        'bytes': bytes,
+      });
+
+  Future<void> retainPayload(
+    EncryptedLocalPayload payload,
+    DocumentSource source,
+  ) => _withKey(
+    (codec, key) => payload.save(source, codec, key, isOpen: () => isOpen),
+  );
+
+  Future<Uint8List> previewPayload(EncryptedLocalPayload payload) async {
+    if (payload.size > 16 * 1024 * 1024) {
+      throw const TvlException(
+        TvlErrorCode.limitExceeded,
+        'Offline preview size',
+      );
+    }
+    return _withKey((codec, key) async {
+      final bytes = Uint8List(payload.size);
+      var offset = 0;
+      try {
+        await for (final chunk in payload.open(codec, key)) {
+          if (!isOpen) throw StateError('Catalog is closed');
+          bytes.setRange(offset, offset + chunk.length, chunk);
+          offset += chunk.length;
+        }
+        return bytes;
+      } catch (_) {
+        bytes.fillRange(0, offset, 0);
+        rethrow;
+      }
+    });
+  }
+
+  Future<void> exportPayload(EncryptedLocalPayload payload, File destination) =>
+      _withKey((codec, key) async {
+        final output = await destination.open(mode: FileMode.writeOnly);
+        try {
+          await for (final chunk in payload.open(codec, key)) {
+            if (!isOpen) throw StateError('Catalog is closed');
+            await output.writeFrom(chunk);
+          }
+          if (!isOpen) throw StateError('Catalog is closed');
+          await output.flush();
+        } finally {
+          await output.close();
+        }
+      });
+
+  Future<T> _withKey<T>(Future<T> Function(TvlCodec, SecureKey) use) async {
+    final sodium = await LocalVault.openSodium();
+    final bytes = (await syncKey()).materialize().asUint8List();
+    try {
+      if (!isOpen) throw StateError('Catalog is closed');
+      final key = sodium.secureCopy(bytes);
+      bytes.fillRange(0, bytes.length, 0);
+      try {
+        return await use(TvlCodec(sodium, LocalVault.sodiumLibrary()), key);
+      } finally {
+        key.dispose();
+      }
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
   /// Provides a one-use native-memory transfer to an authenticated sync worker.
   Future<TransferableTypedData> syncKey() =>
       _request(_Action.syncKey, const {});
@@ -262,6 +383,7 @@ final class LocalCatalog {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _closedSignal.complete();
     await _request<void>(_Action.close, const {});
   }
 
@@ -454,6 +576,20 @@ final class LocalCatalog {
                 codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
                 key: master,
               );
+            case _Action.sealChanges:
+              result = await (data['batch'] as ForumChangeBatch).seal(
+                data['chat'] as int,
+                codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                master,
+              );
+            case _Action.openChanges:
+              result = await ForumChangeBatch.open(
+                data['name'] as String,
+                data['bytes'] as Uint8List,
+                data['chat'] as int,
+                codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                master,
+              );
             case _Action.cachedManifests:
               if (!File(remotePath).existsSync()) {
                 result =
@@ -537,6 +673,37 @@ final class LocalCatalog {
                       after: data['after'] as int?,
                     )
                   : const StoragePage<int, int>([], null);
+            case _Action.checkpointTransfers:
+              final scope = data['scope'] as StorageScope;
+              final raw = active.readForumState(scope, transfer: true);
+              final existing = TransferJournalCheckpoint.parse(
+                scope,
+                raw == null ? [] : jsonDecode(raw),
+              );
+              final entries = <int, TransferJournalEntry>{
+                for (final entry in existing.entries)
+                  entry.document.ref.messageId: entry,
+              };
+              for (final entry in data['delta'] as List<TransferJournalEntry>) {
+                entries.putIfAbsent(entry.document.ref.messageId, () => entry);
+              }
+              final ids = entries.keys.toList()..sort();
+              final validated = TransferJournalCheckpoint(
+                await RemoteTransferJournal.validateCheckpoint(
+                  scope,
+                  data['topics'] as List<int>,
+                  ids.map((id) => entries[id]!),
+                  codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
+                  sodium,
+                  master,
+                ),
+              );
+              active.writeForumState(
+                scope,
+                jsonEncode(validated.encode()),
+                transfer: true,
+              );
+              result = validated;
             case _Action.sealForumSnapshot:
               final scope = data['scope'] as StorageScope;
               final state = data['state'] as String;
@@ -557,7 +724,12 @@ final class LocalCatalog {
                 }
               }
               result = await ForumFolderRecord.sealSnapshot(
-                jsonEncode([2, state, entries]),
+                jsonEncode([
+                  if (data['journal'] != null) 3 else 2,
+                  state,
+                  entries,
+                  if (data['journal'] case final journal?) journal,
+                ]),
                 chat: scope.chatId,
                 codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
                 sodium: sodium,
@@ -573,16 +745,50 @@ final class LocalCatalog {
                 key: master,
               );
               final parsed = jsonDecode(payload);
-              final (state, entries, legacy) = switch (parsed) {
-                [String state, List<Object?> entries] => (state, entries, true),
-                [2, String state, List<Object?> entries] => (
+              final (version, state, entries, journal) = switch (parsed) {
+                [String state, List<Object?> entries] => (
+                  1,
                   state,
                   entries,
-                  false,
+                  null,
+                ),
+                [2, String state, List<Object?> entries] => (
+                  2,
+                  state,
+                  entries,
+                  null,
+                ),
+                [3, String state, List<Object?> entries, final journal] => (
+                  3,
+                  state,
+                  entries,
+                  journal,
                 ),
                 _ => throw const FormatException('Invalid catalog snapshot'),
               };
+              final legacy = version == 1;
               final forum = ForumFolders(null, scope)..loadState(state);
+              TransferJournalCheckpoint? checkpoint;
+              if (version == 3) {
+                final candidate = TransferJournalCheckpoint.parse(
+                  scope,
+                  journal,
+                );
+                final verified = await RemoteTransferJournal.validateCheckpoint(
+                  scope,
+                  forum.topicIds,
+                  candidate.entries,
+                  codec,
+                  sodium,
+                  master,
+                );
+                if (verified.length != candidate.entries.length) {
+                  throw const FormatException(
+                    'Unverified snapshot transfer entry',
+                  );
+                }
+                checkpoint = candidate;
+              }
               final topics =
                   <
                     int,
@@ -660,13 +866,44 @@ final class LocalCatalog {
                   selected.close();
                 }
               }
-              result = (state: state, version: legacy ? 1 : 2);
+              if (data['restore'] == true && checkpoint != null) {
+                final raw = active.readForumState(scope, transfer: true);
+                final local = TransferJournalCheckpoint.parse(
+                  scope,
+                  raw == null ? [] : jsonDecode(raw),
+                );
+                final known = <int, TransferJournalEntry>{
+                  for (final entry in checkpoint.entries)
+                    entry.document.ref.messageId: entry,
+                  for (final entry in local.entries)
+                    entry.document.ref.messageId: entry,
+                };
+                final ordered = known.keys.toList()..sort();
+                final combined = TransferJournalCheckpoint(
+                  ordered.map((id) => known[id]!).toList(),
+                );
+                active.writeForumState(
+                  scope,
+                  jsonEncode(combined.encode()),
+                  transfer: true,
+                );
+              }
+              result = (
+                state: state,
+                version: version,
+                transferCursor: checkpoint?.cursor ?? 0,
+              );
             case _Action.readForumState:
-              result = active.readForumState(data['scope'] as StorageScope);
+              result = active.readForumState(
+                data['scope'] as StorageScope,
+                pending: data['pending'] == true,
+                transfer: data['transfer'] == true,
+              );
             case _Action.writeForumState:
               active.writeForumState(
                 data['scope'] as StorageScope,
                 data['state'] as String,
+                pending: data['pending'] == true,
               );
               result = null;
             case _Action.syncKey:

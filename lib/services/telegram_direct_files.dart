@@ -155,23 +155,24 @@ final class TelegramDirectFiles {
       'direct-telegram',
       '${topic.scope.chatId}/${topic.topicId}/${original.ref.messageId}/${original.revision}',
     );
-    final result = await TelegramUploadJobs(vault, storage).copyArchive(
-      password: password,
-      topic: topic,
-      fileId: id,
-      sourceRef: original.ref,
-      fragmentBytes: fragmentBytes,
-      create: true,
-      direct: true,
-      sourceRevision: original.revision,
-      source: ArchiveUploadSource(
-        file,
-        original.name,
-        original.size!,
-        mime: original.mimeType,
-        created: original.sentAt,
-      ),
-    );
+    final result = await TelegramUploadJobs(vault, storage, catalog: catalog)
+        .copyArchive(
+          password: password,
+          topic: topic,
+          fileId: id,
+          sourceRef: original.ref,
+          fragmentBytes: fragmentBytes,
+          create: true,
+          direct: true,
+          sourceRevision: original.revision,
+          source: ArchiveUploadSource(
+            file,
+            original.name,
+            original.size!,
+            mime: original.mimeType,
+            created: original.sentAt,
+          ),
+        );
     if (result.status != UploadResult.done) return null;
     final archive = await _verify(vault, password, topic, id);
     final content = await _hash(file.path);

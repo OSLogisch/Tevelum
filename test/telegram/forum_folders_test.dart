@@ -21,6 +21,174 @@ StorageTopic topic(int id, {String name = 'Fotos'}) => StorageTopic(
 );
 
 void main() {
+  test('confirmed batches merge fields and reject cycles atomically', () async {
+    final folders = ForumFolders(_Forum(), scope);
+    await folders.refresh();
+    const parent = '1a111111111111111111111111111111';
+    const child = '2a222222222222222222222222222222';
+    const missing = '3a333333333333333333333333333333';
+    const rootFolder = ForumFolderRecord.folder(7, parent, null, 'A', 0, 0);
+    const leafFolder = ForumFolderRecord.folder(7, child, null, 'B', 0, 0);
+    folders.apply(1, rootFolder);
+    folders.apply(2, leafFolder);
+
+    ForumChangeBatch batch(
+      int id,
+      List<ForumChange> changes, {
+      String? after,
+    }) => ForumChangeBatch(
+      '46434232${id.toRadixString(16).padLeft(24, '0')}',
+      after,
+      changes,
+    );
+    final rename = batch(1, [
+      (
+        before: leafFolder,
+        record: const ForumFolderRecord.folder(7, child, null, 'Neu', 0, 0),
+      ),
+    ]);
+    final move = batch(2, [
+      (
+        before: leafFolder,
+        record: const ForumFolderRecord.folder(7, child, parent, 'B', 2, 0),
+      ),
+    ]);
+    expect(folders.applyBatch(3, rename), isTrue);
+    expect(folders.applyBatch(4, move), isTrue);
+    expect(folders.folder(7, child)?.name, 'Neu');
+    expect(folders.folder(7, child)?.parent, parent);
+    expect(folders.folder(7, child)?.icon, 2);
+
+    final laterRename = batch(3, [
+      (
+        before: leafFolder,
+        record: const ForumFolderRecord.folder(7, child, null, 'Später', 0, 0),
+      ),
+    ]);
+    expect(folders.applyBatch(5, laterRename), isTrue);
+    expect(folders.applyBatch(6, rename), isTrue);
+    expect(folders.folder(7, child)?.name, 'Später');
+    expect(folders.folder(7, child)?.parent, parent);
+
+    final cycle = batch(4, [
+      (before: null, record: const ForumFolderRecord.layout(true)),
+      (
+        before: rootFolder,
+        record: const ForumFolderRecord.folder(7, parent, child, 'A', 0, 0),
+      ),
+    ]);
+    expect(folders.applyBatch(7, cycle), isFalse);
+    expect(folders.compact, isFalse);
+    expect(folders.folder(7, parent)?.parent, isNull);
+    expect(
+      folders.applyBatch(
+        8,
+        batch(5, [
+          (before: null, record: const ForumFolderRecord.layout(true)),
+        ], after: cycle.id),
+      ),
+      isFalse,
+    );
+    expect(
+      folders.applyBatch(
+        9,
+        batch(6, [
+          (
+            before: leafFolder,
+            record: const ForumFolderRecord.folder(
+              7,
+              child,
+              missing,
+              'B',
+              0,
+              0,
+            ),
+          ),
+        ]),
+      ),
+      isFalse,
+    );
+
+    folders.apply(
+      10,
+      ForumFolderRecord.trash(
+        ForumFolderAction.trashFolder,
+        7,
+        child,
+        parent,
+        null,
+        purgePhase: 2,
+      ),
+    );
+    expect(
+      folders.applyBatch(
+        11,
+        batch(7, [
+          (
+            before: leafFolder,
+            record: const ForumFolderRecord.folder(7, child, null, 'Alt', 0, 0),
+          ),
+        ]),
+      ),
+      isFalse,
+    );
+    expect(folders.folder(7, child), isNull);
+    expect(folders.isPurgedFolder(7, child), isTrue);
+  });
+
+  test(
+    'file rename follows its authenticated revision and is dropped by a tombstone',
+    () async {
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      const id = 'abababababababababababababababab';
+      final record = ForumFolderRecord.fileName(
+        7,
+        id,
+        'Alias.txt',
+        'authenticated-revision',
+      );
+      expect(
+        folders.applyBatch(
+          1,
+          ForumChangeBatch('46434232${'1' * 24}', null, [
+            (before: null, record: record),
+          ]),
+        ),
+        isTrue,
+      );
+      expect(
+        folders.fileLabel(7, id, 'authenticated-revision', 'Original.txt'),
+        'Alias.txt',
+      );
+      expect(folders.fileLabel(7, id, 'external-edit', 'New.txt'), 'New.txt');
+      folders.apply(
+        2,
+        ForumFolderRecord.trash(
+          ForumFolderAction.trashFile,
+          7,
+          id,
+          null,
+          null,
+          purgePhase: 2,
+        ),
+      );
+      expect(
+        folders.fileLabel(7, id, 'authenticated-revision', 'Original.txt'),
+        'Original.txt',
+      );
+      expect(
+        folders.applyBatch(
+          3,
+          ForumChangeBatch('46434232${'2' * 24}', null, [
+            (before: null, record: record),
+          ]),
+        ),
+        isFalse,
+      );
+    },
+  );
+
   test('keeps the last complete topic list when pagination fails', () async {
     final storage = _Forum();
     final folders = ForumFolders(storage, scope);

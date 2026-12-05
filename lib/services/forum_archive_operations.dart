@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:tvl_core/tvl_core.dart';
@@ -13,11 +14,30 @@ import 'telegram_upload_jobs.dart';
 import 'upload_coordinator.dart';
 
 final class ForumArchiveOperations {
-  ForumArchiveOperations(this.session, this.password, {this.availableBytes});
+  ForumArchiveOperations(
+    this.session,
+    this.password, {
+    this.availableBytes,
+    this.shouldPause,
+    this.temporaryDirectory,
+  });
 
   final ForumFolderSession session;
-  final String password;
+  final String? password;
+  final bool Function()? shouldPause;
+
+  bool _paused() => !session.catalog.isOpen || shouldPause?.call() == true;
+
+  void _checkOpen() {
+    if (_paused()) {
+      throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      );
+    }
+  }
+
   final Future<int> Function()? availableBytes;
+  final Future<Directory> Function()? temporaryDirectory;
 
   ForumFolders get _folders => session.folders;
   StorageTransport get _storage => _folders.storage;
@@ -26,6 +46,9 @@ final class ForumArchiveOperations {
     session.vault,
     _storage,
     availableBytes: availableBytes,
+    temporaryDirectory: temporaryDirectory,
+    unlockedCatalog: session.catalog,
+    shouldPause: _paused,
   );
 
   static bool _busy = false;
@@ -411,9 +434,14 @@ final class ForumArchiveOperations {
       operation.id!,
       'direct/${ref.messageId}',
     );
-    final destination = await TelegramUploadJobs(session.vault, storage)
-        .copyDirect(
+    final destination =
+        await TelegramUploadJobs(
+          session.vault,
+          storage,
+          catalog: session.catalog,
+        ).copyDirect(
           password: password,
+          shouldPause: _paused,
           topic: target,
           id: id,
           sourceRef: ref,
@@ -429,6 +457,7 @@ final class ForumArchiveOperations {
       (document: destination, status: DirectFileStatus.unknown),
     ]);
     if (!copy && source != null) {
+      _checkOpen();
       await (storage as StorageDirectFiles).deleteDirectFiles([
         source,
       ], confirmed: true);
@@ -552,9 +581,14 @@ final class ForumArchiveOperations {
           ? TvlArchive.defaultFragmentBytes
           : min(TvlArchive.defaultFragmentBytes, free - 16 * 1024 * 1024);
       if (capacity < 1024) throw archiveChanged;
-      final upload = await TelegramUploadJobs(session.vault, _storage)
-          .copyArchive(
+      final upload =
+          await TelegramUploadJobs(
+            session.vault,
+            _storage,
+            catalog: session.catalog,
+          ).copyArchive(
             password: password,
+            shouldPause: _paused,
             topic: target,
             fileId: id,
             source: ArchiveUploadSource(
@@ -635,14 +669,20 @@ final class ForumArchiveOperations {
         id,
         'move/${manifest.ref.topic.topicId}/${manifest.ref.messageId}/${target.topicId}',
       );
-      final move = await TelegramUploadJobs(session.vault, storage).moveArchive(
-        password: password,
-        topic: target,
-        id: moveId,
-        folder: parent,
-        source: [...source.fragments, source.manifest],
-        destination: destinationHistory,
-      );
+      final move =
+          await TelegramUploadJobs(
+            session.vault,
+            storage,
+            catalog: session.catalog,
+          ).moveArchive(
+            password: password,
+            shouldPause: _paused,
+            topic: target,
+            id: moveId,
+            folder: parent,
+            source: [...source.fragments, source.manifest],
+            destination: destinationHistory,
+          );
       if (move.status != UploadResult.done) {
         throw StorageTransportException(
           move.status == UploadResult.waitingRetry
@@ -682,7 +722,8 @@ final class ForumArchiveOperations {
     _retryUntil.remove(scope);
     _busy = true;
     try {
-      await session.vault.verifyPassword(password);
+      _checkOpen();
+      if (password case final value?) await session.vault.verifyPassword(value);
       await action();
     } on StorageTransportException catch (error) {
       if (error.problem == StorageTransportProblem.rateLimited) {
@@ -772,6 +813,7 @@ final class ForumArchiveOperations {
           direct.any((doc) => doc.revision == null))
         throw archiveChanged;
       await startPurge();
+      _checkOpen();
       await (storage as StorageDirectFiles).deleteDirectFiles(
         direct,
         confirmed: true,
@@ -848,8 +890,10 @@ final class ForumArchiveOperations {
         (await topicHistory(storage, topic.ref)).isNotEmpty)
       throw archiveChanged;
     final history = storage as StorageTopicHistory;
+    _checkOpen();
     if (!topic.isClosed) await storage.setTopicClosed(topic.ref, true);
     try {
+      _checkOpen();
       await history.deleteEmptyTopic(topic.ref);
     } on StorageTransportException catch (error) {
       if (!topic.isClosed &&
@@ -893,6 +937,7 @@ final class ForumArchiveOperations {
             before.revision != expected.revision) {
           throw archiveChanged;
         }
+        _checkOpen();
         await _storage.deleteDocument(before.ref, confirmed: true);
         await _storage.inspectDocument(
           before.ref,

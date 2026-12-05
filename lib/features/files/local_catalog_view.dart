@@ -113,6 +113,23 @@ class LocalCatalogViewState extends State<LocalCatalogView> {
     });
   }
 
+  Future<void> _lock() async {
+    final catalog = _catalog;
+    if (catalog == null) return;
+    _searchDebounce?.cancel();
+    _search.clear();
+    _searchFocus.unfocus();
+    setState(() {
+      _catalog = null;
+      _folders.clear();
+      _rows.clear();
+      _loadedScope = null;
+      _problem = null;
+      _pageVersion++;
+    });
+    await _closeCatalog(catalog);
+  }
+
   Future<void> startSync() => _catalog == null ? _unlock() : sync();
 
   Future<void> sync() async => _forumBrowser.currentState?.sync();
@@ -429,10 +446,7 @@ class LocalCatalogViewState extends State<LocalCatalogView> {
         if (_busy) const LinearProgressIndicator(),
         if (catalog == null) _vaultLockTile(context, ios),
         if (catalog != null && !ios)
-          TextButton(
-            onPressed: _busy ? null : _changePassword,
-            child: const Text('Tresorpasswort ändern'),
-          ),
+          Align(alignment: Alignment.centerRight, child: _vaultMenu()),
         if (ios && catalog == null) const SizedBox(height: 16),
         _fileActions(ios, parent),
         if (catalog != null) ...[
@@ -702,9 +716,14 @@ class LocalCatalogViewState extends State<LocalCatalogView> {
   PopupMenuButton<String> _vaultMenu() => PopupMenuButton<String>(
     tooltip: 'Tresoroptionen',
     enabled: !_busy,
-    onSelected: (_) => _changePassword(),
-    itemBuilder: (_) => const [
-      PopupMenuItem(value: 'password', child: Text('Tresorpasswort ändern')),
+    onSelected: (action) => action == 'lock' ? _lock() : _changePassword(),
+    itemBuilder: (_) => [
+      if (_catalog != null)
+        const PopupMenuItem(value: 'lock', child: Text('Tresor sperren')),
+      const PopupMenuItem(
+        value: 'password',
+        child: Text('Tresorpasswort ändern'),
+      ),
     ],
   );
 

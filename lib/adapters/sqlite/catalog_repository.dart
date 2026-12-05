@@ -70,7 +70,7 @@ final class CatalogRepository {
     this.workspace,
   );
 
-  static const _schemaVersion = 3;
+  static const _schemaVersion = 4;
   // The AEAD row layout stays at v1 across additive SQLite migrations.
   static const _rowSchemaVersion = 1;
   static const _keyCheckText = 'TVL1 catalog workspace';
@@ -130,40 +130,47 @@ final class CatalogRepository {
 
   static const _maxForumBytes = TvlHeader.maxMetadataBytes;
 
-  String? readForumState(StorageScope scope) {
+  String? readForumState(
+    StorageScope scope, {
+    bool pending = false,
+    bool transfer = false,
+  }) {
+    final table = transfer
+        ? 'forum_transfer_checkpoint'
+        : pending
+        ? 'forum_pending'
+        : 'forum_cache';
     final id = '${scope.accountId}:${scope.chatId}';
     final rows = _db.select(
-      'SELECT payload FROM forum_cache WHERE workspace = ? AND scope = ?',
+      'SELECT payload FROM $table WHERE workspace = ? AND scope = ?',
       [workspace, id],
     );
     if (rows.isEmpty) return null;
     final value = rows.single['payload'];
     if (value is! Uint8List) throw const CatalogException(CatalogError.corrupt);
-    return _decrypt(
-      'forum_cache',
-      'payload',
-      id,
-      value,
-      maxBytes: _maxForumBytes + 40,
-    );
+    return _decrypt(table, 'payload', id, value, maxBytes: _maxForumBytes + 40);
   }
 
-  void writeForumState(StorageScope scope, String state) {
+  void writeForumState(
+    StorageScope scope,
+    String state, {
+    bool pending = false,
+    bool transfer = false,
+  }) {
+    final table = transfer
+        ? 'forum_transfer_checkpoint'
+        : pending
+        ? 'forum_pending'
+        : 'forum_cache';
     final id = '${scope.accountId}:${scope.chatId}';
     _write(
       () => _db.execute(
-        'INSERT INTO forum_cache VALUES (?, ?, ?) '
+        'INSERT INTO $table VALUES (?, ?, ?) '
         'ON CONFLICT(workspace, scope) DO UPDATE SET payload = excluded.payload',
         [
           workspace,
           id,
-          _encrypt(
-            'forum_cache',
-            'payload',
-            id,
-            state,
-            maxBytes: _maxForumBytes,
-          ),
+          _encrypt(table, 'payload', id, state, maxBytes: _maxForumBytes),
         ],
       ),
     );
@@ -1111,8 +1118,14 @@ final class CatalogRepository {
     _transaction(db, () {
       final version = db.userVersion;
       if (version == _schemaVersion) return;
+      if (version == 3) {
+        db.execute(_pendingSchema);
+        db.userVersion = _schemaVersion;
+        return;
+      }
       if (version == 2) {
         db.execute(_syncSchema);
+        db.execute(_pendingSchema);
         db.userVersion = _schemaVersion;
         return;
       }
@@ -1120,6 +1133,7 @@ final class CatalogRepository {
         _backupBeforeMigration(path);
         db.execute(_backupSchema);
         db.execute(_syncSchema);
+        db.execute(_pendingSchema);
         db.userVersion = _schemaVersion;
         return;
       }
@@ -1134,12 +1148,28 @@ final class CatalogRepository {
       db.execute(_schema);
       db.execute(_backupSchema);
       db.execute(_syncSchema);
+      db.execute(_pendingSchema);
       db.userVersion = _schemaVersion;
     });
     db.execute('PRAGMA journal_mode = WAL');
     db.execute('PRAGMA synchronous = FULL');
     db.execute('PRAGMA wal_autocheckpoint = 256');
   }
+
+  static const _pendingSchema = '''
+    CREATE TABLE forum_pending (
+      workspace TEXT NOT NULL REFERENCES workspaces(id),
+      scope TEXT NOT NULL,
+      payload BLOB NOT NULL,
+      PRIMARY KEY (workspace, scope)
+    ) WITHOUT ROWID;
+    CREATE TABLE forum_transfer_checkpoint (
+      workspace TEXT NOT NULL REFERENCES workspaces(id),
+      scope TEXT NOT NULL,
+      payload BLOB NOT NULL,
+      PRIMARY KEY (workspace, scope)
+    ) WITHOUT ROWID;
+  ''';
 
   static const _syncSchema = '''
     CREATE TABLE forum_cache (

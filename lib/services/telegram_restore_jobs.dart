@@ -66,6 +66,7 @@ typedef _WorkerInput = ({
   Uint8List wrapper,
   String? password,
   TransferableTypedData? syncKey,
+  bool syncCatalog,
   StorageDocumentRef? manifest,
   bool deepScan,
   _ManifestMutation? mutation,
@@ -108,11 +109,17 @@ final class TelegramRestoreJobs {
     this._storage, {
     Future<Directory> Function()? temporaryDirectory,
     Future<int> Function()? availableBytes,
-  }) : _temporaryDirectory = temporaryDirectory ?? restoreScratchDirectory,
+    LocalCatalog? unlockedCatalog,
+    bool Function()? shouldPause,
+  }) : _catalog = unlockedCatalog,
+       _shouldPause = shouldPause,
+       _temporaryDirectory = temporaryDirectory ?? restoreScratchDirectory,
        _availableBytes = availableBytes;
 
   final LocalVault _vault;
   final StorageTransport _storage;
+  final LocalCatalog? _catalog;
+  final bool Function()? _shouldPause;
   final Future<Directory> Function() _temporaryDirectory;
 
   static Future<Directory> restoreScratchDirectory() =>
@@ -129,7 +136,7 @@ final class TelegramRestoreJobs {
   ///
   /// After success, the caller owns the returned private staging directory.
   Future<VerifiedTelegramRestore> restore({
-    required String password,
+    required String? password,
     required StorageDocumentRef manifestRef,
     bool deepScan = false,
     bool forExport = true,
@@ -255,7 +262,7 @@ final class TelegramRestoreJobs {
   }
 
   Future<TelegramArchiveEvidence> archiveEvidence({
-    required String password,
+    required String? password,
     required StorageDocument manifest,
     required List<StorageDocument> history,
     bool allowMissing = false,
@@ -290,6 +297,11 @@ final class TelegramRestoreJobs {
     if (syncing ? _syncRunning : _running) {
       throw const TvlException(TvlErrorCode.conflict, 'Restore active');
     }
+    final callerCancelled = isCancelled;
+    isCancelled = () =>
+        callerCancelled?.call() == true ||
+        _shouldPause?.call() == true ||
+        _catalog?.isOpen == false;
     _checkCancellation(isCancelled);
     if (syncing) {
       _syncRunning = true;
@@ -306,10 +318,15 @@ final class TelegramRestoreJobs {
     bool cancelled() => !mutationDispatched && isCancelled?.call() == true;
     Isolate? worker;
     TelegramRestoreExportStage? exportStage;
+    TransferableTypedData? accessKey;
     try {
       final root = await _vault.directory();
       final cache = readCache || syncing ? root : await _temporaryDirectory();
-      final wrapper = syncing ? Uint8List(0) : await _vault.readWrapper();
+      accessKey =
+          syncKey ?? (password == null ? await _catalog!.syncKey() : null);
+      final wrapper = accessKey != null
+          ? Uint8List(0)
+          : await _vault.readWrapper();
       _checkCancellation(isCancelled);
       if (manifestRef != null) {
         exportStage = await TelegramRestoreExportStage.create(cache);
@@ -322,7 +339,8 @@ final class TelegramRestoreJobs {
         exportPath: exportStage?.directory.path,
         wrapper: wrapper,
         password: password,
-        syncKey: syncKey,
+        syncKey: accessKey,
+        syncCatalog: syncing,
         manifest: manifestRef,
         deepScan: deepScan,
         mutation: mutation,
@@ -435,6 +453,14 @@ final class TelegramRestoreJobs {
     } finally {
       events.close();
       worker?.kill();
+      if (!syncing && accessKey != null) {
+        try {
+          final unused = accessKey.materialize().asUint8List();
+          unused.fillRange(0, unused.length, 0);
+        } on Object {
+          // The worker received and consumed the transfer.
+        }
+      }
       try {
         await exportStage?.discard();
         // A failed worker may still hold a native file lease. Only release
@@ -600,7 +626,7 @@ final class TelegramRestoreJobs {
           final mutation = input.mutation;
           final cached = input.recheck;
           final restartRebuild = input.restartRebuild;
-          if (input.syncKey != null) {
+          if (input.syncCatalog) {
             await _syncTopic(input, wire, sodium, archive, master);
             result = true;
           } else if (input.evidence case final evidence?) {
