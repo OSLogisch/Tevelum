@@ -540,146 +540,147 @@ final class ForumFolderSession {
     );
   });
 
-  Future<void> drainTopics({required bool Function() cancelled}) =>
-      _inQueue(() async {
-        for (final topic in [..._topics]) {
-          if (!canWrite || !catalog.isOpen || cancelled()) return;
-          if (topic.status == ForumChangeStatus.conflict) continue;
-          var operation = topic;
-          Future<void> remember({
-            int? confirmed,
-            required ForumChangeStatus status,
-          }) async {
-            final next = (
-              id: topic.id,
-              marker: topic.marker,
-              previous: topic.previous,
-              name: topic.name,
-              confirmed: confirmed,
-              status: status,
-            );
-            await _savePending(
-              _pending,
-              topics: [
-                for (final item in _topics)
-                  if (item.id == topic.id) next else item,
-              ],
-            );
-            operation = next;
-          }
+  Future<void> drainTopics({required bool Function() cancelled}) => _inQueue(
+    () async {
+      for (final topic in [..._topics]) {
+        if (!canWrite || !catalog.isOpen || cancelled()) return;
+        if (topic.status == ForumChangeStatus.conflict) continue;
+        var operation = topic;
+        Future<void> remember({
+          int? confirmed,
+          required ForumChangeStatus status,
+        }) async {
+          final next = (
+            id: topic.id,
+            marker: topic.marker,
+            previous: topic.previous,
+            name: topic.name,
+            confirmed: confirmed,
+            status: status,
+          );
+          await _savePending(
+            _pending,
+            topics: [
+              for (final item in _topics)
+                if (item.id == topic.id) next else item,
+            ],
+          );
+          operation = next;
+        }
 
-          StorageTopic? active;
-          final marker = topic.marker;
-          if (marker == null) {
-            active = folders.topic(topic.id);
-            if (active == null ||
-                folders.isTopicTrashed(topic.id) ||
-                operation.status == ForumChangeStatus.awaitingRename &&
-                    active.name != topic.name &&
-                    active.name != topic.previous) {
-              await remember(status: ForumChangeStatus.conflict);
-              continue;
-            }
-          } else if (operation.confirmed case final confirmed?) {
-            active = folders.topic(confirmed);
-            if (active == null ||
-                active.name != marker && active.name != topic.name) {
-              await remember(
-                confirmed: confirmed,
-                status: ForumChangeStatus.conflict,
-              );
-              continue;
-            }
-          } else {
-            final matching = folders.topicIds
-                .map(folders.topic)
-                .where((item) => item?.name == marker)
-                .toList();
-            if (matching.length > 1) {
-              await remember(status: ForumChangeStatus.conflict);
-              continue;
-            }
-            active = matching.singleOrNull;
-            if (active == null &&
-                operation.status == ForumChangeStatus.awaitingConfirmation)
-              continue;
-            if (active == null) {
-              if (group?.canCreateTopics != true) continue;
-              await remember(status: ForumChangeStatus.awaitingConfirmation);
-              if (!catalog.isOpen || cancelled()) return;
-              try {
-                active = await folders.create(marker);
-              } on StorageTransportException catch (error) {
-                if (error.problem == StorageTransportProblem.forbidden ||
-                    error.problem == StorageTransportProblem.rateLimited) {
-                  await remember(status: ForumChangeStatus.queued);
-                }
-                rethrow;
-              }
-            }
-            await remember(
-              confirmed: active.ref.topicId,
-              status: ForumChangeStatus.awaitingConfirmation,
-            );
+        StorageTopic? active;
+        final marker = topic.marker;
+        if (marker == null) {
+          active = folders.topic(topic.id);
+          if (active == null ||
+              folders.isTopicTrashed(topic.id) ||
+              operation.status == ForumChangeStatus.awaitingRename &&
+                  active.name != topic.name &&
+                  active.name != topic.previous) {
+            await remember(status: ForumChangeStatus.conflict);
+            continue;
           }
-          if (active.name != topic.name) {
-            if (operation.status == ForumChangeStatus.awaitingRename) continue;
-            if (folders.mainFolders.any(
-              (other) =>
-                  other.ref != active!.ref &&
-                  other.name.toLowerCase() == topic.name.toLowerCase(),
-            )) {
-              await remember(
-                confirmed: operation.confirmed,
-                status: ForumChangeStatus.conflict,
-              );
-              continue;
-            }
+        } else if (operation.confirmed case final confirmed?) {
+          active = folders.topic(confirmed);
+          if (active == null ||
+              active.name != marker && active.name != topic.name) {
             await remember(
-              confirmed: operation.confirmed,
-              status: ForumChangeStatus.awaitingRename,
+              confirmed: confirmed,
+              status: ForumChangeStatus.conflict,
             );
+            continue;
+          }
+        } else {
+          final matching = folders.topicIds
+              .map(folders.topic)
+              .where((item) => item?.name == marker)
+              .toList();
+          if (matching.length > 1 || matching.singleOrNull?.isOwned == false) {
+            await remember(status: ForumChangeStatus.conflict);
+            continue;
+          }
+          active = matching.singleOrNull;
+          if (active == null &&
+              operation.status == ForumChangeStatus.awaitingConfirmation)
+            continue;
+          if (active == null) {
+            if (group?.canCreateTopics != true) continue;
+            await remember(status: ForumChangeStatus.awaitingConfirmation);
             if (!catalog.isOpen || cancelled()) return;
             try {
-              await folders.rename(
-                active,
-                topic.name,
-                finishCreation: marker != null,
-              );
+              active = await folders.create(marker);
             } on StorageTransportException catch (error) {
               if (error.problem == StorageTransportProblem.forbidden ||
                   error.problem == StorageTransportProblem.rateLimited) {
-                await remember(
-                  confirmed: operation.confirmed,
-                  status: marker == null
-                      ? ForumChangeStatus.queued
-                      : ForumChangeStatus.awaitingConfirmation,
-                );
+                await remember(status: ForumChangeStatus.queued);
               }
               rethrow;
             }
           }
-          await saveLocal();
-          final confirmed = active.ref.topicId;
-          await _savePending(
-            [
-              for (final entry in _pending)
-                (
-                  status: entry.status,
-                  batch: ForumChangeBatch(entry.batch.id, entry.batch.after, [
-                    for (final change in entry.batch.changes)
-                      (
-                        before: change.before?.remapTopic(topic.id, confirmed),
-                        record: change.record.remapTopic(topic.id, confirmed),
-                      ),
-                  ]),
-                ),
-            ],
-            topics: _topics.where((item) => item.id != topic.id).toList(),
-            aliases: {..._aliases, if (topic.id < 0) topic.id: confirmed},
+          await remember(
+            confirmed: active.ref.topicId,
+            status: ForumChangeStatus.awaitingConfirmation,
           );
         }
-      });
+        if (active.name != topic.name) {
+          if (operation.status == ForumChangeStatus.awaitingRename) continue;
+          if (folders.mainFolders.any(
+            (other) =>
+                other.ref != active!.ref &&
+                other.name.toLowerCase() == topic.name.toLowerCase(),
+          )) {
+            await remember(
+              confirmed: operation.confirmed,
+              status: ForumChangeStatus.conflict,
+            );
+            continue;
+          }
+          await remember(
+            confirmed: operation.confirmed,
+            status: ForumChangeStatus.awaitingRename,
+          );
+          if (!catalog.isOpen || cancelled()) return;
+          try {
+            await folders.rename(
+              active,
+              topic.name,
+              finishCreation: marker != null,
+            );
+          } on StorageTransportException catch (error) {
+            if (error.problem == StorageTransportProblem.forbidden ||
+                error.problem == StorageTransportProblem.rateLimited) {
+              await remember(
+                confirmed: operation.confirmed,
+                status: marker == null
+                    ? ForumChangeStatus.queued
+                    : ForumChangeStatus.awaitingConfirmation,
+              );
+            }
+            rethrow;
+          }
+        }
+        await saveLocal();
+        final confirmed = active.ref.topicId;
+        await _savePending(
+          [
+            for (final entry in _pending)
+              (
+                status: entry.status,
+                batch: ForumChangeBatch(entry.batch.id, entry.batch.after, [
+                  for (final change in entry.batch.changes)
+                    (
+                      before: change.before?.remapTopic(topic.id, confirmed),
+                      record: change.record.remapTopic(topic.id, confirmed),
+                    ),
+                ]),
+              ),
+          ],
+          topics: _topics.where((item) => item.id != topic.id).toList(),
+          aliases: {..._aliases, if (topic.id < 0) topic.id: confirmed},
+        );
+      }
+    },
+  );
 
   Future<void> queueTransfers({
     required int sourceTopic,

@@ -817,7 +817,9 @@ final class ForumFolders {
             StorageTransportProblem.malformedResponse,
           );
         }
-        nextTopics[topic.ref.topicId] = topic;
+        if (!_deleted.contains(topic.ref.topicId)) {
+          nextTopics[topic.ref.topicId] = topic;
+        }
       }
       cursor = page.next;
       if (cursor != null && !cursors.add(cursor)) {
@@ -829,6 +831,7 @@ final class ForumFolders {
     final missing = {..._topics.keys, ...known}
       ..remove(forumRootTopicId)
       ..remove(0)
+      ..removeAll(_deleted)
       ..removeAll(nextTopics.keys);
     final removed = <int>{};
     final lookup = storage;
@@ -853,7 +856,6 @@ final class ForumFolders {
       }
     }
     _topics = nextTopics;
-    _deleted.removeAll(nextTopics.keys);
     _deleted.addAll(removed);
     _records.removeWhere((key, _) => removed.contains(key.$2));
   }
@@ -1176,7 +1178,8 @@ final class ForumFolders {
       }
     }
     if (!preserveTopics) _topics = topics;
-    _deleted.addAll(deleted.where((id) => !_topics.containsKey(id)));
+    _deleted.addAll(deleted);
+    _topics.removeWhere((id, _) => _deleted.contains(id));
     _records.removeWhere((key, _) => _deleted.contains(key.$2));
     _lastScanned = parsed[1] as int;
     for (final entry in batches.entries) {

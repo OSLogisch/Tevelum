@@ -234,6 +234,30 @@ void main() {
   });
 
   test(
+    'a verified topic tombstone beats stale Telegram topic listings',
+    () async {
+      final transport = _Forum();
+      final folders = ForumFolders(transport, scope);
+      await folders.refresh();
+      transport.topics.removeLast();
+      await folders.refresh();
+      expect(folders.topic(8), isNull);
+      final state = folders.encodeState();
+
+      transport.topics.add(topic(8));
+      await folders.refresh();
+      expect(folders.topic(8), isNull);
+      final newDevice = ForumFolders(transport, scope);
+      await newDevice.refresh();
+      expect(newDevice.topic(8), isNotNull);
+      newDevice.loadState(state, preserveTopics: true);
+      expect(newDevice.topic(8), isNull);
+      await newDevice.refresh();
+      expect(newDevice.topic(8), isNull);
+    },
+  );
+
+  test(
     'trash hides descendants, survives snapshots and restores placement',
     () async {
       final folders = ForumFolders(_Forum(), scope);
