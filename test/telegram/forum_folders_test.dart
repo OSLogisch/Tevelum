@@ -7,6 +7,7 @@ import 'package:tevelum/services/forum_folders.dart';
 import 'package:tevelum/services/local_catalog.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/storage_transport.dart';
+import 'package:tevelum/services/telegram_direct_files.dart';
 
 const scope = (accountId: 42, chatId: -12);
 
@@ -324,6 +325,80 @@ void main() {
         reopened.openForumSnapshot(scope, snapshot.name, snapshot.bytes),
         throwsA(isA<Exception>()),
       );
+    },
+    testOn: 'linux',
+  );
+
+  test(
+    'restores direct files on a new installation and preserves deletions',
+    () async {
+      final sourceRoot = await Directory.systemTemp.createTemp('forum-source-');
+      final targetRoot = await Directory.systemTemp.createTemp('forum-target-');
+      addTearDown(() => sourceRoot.delete(recursive: true));
+      addTearDown(() => targetRoot.delete(recursive: true));
+      final sourceVault = LocalVault(directory: () async => sourceRoot);
+      final targetVault = LocalVault(directory: () async => targetRoot);
+      const password = 'snapshot migration fixture';
+      final wrapper = (await sourceVault.prepare(password)).wrapper;
+      await sourceVault.create(wrapper);
+      await targetVault.create(wrapper);
+      final source = await LocalCatalog.unlock(sourceVault, password);
+      final target = await LocalCatalog.unlock(targetVault, password);
+      addTearDown(source.close);
+      addTearDown(target.close);
+
+      final folders = ForumFolders(_Forum(), scope);
+      await folders.refresh();
+      final ref = topic(7).ref;
+      CachedDirectFile file(int id) => (
+        document: StorageDocument(
+          ref: (topic: ref, messageId: id),
+          name: 'Private photograph $id.jpg',
+          size: 4096,
+          sentAt: DateTime.utc(2026, 1, 1),
+          revision: 'telegram-revision-$id',
+          mediaKind: StorageMediaKind.photo,
+          mimeType: 'image/jpeg',
+        ),
+        status: DirectFileStatus.plaintext,
+      );
+
+      await source.putDirectFiles(ref, [file(100), file(101)]);
+      final state = folders.encodeState();
+      final older = await source.sealForumSnapshot(scope, state);
+      await source.putDirectFiles(ref, [], removed: [101]);
+      final newer = await source.sealForumSnapshot(scope, state);
+      expect(latin1.decode(newer.bytes), isNot(contains('Private photograph')));
+      await target.openForumSnapshot(
+        scope,
+        older.name,
+        older.bytes,
+        restore: true,
+      );
+      expect(
+        (await target.cachedDirectFiles(
+          ref,
+        )).items.map((row) => row.document.ref.messageId),
+        [file(100).document.ref.messageId, file(101).document.ref.messageId],
+      );
+      await target.openForumSnapshot(
+        scope,
+        newer.name,
+        newer.bytes,
+        restore: true,
+      );
+      await target.openForumSnapshot(
+        scope,
+        older.name,
+        older.bytes,
+        restore: true,
+      );
+      await target.putDirectFiles(ref, [file(101)]);
+      final row = (await target.cachedDirectFiles(ref)).items.single;
+      expect(row.document.ref, file(100).document.ref);
+      expect(row.document.name, file(100).document.name);
+      expect(row.document.revision, file(100).document.revision);
+      expect(row.status, DirectFileStatus.plaintext);
     },
     testOn: 'linux',
   );

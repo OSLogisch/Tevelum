@@ -228,6 +228,14 @@ final class LocalCatalog {
     String name,
     Uint8List bytes, {
     bool restore = false,
+  }) async =>
+      (await readForumSnapshot(scope, name, bytes, restore: restore)).state;
+
+  Future<({String state, int version})> readForumSnapshot(
+    StorageScope scope,
+    String name,
+    Uint8List bytes, {
+    bool restore = false,
   }) => _request(_Action.openForumSnapshot, {
     'scope': scope,
     'name': name,
@@ -531,35 +539,25 @@ final class LocalCatalog {
                   : const StoragePage<int, int>([], null);
             case _Action.sealForumSnapshot:
               final scope = data['scope'] as StorageScope;
-              final entries = <Object?>[];
-              var remaining = snapshotRowLimit;
+              final state = data['state'] as String;
+              final forum = ForumFolders(null, scope)..loadState(state);
+              var entries = const <Object?>[];
               if (File(remotePath).existsSync()) {
-                int? cursor;
-                do {
-                  final page = SqliteRemoteCatalog.readTopics(
-                    path: remotePath,
-                    workspace: workspace,
-                    scope: scope,
-                    after: cursor,
+                final selected = remote((
+                  scope: scope,
+                  topicId: forumRootTopicId,
+                ), readOnly: true);
+                try {
+                  entries = selected.exportSnapshot(
+                    includeTopic: (id) => !forum.isSystemTopic(id),
+                    limit: snapshotRowLimit,
                   );
-                  for (final id in page.items) {
-                    final selected = remote((
-                      scope: scope,
-                      topicId: id,
-                    ), readOnly: true);
-                    try {
-                      final rows = selected.snapshotRows(limit: remaining);
-                      remaining -= rows.length;
-                      entries.add([id, rows]);
-                    } finally {
-                      selected.close();
-                    }
-                  }
-                  cursor = page.next;
-                } while (cursor != null);
+                } finally {
+                  selected.close();
+                }
               }
               result = await ForumFolderRecord.sealSnapshot(
-                jsonEncode([data['state'], entries]),
+                jsonEncode([2, state, entries]),
                 chat: scope.chatId,
                 codec: codec ??= TvlCodec(sodium, LocalVault.sodiumLibrary()),
                 sodium: sodium,
@@ -575,45 +573,94 @@ final class LocalCatalog {
                 key: master,
               );
               final parsed = jsonDecode(payload);
-              if (parsed case [String state, List<Object?> entries]) {
-                ForumFolders(null, scope).loadState(state);
-                final topics = <int, List<Object?>>{};
-                var remaining = snapshotRowLimit;
-                for (final entry in entries) {
-                  if (entry case [int id, List<Object?> rows]
-                      when id > 0 &&
-                          !topics.containsKey(id) &&
-                          rows.length <= remaining) {
-                    var last = 0;
-                    for (final row in rows) {
-                      final (message, _, _) =
-                          SqliteRemoteCatalog.validateSnapshotRow(row);
-                      if (message <= last)
-                        throw const FormatException(
-                          'Duplicate snapshot manifest',
-                        );
-                      last = message;
-                    }
-                    topics[id] = rows;
-                    remaining -= rows.length;
-                  } else {
-                    throw const FormatException('Invalid snapshot topic');
-                  }
+              final (state, entries, legacy) = switch (parsed) {
+                [String state, List<Object?> entries] => (state, entries, true),
+                [2, String state, List<Object?> entries] => (
+                  state,
+                  entries,
+                  false,
+                ),
+                _ => throw const FormatException('Invalid catalog snapshot'),
+              };
+              final forum = ForumFolders(null, scope)..loadState(state);
+              final topics =
+                  <
+                    int,
+                    (List<Object?>, List<Object?>, RemoteCatalogSyncMarker?)
+                  >{};
+              var remaining = snapshotRowLimit;
+              for (final entry in entries) {
+                final (id, manifests, direct, marker) = switch (entry) {
+                  [int id, List<Object?> rows] when legacy => (
+                    id,
+                    rows,
+                    const <Object?>[],
+                    null,
+                  ),
+                  [int id, List<Object?> manifests, List<Object?> direct]
+                      when !legacy =>
+                    (id, manifests, direct, null),
+                  [
+                    int id,
+                    List<Object?> manifests,
+                    List<Object?> direct,
+                    [int highManifest, int? highDirect],
+                  ]
+                      when !legacy &&
+                          highManifest >= 0 &&
+                          (highDirect == null || highDirect >= 0) =>
+                    (
+                      id,
+                      manifests,
+                      direct,
+                      (manifest: highManifest, direct: highDirect),
+                    ),
+                  _ => throw const FormatException('Invalid snapshot topic'),
+                };
+                final count = manifests.length + direct.length;
+                if (id <= 0 ||
+                    topics.containsKey(id) ||
+                    count > remaining ||
+                    (!legacy && forum.isSystemTopic(id))) {
+                  throw const FormatException('Invalid snapshot topic');
                 }
-                if (data['restore'] == true) {
-                  for (final entry in topics.entries) {
-                    final selected = remote((scope: scope, topicId: entry.key));
-                    try {
-                      selected.importSnapshotRows(entry.value);
-                    } finally {
-                      selected.close();
-                    }
+                var last = 0;
+                for (final row in manifests) {
+                  final (message, _, fields) =
+                      SqliteRemoteCatalog.validateSnapshotRow(row);
+                  if (message <= last || (legacy && fields.length == 1)) {
+                    throw const FormatException(
+                      'Invalid snapshot manifest order',
+                    );
                   }
+                  last = message;
                 }
-                result = state;
-              } else {
-                throw const FormatException('Invalid catalog snapshot');
+                last = 0;
+                for (final row in direct) {
+                  final (message, _) =
+                      SqliteRemoteCatalog.validateDirectSnapshotRow(row);
+                  if (message <= last) {
+                    throw const FormatException(
+                      'Invalid snapshot direct file order',
+                    );
+                  }
+                  last = message;
+                }
+                topics[id] = (manifests, direct, marker);
+                remaining -= count;
               }
+              if (data['restore'] == true && topics.isNotEmpty) {
+                final selected = remote((
+                  scope: scope,
+                  topicId: forumRootTopicId,
+                ));
+                try {
+                  selected.importSnapshot(topics);
+                } finally {
+                  selected.close();
+                }
+              }
+              result = (state: state, version: legacy ? 1 : 2);
             case _Action.readForumState:
               result = active.readForumState(data['scope'] as StorageScope);
             case _Action.writeForumState:

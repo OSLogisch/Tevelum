@@ -15,6 +15,8 @@ typedef RemoteCatalogCursor = ({String objectId, int messageId});
 
 /// The next document page for an in-progress rebuild. A null cursor starts
 /// at the beginning. A completed rebuild has no remaining cursor.
+typedef RemoteCatalogSyncMarker = ({int manifest, int? direct});
+
 typedef RemoteCatalogRebuildCheckpoint = ({int? cursor, bool completed});
 
 /// Cached evidence about a previously authenticated manifest. A caller must
@@ -53,7 +55,8 @@ final class SqliteRemoteCatalog {
 
   static const _checkpointSchemaVersion = 2;
   static const _previousSchemaVersion = 3;
-  static const _schemaVersion = 4;
+  static const _directSchemaVersion = 4;
+  static const _schemaVersion = 5;
   // A new SQLite schema must preserve the AEAD domains of existing rows.
   static const _manifestRowVersion = 1;
   static const _checkpointRowVersion = 2;
@@ -130,10 +133,13 @@ final class SqliteRemoteCatalog {
       const filter =
           'WHERE workspace = ? AND account_id = ? AND chat_id = ? AND topic_id > ?';
       final scopeKey = [workspace, scope.accountId, scope.chatId, after ?? 0];
-      final direct = db.userVersion >= _schemaVersion;
+      final direct = db.userVersion >= _directSchemaVersion;
+      final directFilter = db.userVersion >= _schemaVersion
+          ? ' AND deleted = 0'
+          : '';
       final rows = db.select(
         'SELECT DISTINCT topic_id FROM remote_manifests $filter AND deleted = 0 '
-        '${direct ? "UNION SELECT topic_id FROM remote_direct_files $filter " : ""}'
+        '${direct ? "UNION SELECT topic_id FROM remote_direct_files $filter$directFilter " : ""}'
         'ORDER BY topic_id LIMIT ?',
         [...scopeKey, if (direct) ...scopeKey, limit + 1],
       );
@@ -159,6 +165,7 @@ final class SqliteRemoteCatalog {
               (db.userVersion != _legacySchemaVersion &&
                   db.userVersion != _checkpointSchemaVersion &&
                   db.userVersion != _previousSchemaVersion &&
+                  db.userVersion != _directSchemaVersion &&
                   db.userVersion != _schemaVersion))) {
         throw const CatalogException(CatalogError.unsupportedSchema);
       }
@@ -167,6 +174,50 @@ final class SqliteRemoteCatalog {
       db.dispose();
       rethrow;
     }
+  }
+
+  RemoteCatalogSyncMarker? readSyncMarker() {
+    if (_db.userVersion < _schemaVersion) return null;
+    final rows = _db.select(
+      'SELECT $_payloadProjection FROM remote_sync_markers WHERE $_where',
+      _scope,
+    );
+    if (rows.isEmpty) return null;
+    final marker = _unseal(rows.single['payload'], _syncMarkerAd);
+    if (marker case [
+      int manifest,
+      int? direct,
+    ] when manifest >= 0 && (direct == null || direct >= 0)) {
+      return (manifest: manifest, direct: direct);
+    }
+    throw _corrupt;
+  }
+
+  Uint8List get _syncMarkerAd =>
+      _ad(1, 'remote_sync_markers', 'payload', _scope);
+
+  void writeSyncMarker(RemoteCatalogSyncMarker marker) =>
+      _write(() => _writeSyncMarker(marker));
+
+  void _writeSyncMarker(RemoteCatalogSyncMarker marker) {
+    final prior = readSyncMarker();
+    final manifest = marker.manifest;
+    final direct = marker.direct;
+    _db.execute(
+      'INSERT INTO remote_sync_markers VALUES (?, ?, ?, ?, ?) '
+      'ON CONFLICT DO UPDATE SET payload = excluded.payload',
+      [
+        ..._scope,
+        _seal(_syncMarkerAd, [
+          prior != null && prior.manifest > manifest
+              ? prior.manifest
+              : manifest,
+          direct == null || (prior?.direct ?? -1) > direct
+              ? prior?.direct
+              : direct,
+        ]),
+      ],
+    );
   }
 
   /// Returns null if a rebuild has never been recorded for this exact topic.
@@ -292,8 +343,10 @@ final class SqliteRemoteCatalog {
     _write(() {
       for (final id in removed) {
         _db.execute(
-          'DELETE FROM remote_direct_files WHERE $_where AND message_id = ?',
-          [..._scope, id],
+          'INSERT OR REPLACE INTO remote_direct_files '
+          '(workspace, account_id, chat_id, topic_id, message_id, payload, deleted) '
+          'VALUES (?, ?, ?, ?, ?, ?, 1)',
+          [..._scope, id, _seal(_directAd(id, deleted: true), const [])],
         );
       }
       for (final (:document, :status) in files) {
@@ -312,7 +365,11 @@ final class SqliteRemoteCatalog {
             ? prior.status
             : status;
         _db.execute(
-          'INSERT OR REPLACE INTO remote_direct_files VALUES (?, ?, ?, ?, ?, ?)',
+          'INSERT INTO remote_direct_files '
+          '(workspace, account_id, chat_id, topic_id, message_id, payload, deleted) '
+          'VALUES (?, ?, ?, ?, ?, ?, 0) '
+          'ON CONFLICT DO UPDATE SET payload = excluded.payload '
+          'WHERE remote_direct_files.deleted = 0',
           [
             ..._scope,
             id,
@@ -332,10 +389,11 @@ final class SqliteRemoteCatalog {
   }
 
   StoragePage<CachedDirectFile, int> readDirectFiles({int? after}) {
-    if (_db.userVersion < _schemaVersion) return const StoragePage([], null);
+    if (_db.userVersion < _directSchemaVersion)
+      return const StoragePage([], null);
     final rows = _db.select(
       'SELECT message_id, $_payloadProjection FROM remote_direct_files '
-      'WHERE $_where AND message_id > ? ORDER BY message_id LIMIT ?',
+      'WHERE $_where AND message_id > ? $_liveDirect ORDER BY message_id LIMIT ?',
       [..._scope, after ?? 0, _pageSize + 1],
     );
     final files = rows.take(_pageSize).map(_decodeDirect).toList();
@@ -346,20 +404,31 @@ final class SqliteRemoteCatalog {
   }
 
   CachedDirectFile? readDirectFile(int id) {
-    if (_db.userVersion < _schemaVersion) return null;
+    if (_db.userVersion < _directSchemaVersion) return null;
     final rows = _db.select(
-      'SELECT message_id, $_payloadProjection FROM remote_direct_files WHERE $_where AND message_id = ?',
+      'SELECT message_id, $_payloadProjection FROM remote_direct_files WHERE $_where AND message_id = ? $_liveDirect',
       [..._scope, id],
     );
     return rows.isEmpty ? null : _decodeDirect(rows.single);
   }
 
-  Uint8List _directAd(int id) =>
-      _ad(1, 'remote_direct_files', 'payload', [..._scope, id]);
+  String get _liveDirect =>
+      _db.userVersion >= _schemaVersion ? 'AND deleted = 0' : '';
+
+  Uint8List _directAd(int id, {bool deleted = false}) => _ad(
+    1,
+    'remote_direct_files',
+    deleted ? 'tombstone' : 'payload',
+    [..._scope, id],
+  );
 
   CachedDirectFile _decodeDirect(Row row) {
     final id = row['message_id'] as int;
     final data = _unseal(row['payload'], _directAd(id));
+    return _decodeDirectFields(id, data);
+  }
+
+  CachedDirectFile _decodeDirectFields(int id, Object? data) {
     if (data case [
       String name,
       int? size,
@@ -368,7 +437,7 @@ final class SqliteRemoteCatalog {
       String? mime,
       String? revision,
       String status,
-    ]) {
+    ] when name.length <= 1024 && (size == null || size >= 0)) {
       return (
         document: StorageDocument(
           ref: (topic: topic, messageId: id),
@@ -407,44 +476,188 @@ final class SqliteRemoteCatalog {
     return false;
   }
 
-  List<List<Object?>> snapshotRows({required int limit}) {
+  SqliteRemoteCatalog _forTopic(int id) => SqliteRemoteCatalog._(
+    _db,
+    _sodium,
+    _key,
+    workspace,
+    (scope: topic.scope, topicId: id),
+  );
+
+  /// Reads one consistent view across all topics, including tombstone-only
+  /// topics. Device-local pagination checkpoints are deliberately excluded.
+  List<Object?> exportSnapshot({
+    required bool Function(int) includeTopic,
+    required int limit,
+  }) {
+    _db.execute('BEGIN');
+    try {
+      final entries = <Object?>[];
+      var remaining = limit;
+      final scope = _scope.take(3).toList();
+      const filter = 'WHERE workspace = ? AND account_id = ? AND chat_id = ?';
+      final hasDirect = _db.userVersion >= _directSchemaVersion;
+      final hasMarker = _db.userVersion >= _schemaVersion;
+      final topics = _db.select(
+        'SELECT DISTINCT topic_id FROM remote_manifests $filter '
+        '${hasDirect ? 'UNION SELECT topic_id FROM remote_direct_files $filter ' : ''}'
+        '${hasMarker ? 'UNION SELECT topic_id FROM remote_sync_markers $filter ' : ''}'
+        'ORDER BY topic_id',
+        [...scope, if (hasDirect) ...scope, if (hasMarker) ...scope],
+      );
+      for (final row in topics) {
+        final id = row['topic_id'] as int;
+        if (id <= 0) throw _corrupt;
+        if (!includeTopic(id)) continue;
+        final selected = _forTopic(id);
+        final manifests = selected._snapshotManifests(remaining);
+        remaining -= manifests.length;
+        final direct = selected._snapshotDirect(remaining);
+        remaining -= direct.length;
+        final marker = selected.readSyncMarker();
+        if (manifests.isNotEmpty || direct.isNotEmpty || marker != null) {
+          entries.add([
+            id,
+            manifests,
+            direct,
+            if (marker != null) [marker.manifest, marker.direct],
+          ]);
+        }
+      }
+      _db.execute('COMMIT');
+      return entries;
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  List<Object?> _snapshotManifests(int limit) {
     final rows = _db.select(
       'SELECT $_rowProjection FROM remote_manifests '
-      'WHERE $_where AND deleted = 0 ORDER BY message_id LIMIT ?',
+      'WHERE $_where ORDER BY message_id LIMIT ?',
       [..._scope, limit + 1],
     );
     if (rows.length > limit) throw const CatalogException(CatalogError.limit);
     return rows.map((row) {
-      final manifest = _decode(row)!;
-      return <Object?>[
-        manifest.ref.messageId,
-        manifest.objectId,
-        _unseal(
-          row['payload'],
-          _manifestAd(manifest.objectId, manifest.ref.messageId, false),
-        ),
+      _decode(row);
+      final id = row['message_id'] as int;
+      final object = row['object_id'] as String;
+      return [
+        id,
+        object,
+        _unseal(row['payload'], _manifestAd(object, id, row['deleted'] == 1)),
       ];
     }).toList();
   }
 
-  /// Import only missing cache evidence. Live writes and tombstones win.
-  void importSnapshotRows(List<Object?> rows) {
+  List<Object?> _snapshotDirect(int limit) {
+    final version = _db.userVersion;
+    if (version < _directSchemaVersion) return const [];
+    final rows = _db.select(
+      'SELECT message_id, ${version >= _schemaVersion ? 'deleted' : '0 AS deleted'}, '
+      '$_payloadProjection FROM remote_direct_files '
+      'WHERE $_where ORDER BY message_id LIMIT ?',
+      [..._scope, limit + 1],
+    );
+    if (rows.length > limit) throw const CatalogException(CatalogError.limit);
+    return rows.map((row) {
+      final id = row['message_id'] as int;
+      final deleted = row['deleted'] == 1;
+      final fields = _unseal(row['payload'], _directAd(id, deleted: deleted));
+      if (deleted) {
+        if (fields is! List || fields.isNotEmpty) throw _corrupt;
+      } else {
+        _decodeDirectFields(id, fields);
+      }
+      return [id, fields];
+    }).toList();
+  }
+
+  /// The authenticated snapshot can supply missing evidence. Only confirmed
+  /// tombstones may replace live evidence, since message IDs are never reused.
+  void importSnapshot(
+    Map<int, (List<Object?>, List<Object?>, RemoteCatalogSyncMarker?)> topics,
+  ) {
     _write(() {
-      for (final row in rows) {
-        final (id, objectId, metadata) = validateSnapshotRow(row);
-        _db.execute(
-          'INSERT OR IGNORE INTO remote_manifests '
-          '(workspace, account_id, chat_id, topic_id, message_id, object_id, deleted, payload) '
-          'VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
-          [
-            ..._scope,
-            id,
-            objectId,
-            _seal(_manifestAd(objectId, id, false), metadata),
-          ],
-        );
+      for (final entry in topics.entries) {
+        final selected = _forTopic(entry.key);
+        final (manifests, direct, marker) = entry.value;
+        for (final row in manifests) {
+          final (id, object, fields) = validateSnapshotRow(row);
+          final deleted = fields.length == 1;
+          _db.execute(
+            'INSERT OR ${deleted ? 'REPLACE' : 'IGNORE'} INTO remote_manifests '
+            '(workspace, account_id, chat_id, topic_id, message_id, object_id, deleted, payload) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              ...selected._scope,
+              id,
+              object,
+              deleted ? 1 : 0,
+              selected._seal(selected._manifestAd(object, id, deleted), fields),
+            ],
+          );
+        }
+        for (final row in direct) {
+          final (id, fields) = validateDirectSnapshotRow(row);
+          final deleted = fields.isEmpty;
+          _db.execute(
+            'INSERT OR ${deleted ? 'REPLACE' : 'IGNORE'} INTO remote_direct_files '
+            '(workspace, account_id, chat_id, topic_id, message_id, payload, deleted) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [
+              ...selected._scope,
+              id,
+              selected._seal(selected._directAd(id, deleted: deleted), fields),
+              deleted ? 1 : 0,
+            ],
+          );
+        }
+        if (marker != null) selected._writeSyncMarker(marker);
       }
     });
+  }
+
+  static (int, List<Object?>) validateDirectSnapshotRow(Object? row) {
+    if (row case [int id, List<Object?> fields] when id > 0) {
+      if (fields.isEmpty) return (id, fields);
+      if (fields
+          case [
+            String name,
+            int? size,
+            int sent,
+            String kind,
+            String? mime,
+            String? revision,
+            String status,
+          ]
+          when name.isNotEmpty &&
+              name.length <= 1024 &&
+              (size == null || size >= 0) &&
+              StorageMediaKind.values.any((value) => value.name == kind) &&
+              DirectFileStatus.values.any((value) => value.name == status) &&
+              utf8.encode(jsonEncode(fields)).length <= _maximumPayload) {
+        try {
+          final document = StorageDocument(
+            ref: (
+              topic: (scope: (accountId: 1, chatId: -1), topicId: 1),
+              messageId: id,
+            ),
+            name: name,
+            size: size,
+            sentAt: DateTime.fromMillisecondsSinceEpoch(sent, isUtc: true),
+            mediaKind: StorageMediaKind.values.byName(kind),
+            mimeType: mime,
+            revision: revision,
+          );
+          if (TelegramDirectFiles.visible(document)) return (id, fields);
+        } on RangeError {
+          throw const FormatException('Invalid snapshot direct file date');
+        }
+      }
+    }
+    throw const FormatException('Invalid snapshot direct file');
   }
 
   static (int, String, List<Object?>) validateSnapshotRow(Object? row) {
@@ -453,6 +666,9 @@ final class SqliteRemoteCatalog {
       String objectId,
       List<Object?> fields,
     ] when id > 0 && _matches(_objectId, objectId)) {
+      if (fields case [String digest] when _matches(_fingerprint, digest)) {
+        return (id, objectId, fields);
+      }
       final values = fields.length == 8 && fields.last is String
           ? fields.sublist(0, 7)
           : fields;
@@ -754,9 +970,15 @@ final class SqliteRemoteCatalog {
       final applicationId = _readApplicationId(_db);
       if (applicationId == _applicationId) {
         if (version == _schemaVersion) return;
+        if (version == _directSchemaVersion) {
+          _createSyncSchema();
+          _db.userVersion = _schemaVersion;
+          return;
+        }
         if (version == _previousSchemaVersion ||
             version == _checkpointSchemaVersion) {
           _db.execute(_directSchema);
+          _createSyncSchema();
           _db.userVersion = _schemaVersion;
           return;
         }
@@ -764,6 +986,7 @@ final class SqliteRemoteCatalog {
           _backupBeforeMigration(path);
           _db.execute(_checkpointSchema);
           _db.execute(_directSchema);
+          _createSyncSchema();
           _db.userVersion = _schemaVersion;
           return;
         }
@@ -791,6 +1014,7 @@ final class SqliteRemoteCatalog {
       ''');
       _db.execute(_checkpointSchema);
       _db.execute(_directSchema);
+      _createSyncSchema();
       _db.execute('PRAGMA application_id = $_applicationId');
       _db.userVersion = _schemaVersion;
     });
@@ -798,6 +1022,19 @@ final class SqliteRemoteCatalog {
     _db.execute('PRAGMA synchronous = FULL');
     _db.execute('PRAGMA wal_autocheckpoint = 256');
   }
+
+  void _createSyncSchema() => _db.execute('''
+    ALTER TABLE remote_direct_files ADD COLUMN deleted INTEGER
+    NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1));
+    CREATE TABLE remote_sync_markers (
+      workspace TEXT NOT NULL,
+      account_id INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL,
+      topic_id INTEGER NOT NULL,
+      payload BLOB NOT NULL CHECK (length(payload) BETWEEN 40 AND ${_maximumPayload + 40}),
+      PRIMARY KEY (workspace, account_id, chat_id, topic_id)
+    ) WITHOUT ROWID;
+  ''');
 
   static const _checkpointSchema =
       '''

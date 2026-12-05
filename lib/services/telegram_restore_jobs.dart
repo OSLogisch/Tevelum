@@ -76,6 +76,7 @@ typedef _WorkerInput = ({
   int? pageCursor,
   bool readCache,
   bool directHistory,
+  bool reconcile,
   RemoteCatalogCursor? cacheCursor,
   bool checkSpace,
 });
@@ -183,12 +184,18 @@ final class TelegramRestoreJobs {
     required LocalCatalog catalog,
     required StorageTopicRef topic,
     required bool Function() isCancelled,
+    bool reconcile = true,
   }) async {
     final key = await catalog.syncKey();
     // Pass the key directly to the worker. If there was a cancellation, zero
     // the transfer buffer here because no worker will receive it.
     try {
-      await _run<bool>(syncKey: key, topic: topic, isCancelled: isCancelled);
+      await _run<bool>(
+        syncKey: key,
+        topic: topic,
+        isCancelled: isCancelled,
+        reconcile: reconcile,
+      );
     } finally {
       try {
         final unused = key.materialize().asUint8List();
@@ -268,6 +275,7 @@ final class TelegramRestoreJobs {
     required StorageTopicRef topic,
     StorageDocumentRef? manifestRef,
     bool deepScan = false,
+    bool reconcile = true,
     bool forExport = true,
     _ManifestMutation? mutation,
     _EvidenceRequest? evidence,
@@ -326,6 +334,7 @@ final class TelegramRestoreJobs {
         readCache: readCache,
         directHistory:
             _storage is StorageDirectFiles && _storage is StorageTopicHistory,
+        reconcile: reconcile,
         cacheCursor: cacheCursor,
         checkSpace: _availableBytes != null,
       );
@@ -755,6 +764,9 @@ final class TelegramRestoreJobs {
     final catalog = await _openCatalog(input, sodium, master);
     try {
       final index = RemoteManifestIndex(wire, archive, sodium, input.topic);
+      final marker = catalog.readSyncMarker();
+      final manifestBoundary = input.reconcile ? null : marker?.manifest;
+      var latestManifest = marker?.manifest ?? 0;
       final seen = <int>{};
       int? cursor;
       do {
@@ -762,7 +774,10 @@ final class TelegramRestoreJobs {
           masterKey: master,
           cursor: cursor,
           alreadyIndexed: (document) {
-            seen.add(document.ref.messageId);
+            final id = document.ref.messageId;
+            if (id > latestManifest) latestManifest = id;
+            if (manifestBoundary != null && id <= manifestBoundary) return true;
+            if (manifestBoundary == null) seen.add(id);
             return catalog.alreadyIndexed(document);
           },
         );
@@ -775,38 +790,51 @@ final class TelegramRestoreJobs {
         await wire.checkCacheWrite();
         catalog.putPage(page.items);
         cursor = next;
-      } while (cursor != null);
+      } while (cursor != null &&
+          (manifestBoundary == null || cursor > manifestBoundary));
 
       // Search pagination is not proof of deletion. Ask for the exact
       // reference before recording a tombstone in the rebuildable cache.
-      RemoteCatalogCursor? after;
-      do {
-        final page = catalog.readPage(after: after);
-        for (final row in page.items) {
-          if (seen.contains(row.ref.messageId)) continue;
-          try {
-            await wire.inspectDocument(row.ref);
-          } on StorageTransportException catch (error) {
-            if (error.problem != StorageTransportProblem.notFound) rethrow;
-            await wire.checkCacheWrite();
-            catalog.recordVerifiedDeletion(
-              row.ref,
-              expectedFingerprint: row.fingerprint,
-            );
+      if (manifestBoundary == null) {
+        RemoteCatalogCursor? after;
+        do {
+          final page = catalog.readPage(after: after);
+          for (final row in page.items) {
+            if (seen.contains(row.ref.messageId)) continue;
+            try {
+              await wire.inspectDocument(row.ref);
+            } on StorageTransportException catch (error) {
+              if (error.problem != StorageTransportProblem.notFound) rethrow;
+              await wire.checkCacheWrite();
+              catalog.recordVerifiedDeletion(
+                row.ref,
+                expectedFingerprint: row.fingerprint,
+              );
+            }
           }
-        }
-        after = page.next;
-      } while (after != null);
-      if (input.directHistory) await _syncDirectFiles(wire, catalog);
+          after = page.next;
+        } while (after != null);
+      }
+      final latestDirect = input.directHistory
+          ? await _syncDirectFiles(
+              wire,
+              catalog,
+              afterMessage: input.reconcile ? null : marker?.direct,
+            )
+          : null;
+      await wire.checkCacheWrite();
+      catalog.writeSyncMarker((manifest: latestManifest, direct: latestDirect));
     } finally {
       catalog.close();
     }
   }
 
-  static Future<void> _syncDirectFiles(
+  static Future<int> _syncDirectFiles(
     _RestoreWire wire,
-    SqliteRemoteCatalog catalog,
-  ) async {
+    SqliteRemoteCatalog catalog, {
+    required int? afterMessage,
+  }) async {
+    var latest = afterMessage ?? 0;
     final seen = <int>{};
     int? cursor;
     do {
@@ -824,16 +852,20 @@ final class TelegramRestoreJobs {
             StorageTransportProblem.outOfScope,
           );
         }
+        final id = document.ref.messageId;
+        if (id > latest) latest = id;
+        if (afterMessage != null && id <= afterMessage) continue;
         if (TelegramDirectFiles.visible(document)) {
-          seen.add(document.ref.messageId);
+          if (afterMessage == null) seen.add(id);
           files.add((document: document, status: DirectFileStatus.unknown));
         }
       }
       await wire.checkCacheWrite();
       if (files.isNotEmpty) catalog.putDirectFiles(files);
       cursor = next;
-    } while (cursor != null);
+    } while (cursor != null && (afterMessage == null || cursor > afterMessage));
 
+    if (afterMessage != null) return latest;
     int? after;
     do {
       final page = catalog.readDirectFiles(after: after);
@@ -851,7 +883,8 @@ final class TelegramRestoreJobs {
               StorageTransportProblem.outOfScope,
             );
           }
-          if (!TelegramDirectFiles.visible(current)) removed.add(ref.messageId);
+          // A message can be edited again. Only a confirmed disappearance
+          // establishes a permanent message tombstone.
         } on StorageTransportException catch (error) {
           if (error.problem != StorageTransportProblem.notFound) rethrow;
           removed.add(ref.messageId);
@@ -863,6 +896,7 @@ final class TelegramRestoreJobs {
       }
       after = page.next;
     } while (after != null);
+    return latest;
   }
 
   static Future<TelegramCatalogRebuildStep> _rebuildCatalog(

@@ -129,6 +129,20 @@ void main() {
         'Ungesicherter Ordner',
       );
 
+      // A fresh installation uses the authenticated scan marker to avoid
+      // revisiting older document pages during delta sync.
+      storage.rebuildPages = {
+        null: StoragePage([storage._documents[ref]!], ref.messageId),
+      };
+      await jobs.syncTopic(
+        catalog: recovered,
+        topic: _topic,
+        isCancelled: () => false,
+        reconcile: false,
+      );
+      expect(storage.rebuildRequests, [null]);
+      storage.rebuildPages = null;
+
       storage._documents.remove(ref);
       await jobs.syncTopic(
         catalog: catalog,

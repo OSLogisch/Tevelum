@@ -68,13 +68,13 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
         _online = state.onlineReady;
         if (reset) _session = null;
       });
-      if (_online) unawaited(sync());
+      if (_online) unawaited(sync(reconcile: false));
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(sync());
+      if (mounted) unawaited(sync(reconcile: false));
     });
     _periodic = Timer.periodic(const Duration(minutes: 5), (_) {
-      if (_online) unawaited(sync());
+      if (_online) unawaited(sync(reconcile: false));
     });
   }
 
@@ -124,21 +124,21 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     }
   }
 
-  Future<void> sync() {
+  Future<void> sync({bool reconcile = true}) {
     final running = _syncing;
     if (running != null) return running;
     if (_busy) {
       _refreshPending = true;
       return Future<void>.value();
     }
-    final run = _sync();
+    final run = _sync(reconcile: reconcile);
     return _syncing = run.whenComplete(() {
       _syncing = null;
       if (mounted) setState(() {});
     });
   }
 
-  Future<void> _sync() async {
+  Future<void> _sync({required bool reconcile}) async {
     final workspace = widget.workspace;
     try {
       final scope = await workspace.readGroup();
@@ -180,11 +180,16 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
       final backup = await workspace.readBackupTopic();
       session.metadataReady = false;
       await session.refreshTopics(backup);
-      await session.bootstrapSnapshot();
+      final restored = await session.bootstrapSnapshot();
       await session.refreshMetadata(backup);
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;
       setState(() {});
+      final full =
+          reconcile ||
+          (!restored && previous == null) ||
+          (previous != null &&
+              DateTime.now().difference(previous) >= const Duration(hours: 6));
       final jobs = TelegramRestoreJobs(widget.vault, storage);
       final topics = session.folders.topicIds
           .where((id) => !session.folders.isSystemTopic(id))
@@ -199,21 +204,23 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           catalog: widget.catalog,
           topic: (scope: scope, topicId: topics[index]),
           isCancelled: cancelled,
+          reconcile: full,
         );
       }
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;
       final snapshotAttempt = _snapshotAttempt;
-      if (snapshotAttempt == null ||
-          DateTime.now().difference(snapshotAttempt) >=
-              const Duration(hours: 6)) {
-        _snapshotAttempt = DateTime.now();
+      if (full &&
+          (snapshotAttempt == null ||
+              DateTime.now().difference(snapshotAttempt) >=
+                  const Duration(hours: 6))) {
         await session.maintainSnapshots();
+        _snapshotAttempt = DateTime.now();
       }
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;
       final completed = DateTime.now();
-      await widget.catalog.recordSync(scope, completed);
+      if (full || restored) await widget.catalog.recordSync(scope, completed);
       if (mounted)
         setState(() {
           _lastSync = completed;

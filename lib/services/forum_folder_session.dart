@@ -53,7 +53,7 @@ final class ForumFolderSession {
     );
   }
 
-  Future<String> _readSnapshot(
+  Future<({String state, int version})> _readSnapshot(
     TdlibBackupTransport transport,
     BackupDocument document, {
     bool restore = false,
@@ -71,13 +71,12 @@ final class ForumFolderSession {
             ).any((i) => expected[i] != encrypted[i]))) {
       throw const FormatException('Snapshot did not verify after upload');
     }
-    final state = await catalog.openForumSnapshot(
+    return catalog.readForumSnapshot(
       folders.scope,
       document.name,
       encrypted,
       restore: restore,
     );
-    return state;
   }
 
   Future<
@@ -86,7 +85,7 @@ final class ForumFolderSession {
         StorageTopicRef topic,
         int message,
         String name,
-        String state,
+        int version,
         int cursor,
       })
     >
@@ -98,7 +97,7 @@ final class ForumFolderSession {
             StorageTopicRef topic,
             int message,
             String name,
-            String state,
+            int version,
             int cursor,
           })
         >[];
@@ -106,20 +105,21 @@ final class ForumFolderSession {
     for (final topic in folders.snapshotTopics) {
       final transport = await _snapshotTransport(topic.ref);
       var found = 0;
+      var old = 0;
       await for (final doc in transport.listNewestFirst()) {
         if (names.contains(doc.name)) continue;
         try {
-          final state = await _readSnapshot(transport, doc);
+          final (:state, :version) = await _readSnapshot(transport, doc);
           final validated = ForumFolders(null, folders.scope)..loadState(state);
           copies.add((
             topic: topic.ref,
             message: int.parse(doc.id),
             name: doc.name,
-            state: state,
+            version: version,
             cursor: validated.lastScanned,
           ));
           names.add(doc.name);
-          if (++found == 2) break;
+          if (version == 2 && ++found == 2 || version == 1 && ++old == 2) break;
         } on FormatException {
           continue;
         } on TvlException catch (error) {
@@ -132,33 +132,38 @@ final class ForumFolderSession {
       }
     }
     copies.sort((a, b) {
+      final version = b.version.compareTo(a.version);
+      if (version != 0) return version;
       final coverage = b.cursor.compareTo(a.cursor);
       return coverage == 0 ? b.message.compareTo(a.message) : coverage;
     });
     return copies;
   }
 
-  Future<void> bootstrapSnapshot() async {
-    if (folders.lastScanned != 0) return;
+  Future<bool> bootstrapSnapshot() async {
+    if (folders.lastScanned != 0) return false;
     final verified = await _verifiedSnapshots();
     if (verified.isNotEmpty) {
       final selected = verified.first;
       final transport = await _snapshotTransport(selected.topic);
-      final state = await _readSnapshot(
+      final (:state, :version) = await _readSnapshot(
         transport,
         BackupDocument(id: '${selected.message}', name: selected.name),
         restore: true,
       );
       folders.loadState(state, preserveTopics: true);
       await saveLocal();
+      return version == 2;
     }
+    return false;
   }
 
   Future<void> maintainSnapshots() async {
     if (!canWrite) return;
     final verified = await _verifiedSnapshots();
+    final currentCount = verified.where((copy) => copy.version == 2).length;
     final fresh =
-        verified.length >= 2 &&
+        currentCount >= 2 &&
         verified.first.cursor >= folders.lastScanned &&
         DateTime.now().difference(
               (await folders.storage.inspectDocument((
@@ -168,7 +173,6 @@ final class ForumFolderSession {
             ) <
             const Duration(days: 1);
     if (fresh) {
-      await _pruneSnapshots(verified);
       return;
     }
     final registered =
@@ -192,7 +196,7 @@ final class ForumFolderSession {
     }
     final transport = await _snapshotTransport(topic.ref);
     final state = folders.encodeState();
-    final copies = verified.isEmpty ? 2 : 1;
+    final copies = currentCount == 0 ? 2 : 1;
     for (var i = 0; i < copies; i++) {
       final sealed = await catalog.sealForumSnapshot(folders.scope, state);
       final sent = await transport.sendConfirmed(
@@ -201,55 +205,8 @@ final class ForumFolderSession {
       );
       await _readSnapshot(transport, sent, expected: sealed.bytes);
     }
-    await _pruneSnapshots(await _verifiedSnapshots());
-  }
-
-  Future<void> _pruneSnapshots(
-    List<
-      ({
-        StorageTopicRef topic,
-        int message,
-        String name,
-        String state,
-        int cursor,
-      })
-    >
-    verified,
-  ) async {
-    if (group?.canDeleteMessages != true || verified.length < 2) return;
-    final retained = verified.take(2).toList();
-    final latestStates = retained
-        .map((copy) => ForumFolders(null, folders.scope)..loadState(copy.state))
-        .toList();
-    // Every deletion depends only on two strictly newer messages. When
-    // devices prune in parallel they cannot remove each other's last copies.
-    var removed = 0;
-    for (final topic in folders.snapshotTopics) {
-      final transport = await _snapshotTransport(topic.ref);
-      await for (final doc in transport.listNewestFirst()) {
-        final id = int.parse(doc.id);
-        if (retained.any((copy) => copy.message <= id || copy.name == doc.name))
-          continue;
-        try {
-          final state = await _readSnapshot(transport, doc);
-          final older = ForumFolders(null, folders.scope)..loadState(state);
-          if (!latestStates.every((latest) => latest.covers(older))) continue;
-          await folders.storage.deleteDocument((
-            topic: topic.ref,
-            messageId: id,
-          ), confirmed: true);
-          if (++removed == 10) return;
-        } on FormatException {
-          continue;
-        } on TvlException catch (error) {
-          if (error.code == TvlErrorCode.ioFailure) rethrow;
-        } on StorageTransportException catch (error) {
-          if (error.problem != StorageTransportProblem.notFound &&
-              error.problem != StorageTransportProblem.invalidDocument)
-            rethrow;
-        }
-      }
-    }
+    // Preserve all verified recovery points and the journals needed to replay
+    // them until retention can prove coverage of the entire file catalog.
   }
 
   Future<void> refreshTopics(StorageTopicRef? backup) async {

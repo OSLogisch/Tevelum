@@ -501,10 +501,13 @@ final class ForumFolders {
         } on StorageTransportException catch (error) {
           if (error.problem != StorageTransportProblem.notFound) rethrow;
         }
+        removed.add(id);
+      } else if (_topics[id] case final previous?) {
+        nextTopics[id] = previous;
       }
-      removed.add(id);
     }
     _topics = nextTopics;
+    _deleted.removeAll(nextTopics.keys);
     _deleted.addAll(removed);
     _records.removeWhere((key, _) => removed.contains(key.$2));
   }
@@ -703,8 +706,9 @@ final class ForumFolders {
   /// Cache routing and authenticated organization together. The repository
   /// encrypts the serialized state before it reaches SQLite.
   String encodeState() => jsonEncode([
-    1,
+    2,
     _lastScanned,
+    _deleted.toList()..sort(),
     for (final topic in _topics.values)
       [
         topic.ref.topicId,
@@ -726,22 +730,41 @@ final class ForumFolders {
     final parsed = jsonDecode(state);
     if (parsed is! List ||
         parsed.length < 3 ||
-        parsed.first != 1 ||
+        (parsed.first != 1 && parsed.first != 2) ||
         parsed[1] is! int ||
         (parsed[1] as int) < 0 ||
         parsed.last is! List) {
       throw const FormatException('Invalid cached forum');
     }
+    final firstTopic = parsed.first == 2 ? 3 : 2;
+    final deleted = <int>{};
+    if (firstTopic == 3) {
+      final entries = parsed[2];
+      if (parsed.length < 4 || entries is! List) {
+        throw const FormatException('Invalid cached topic tombstones');
+      }
+      for (final id in entries) {
+        if (id is! int || id <= forumRootTopicId || !deleted.add(id)) {
+          throw const FormatException('Invalid cached topic tombstone');
+        }
+      }
+    }
     final topics = <int, StorageTopic>{};
-    for (final entry in parsed.skip(2).take(parsed.length - 3)) {
-      if (entry case [
-        int id,
-        String name,
-        bool general,
-        bool closed,
-        bool hidden,
-        bool owner,
-      ] when id > 0 && general == (id == forumRootTopicId)) {
+    for (final entry
+        in parsed.skip(firstTopic).take(parsed.length - firstTopic - 1)) {
+      if (entry
+          case [
+            int id,
+            String name,
+            bool general,
+            bool closed,
+            bool hidden,
+            bool owner,
+          ]
+          when id > 0 &&
+              general == (id == forumRootTopicId) &&
+              !topics.containsKey(id) &&
+              !deleted.contains(id)) {
         topics[id] = StorageTopic(
           ref: (scope: scope, topicId: id),
           name: name,
@@ -763,6 +786,8 @@ final class ForumFolders {
       }
     }
     if (!preserveTopics) _topics = topics;
+    _deleted.addAll(deleted.where((id) => !_topics.containsKey(id)));
+    _records.removeWhere((key, _) => _deleted.contains(key.$2));
     _lastScanned = parsed[1] as int;
     for (final (message, record) in records) {
       apply(message, record);
