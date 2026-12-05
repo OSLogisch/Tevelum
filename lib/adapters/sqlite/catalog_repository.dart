@@ -769,34 +769,43 @@ final class CatalogRepository {
     while (matches.length < _pageSize) {
       final candidates = _db.select(
         '''
-        SELECT outer.kind, outer.object_id FROM search_terms AS outer
-        WHERE outer.workspace = ? AND outer.token = ?
+        WITH candidates AS (
+          SELECT outer.kind, outer.object_id
+          FROM search_terms AS outer
+          WHERE outer.workspace = ? AND outer.token = ?
           ${cursor == null ? '' : 'AND (outer.kind, outer.object_id) > (?, ?)'}
           ${List.filled(tokens.length - 1, 'AND EXISTS (SELECT 1 FROM search_terms AS other '
         'WHERE other.workspace = outer.workspace AND other.token = ? '
         'AND other.kind = outer.kind AND other.object_id = outer.object_id)').join(' ')}
-        ORDER BY outer.kind, outer.object_id
-        LIMIT $_pageSize
+          ORDER BY outer.kind, outer.object_id
+          LIMIT $_pageSize
+        )
+        SELECT candidates.kind, candidates.object_id AS id,
+               CASE WHEN candidates.kind = ${CatalogItemKind.folder.index}
+                    THEN folders.parent ELSE files.parent END AS parent,
+               COALESCE(folders.sort_order, files.sort_order) AS sort_order,
+               folders.name, files.metadata
+        FROM candidates
+        LEFT JOIN folders ON candidates.kind = ${CatalogItemKind.folder.index}
+          AND folders.workspace = ? AND folders.id = candidates.object_id
+        LEFT JOIN files ON candidates.kind = ${CatalogItemKind.file.index}
+          AND files.workspace = ? AND files.id = candidates.object_id
+        ORDER BY candidates.kind, candidates.object_id
         ''',
         [
           workspace,
           tokens.first,
           if (cursor != null) ...[cursor.kind.index, cursor.id],
           ...tokens.skip(1),
+          workspace,
+          workspace,
         ],
       );
       for (final candidate in candidates) {
         final kind = CatalogItemKind.values[candidate['kind'] as int];
-        final id = candidate['object_id'] as String;
-        cursor = (kind: kind, id: id);
-        final table = _table(kind);
-        final rows = _db.select(
-          'SELECT id, parent, sort_order, ${_column(kind)} FROM $table '
-          'WHERE workspace = ? AND id = ?',
-          [workspace, id],
-        );
-        if (rows.isEmpty) continue;
-        final item = _decode(kind, rows.single);
+        cursor = (kind: kind, id: candidate['id'] as String);
+        if (candidate['sort_order'] == null) continue;
+        final item = _decode(kind, candidate);
         final nameWords = _words(item.name);
         if (words.every(
           (word) => nameWords.any((name) => name.startsWith(word)),

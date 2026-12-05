@@ -113,3 +113,37 @@ lag der Median bei 3,90 ms, bei einer Spanne von 3,17 bis 14,38 ms.
 Die erste Abfrage lag in allen drei Linux-Durchläufen unter 300 ms. Die
 Messung auf einem Zielgerät einschließlich Darstellung und Scrollen
 steht noch aus.
+
+## Katalogsuche und große Offline-Dateien
+
+Die Katalogsuche holt Kandidaten und verschlüsselte Nutzdaten gemeinsam aus
+SQLite. Ein Mikrobenchmark mit dem Katalogschema, zwei Suchbegriffen und
+50 Ergebnissen verglich das bisherige Lesen der einzelnen Zeilen mit dem
+neuen Join. Beide Abfragen lieferten dieselben Zeilen und dieselbe Reihenfolge.
+Die Angaben sind Mediane aus 101 Aufrufen je Variante in Python mit SQLite
+im Arbeitsspeicher. Sie umfassen weder Entschlüsselung noch Flutter-Rendering.
+
+| Synthetische Dateien | Erste Seite vorher → nachher | Seite am Katalogende vorher → nachher |
+| ---: | ---: | ---: |
+| 1.000 | 124,1 → 65,1 µs | 129,7 → 73,3 µs |
+| 10.000 | 131,9 → 72,6 µs | 138,5 → 78,9 µs |
+| 100.000 | 139,9 → 79,3 µs | 145,1 → 85,2 µs |
+
+Der Flutter-Katalogbenchmark akzeptiert die Größe über einen Dart-Define.
+Der separate Offline-Test schreibt und authentifiziert 4 GiB plus 17 Byte
+mit Markern an Fragmentgrenzen. Er benötigt etwa 5 GiB freien Speicher.
+
+```bash
+for entries in 1000 10000 100000; do
+  flutter test --dart-define=TEVELUM_BENCH_ENTRIES="$entries" \
+    tool/bench_catalog_test.dart --reporter expanded
+done
+flutter test tool/bench_offline_payload_test.dart --reporter expanded
+```
+
+Der Linux-Test für die Offline-Ablage verarbeitete 4.294.967.313 Byte.
+Die Ablage dauerte 41,71 s, das authentifizierte Streaming-Lesen 37,16 s.
+Der Spitzen-RSS des gesamten Flutter-Testprozesses betrug 219,8 MiB.
+Alle Grenzmarker stimmten. Der Leser wies eine Datei mit angehängtem Byte ab.
+Mit der vorherigen Implementierung wurde diese Eingabe vor der Ablage
+wegen des Größenlimits abgelehnt.

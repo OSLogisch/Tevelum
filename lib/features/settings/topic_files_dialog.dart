@@ -122,6 +122,8 @@ class _TopicFilesDialog extends StatefulWidget {
 class _TopicFilesState extends State<_TopicFilesDialog> {
   static final _manifestName = RegExp(r'^[0-9a-f]{32}\.tvlm$');
   static const _cacheReserve = 16 * 1024 * 1024;
+  static const _viewPageSize = 50;
+  int _viewPage = 0;
 
   final _files = <StorageDocumentRef, StorageDocument>{};
   final _directFiles = <StorageDocumentRef, StorageDocument>{};
@@ -361,7 +363,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     if (_selectedFiles.isEmpty) _selecting = false;
   });
 
-  Widget _folderNavigation(ForumFolderSession session) {
+  Widget _folderNavigation(
+    ForumFolderSession session,
+    Iterable<ForumFolderRecord> children,
+  ) {
     final folders = session.view;
     return Column(
       children: [
@@ -374,6 +379,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     ? null
                     : () => setState(() {
                         _folderPath.removeLast();
+                        _viewPage = 0;
                         _selectedFiles.clear();
                         _selecting = false;
                       }),
@@ -397,7 +403,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
               ),
           ],
         ),
-        for (final folder in folders.children(_topicId, _folderParent))
+        for (final folder in children)
           ListTile(
             dense: folders.compact,
             leading: forumFolderIcon(context, (
@@ -409,6 +415,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                 ? null
                 : () => setState(() {
                     _folderPath.add(folder.id!);
+                    _viewPage = 0;
                     _selectedFiles.clear();
                     _selecting = false;
                   }),
@@ -495,6 +502,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         while (_folderPath.isNotEmpty &&
             folders.isFolderHidden(_topicId, _folderPath.last)) {
           _folderPath.removeLast();
+          _viewPage = 0;
         }
       });
     });
@@ -2070,43 +2078,94 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     _directCacheEnd = false;
     _cached.clear();
     _cachedDirect.clear();
+    _viewPage = 0;
     await _readCache();
   }
 
   static bool _mediaMime(String? mime) =>
       mime?.startsWith('image/') == true || mime?.startsWith('video/') == true;
 
+  Iterable<CachedDirectFile> _directRows() sync* {
+    for (final entry in _cachedDirect.entries) {
+      final live = _directFiles[entry.key];
+      yield live == null ? entry.value : _directRow(live);
+    }
+    for (final live in _directFiles.values) {
+      if (!_cachedDirect.containsKey(live.ref)) yield _directRow(live);
+    }
+  }
+
+  CachedDirectFile _directRow(StorageDocument document) {
+    final cached = _cachedDirect[document.ref];
+    return (
+      document: document,
+      status:
+          _directStatus[document.ref] ??
+          (cached?.document.revision == document.revision
+              ? cached?.status
+              : null) ??
+          DirectFileStatus.unknown,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final localizations = MaterialLocalizations.of(context);
     const extraGiB =
         TelegramRestore.defaultMaxDeepScanExtraBytes ~/ (1024 * 1024 * 1024);
-    final cached = _cached.values.where((row) => _shownInFolder(row.objectId));
-    final logical = _logicalFiles.entries
-        .where((entry) => _shownInFolder(entry.key))
-        .map((entry) => entry.value);
-    final documents = _files.values.where(
-      (document) => _shownInFolder(document.name.substring(0, 32)),
-    );
-    final direct =
-        <StorageDocumentRef, CachedDirectFile>{
-          ..._cachedDirect,
-          for (final document in _directFiles.values)
-            document.ref: (
-              document: document,
-              status:
-                  _directStatus[document.ref] ??
-                  (_cachedDirect[document.ref]?.document.revision ==
-                          document.revision
-                      ? _cachedDirect[document.ref]?.status
-                      : null) ??
-                  DirectFileStatus.unknown,
+    var hasNext = false;
+    List<T> page<T>(Iterable<T> rows) {
+      final items = rows
+          .skip(_viewPage * _viewPageSize)
+          .take(_viewPageSize + 1)
+          .toList();
+      if (items.length > _viewPageSize) {
+        hasNext = true;
+        items.removeLast();
+      }
+      return items;
+    }
+
+    final session = widget.folderSession;
+    final children = session == null
+        ? const <ForumFolderRecord>[]
+        : page(session.view.children(_topicId, _folderParent));
+    final showCached = _showCache && (_logicalFiles.isEmpty || !_online);
+    final cached = showCached
+        ? page(
+            _cached.values.where(
+              (row) =>
+                  _shownInFolder(row.objectId) &&
+                  (!_gallery || _mediaMime(row.metadata.mime)),
             ),
-        }.values.where(
-          (row) =>
-              _shownInFolder(TelegramDirectFiles.id(row.document)) &&
-              (!_gallery || TelegramDirectFiles.isMedia(row.document)),
-        );
+          )
+        : const <CachedRemoteManifest>[];
+    final showLogical = _logicalFiles.isNotEmpty && (_online || !_showCache);
+    final logical = showLogical
+        ? page(
+            _logicalFiles.values.where(
+              (row) =>
+                  _shownInFolder(row.objectId) &&
+                  (!_gallery ||
+                      row.revisions.any(
+                        (revision) => _mediaMime(revision.manifest.mime),
+                      )),
+            ),
+          )
+        : const <RemoteManifestFile>[];
+    final documents = _logicalFiles.isEmpty && !_gallery
+        ? page(
+            _files.values.where(
+              (document) => _shownInFolder(document.name.substring(0, 32)),
+            ),
+          )
+        : const <StorageDocument>[];
+    final direct = _directRows().where(
+      (row) =>
+          _shownInFolder(TelegramDirectFiles.id(row.document)) &&
+          (!_gallery || TelegramDirectFiles.isMedia(row.document)),
+    );
+    final directPage = page(direct);
     final dialog = PopScope(
       canPop: !_busy,
       child: AlertDialog(
@@ -2127,8 +2186,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (_busy) const LinearProgressIndicator(),
-              if (widget.folderSession case final session?)
-                _folderNavigation(session),
+              if (session != null) _folderNavigation(session, children),
               if (_online
                   ? _storage is StorageDirectFiles
                   : _cachedDirect.isNotEmpty)
@@ -2138,7 +2196,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   label: const Text('Galerie'),
                   onSelected: _busy
                       ? null
-                      : (value) => setState(() => _gallery = value),
+                      : (value) => setState(() {
+                          _gallery = value;
+                          _viewPage = 0;
+                        }),
                 ),
               if (_selecting)
                 Wrap(
@@ -2372,11 +2433,10 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     'Die Suche kann bis zu $extraGiB GiB zusätzlich für nicht passende Dokumente herunterladen.',
                   ),
                 ),
-              if (_showCache && (_logicalFiles.isEmpty || !_online)) ...[
-                if (cached.isEmpty) const Text('Keine gespeicherten Namen.'),
-                for (final row in cached)
-                  if (!_gallery || _mediaMime(row.metadata.mime))
-                    _cachedEntry(row),
+              if (showCached) ...[
+                if (cached.isEmpty && _viewPage == 0)
+                  const Text('Keine gespeicherten Namen.'),
+                for (final row in cached) _cachedEntry(row),
               ],
               if (_canRestore && _online && !_manifestEnd && !_recheckAll)
                 TextButton(
@@ -2397,133 +2457,121 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                   onPressed: _busy ? null : () => _inspectPage(refresh: true),
                   child: const Text('Manifeste neu laden'),
                 ),
-              if (_logicalFiles.isNotEmpty && (_online || !_showCache))
-                for (final row in logical)
-                  if (!_gallery ||
-                      row.revisions.any(
-                        (revision) => _mediaMime(revision.manifest.mime),
-                      ))
-                    if (row.revisions.isEmpty)
-                      ListTile(
-                        leading: const Icon(Icons.lock_outline),
-                        title: const Text('Verschlüsseltes Manifest'),
-                        subtitle: Text(
-                          row.status == RemoteManifestStatus.missing
-                              ? 'Manifest fehlt'
-                              : switch (row.failure) {
-                                  RemoteManifestFailure.malformed =>
-                                    'Beschädigt oder unvollständig',
-                                  RemoteManifestFailure.authentication =>
-                                    'Entschlüsselung fehlgeschlagen',
-                                  _ => 'Dateistatus ungeprüft',
-                                },
+              for (final row in logical)
+                if (row.revisions.isEmpty)
+                  ListTile(
+                    leading: const Icon(Icons.lock_outline),
+                    title: const Text('Verschlüsseltes Manifest'),
+                    subtitle: Text(
+                      row.status == RemoteManifestStatus.missing
+                          ? 'Manifest fehlt'
+                          : switch (row.failure) {
+                              RemoteManifestFailure.malformed =>
+                                'Beschädigt oder unvollständig',
+                              RemoteManifestFailure.authentication =>
+                                'Entschlüsselung fehlgeschlagen',
+                              _ => 'Dateistatus ungeprüft',
+                            },
+                    ),
+                  )
+                else
+                  for (final revision in row.revisions)
+                    ListTile(
+                      leading: const Icon(Icons.lock_outline),
+                      title: Text(
+                        _fileLabel(
+                          row.objectId,
+                          revision.fingerprint,
+                          revision.manifest.name,
                         ),
-                      )
-                    else
-                      for (final revision in row.revisions)
-                        ListTile(
-                          leading: const Icon(Icons.lock_outline),
-                          title: Text(
-                            _fileLabel(
-                              row.objectId,
-                              revision.fingerprint,
-                              revision.manifest.name,
-                            ),
-                          ),
-                          subtitle: Text(
-                            _recheckAll ||
-                                    _invalidated.contains(
-                                      revision.document.ref.messageId,
-                                    )
-                                ? 'Neuprüfung erforderlich'
-                                : row.status == RemoteManifestStatus.conflict
-                                ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
-                                : _fileIssues[revision.document.ref] ??
-                                      '${revision.manifest.size} Bytes · ${_contentVerified.contains(revision.document.ref) ? 'Entschlüsselbar' : 'Manifest entschlüsselt'}',
-                          ),
-                          selected:
-                              _selecting &&
-                              _selectedFiles.contains(row.objectId),
-                          onTap: _busy || !_online
-                              ? null
-                              : _selecting
-                              ? () => setState(() {
-                                  if (!_selectedFiles.remove(row.objectId)) {
-                                    _selectedFiles.add(row.objectId);
-                                  }
-                                })
-                              : () => _restore(revision.document),
-                          trailing: _canRestore
-                              ? PopupMenuButton<String>(
-                                  enabled:
-                                      !_busy &&
-                                      _online &&
-                                      !widget.topic.isClosed,
-                                  tooltip: 'Dateiaktionen',
-                                  onSelected: (action) {
-                                    switch (action) {
-                                      case 'folder':
-                                        _transferItems([
-                                          row.objectId,
-                                        ], copy: false);
-                                      case 'copy':
-                                        _transferItems([
-                                          row.objectId,
-                                        ], copy: true);
-                                      case 'trash':
-                                        _trashFiles([row.objectId]);
-                                      case 'select':
-                                        setState(() {
-                                          _selecting = true;
-                                          _selectedFiles.add(row.objectId);
-                                        });
-                                      case 'rename'
-                                          when widget.folderSession != null:
-                                        _queueRename(
-                                          row.objectId,
-                                          revision.fingerprint,
-                                          revision.manifest.name,
-                                        );
-                                      default:
-                                        _changeManifest(
-                                          revision,
-                                          remove: action == 'delete',
-                                        );
-                                    }
-                                  },
-                                  itemBuilder: (_) => [
-                                    if (_canEditFolders)
-                                      const PopupMenuItem(
-                                        value: 'folder',
-                                        child: Text('In Ordner verschieben'),
-                                      ),
-                                    const PopupMenuItem(
-                                      value: 'rename',
-                                      child: Text('Umbenennen'),
-                                    ),
-                                    if (widget.folderSession == null)
-                                      const PopupMenuItem(
-                                        value: 'delete',
-                                        child: Text('Manifest löschen'),
-                                      ),
-                                    if (_canEditFolders) ...[
-                                      const PopupMenuItem(
-                                        value: 'copy',
-                                        child: Text('Kopieren'),
-                                      ),
-                                      const PopupMenuItem(
-                                        value: 'select',
-                                        child: Text('Auswählen'),
-                                      ),
-                                      const PopupMenuItem(
-                                        value: 'trash',
-                                        child: Text('In den Papierkorb'),
-                                      ),
-                                    ],
-                                  ],
+                      ),
+                      subtitle: Text(
+                        _recheckAll ||
+                                _invalidated.contains(
+                                  revision.document.ref.messageId,
                                 )
-                              : null,
-                        ),
+                            ? 'Neuprüfung erforderlich'
+                            : row.status == RemoteManifestStatus.conflict
+                            ? 'Konkurrierende Version · ${localizations.formatMediumDate(revision.manifest.uploaded.toLocal())}'
+                            : _fileIssues[revision.document.ref] ??
+                                  '${revision.manifest.size} Bytes · ${_contentVerified.contains(revision.document.ref) ? 'Entschlüsselbar' : 'Manifest entschlüsselt'}',
+                      ),
+                      selected:
+                          _selecting && _selectedFiles.contains(row.objectId),
+                      onTap: _busy || !_online
+                          ? null
+                          : _selecting
+                          ? () => setState(() {
+                              if (!_selectedFiles.remove(row.objectId)) {
+                                _selectedFiles.add(row.objectId);
+                              }
+                            })
+                          : () => _restore(revision.document),
+                      trailing: _canRestore
+                          ? PopupMenuButton<String>(
+                              enabled:
+                                  !_busy && _online && !widget.topic.isClosed,
+                              tooltip: 'Dateiaktionen',
+                              onSelected: (action) {
+                                switch (action) {
+                                  case 'folder':
+                                    _transferItems([row.objectId], copy: false);
+                                  case 'copy':
+                                    _transferItems([row.objectId], copy: true);
+                                  case 'trash':
+                                    _trashFiles([row.objectId]);
+                                  case 'select':
+                                    setState(() {
+                                      _selecting = true;
+                                      _selectedFiles.add(row.objectId);
+                                    });
+                                  case 'rename'
+                                      when widget.folderSession != null:
+                                    _queueRename(
+                                      row.objectId,
+                                      revision.fingerprint,
+                                      revision.manifest.name,
+                                    );
+                                  default:
+                                    _changeManifest(
+                                      revision,
+                                      remove: action == 'delete',
+                                    );
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                if (_canEditFolders)
+                                  const PopupMenuItem(
+                                    value: 'folder',
+                                    child: Text('In Ordner verschieben'),
+                                  ),
+                                const PopupMenuItem(
+                                  value: 'rename',
+                                  child: Text('Umbenennen'),
+                                ),
+                                if (widget.folderSession == null)
+                                  const PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text('Manifest löschen'),
+                                  ),
+                                if (_canEditFolders) ...[
+                                  const PopupMenuItem(
+                                    value: 'copy',
+                                    child: Text('Kopieren'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'select',
+                                    child: Text('Auswählen'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'trash',
+                                    child: Text('In den Papierkorb'),
+                                  ),
+                                ],
+                              ],
+                            )
+                          : null,
+                    ),
               if (_selectedDirect.isNotEmpty &&
                   _canUpload &&
                   widget.catalog != null)
@@ -2540,25 +2588,42 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                     '${_selectedDirect.length} Dateien verschlüsseln',
                   ),
                 ),
-              for (final row in direct) _directTile(row, online: _online),
+              for (final row in directPage) _directTile(row, online: _online),
               if (_logicalFiles.isEmpty &&
                   _files.isEmpty &&
-                  direct.isEmpty &&
+                  directPage.isEmpty &&
+                  _viewPage == 0 &&
                   _finished &&
                   !_busy)
                 const Text('Keine Dateien gefunden.'),
-              if (_logicalFiles.isEmpty && !_gallery)
-                for (final document in documents)
-                  ListTile(
-                    leading: const Icon(Icons.insert_drive_file_outlined),
-                    title: const Text('Verschlüsselte Datei'),
-                    onTap: _busy || !_online || !_canRestore
-                        ? null
-                        : () => _restore(document),
-                    subtitle: Text(
-                      localizations.formatMediumDate(document.sentAt.toLocal()),
-                    ),
+              for (final document in documents)
+                ListTile(
+                  leading: const Icon(Icons.insert_drive_file_outlined),
+                  title: const Text('Verschlüsselte Datei'),
+                  onTap: _busy || !_online || !_canRestore
+                      ? null
+                      : () => _restore(document),
+                  subtitle: Text(
+                    localizations.formatMediumDate(document.sentAt.toLocal()),
                   ),
+                ),
+              if (_viewPage > 0 || hasNext)
+                Wrap(
+                  children: [
+                    TextButton(
+                      onPressed: _busy || _viewPage == 0
+                          ? null
+                          : () => setState(() => _viewPage--),
+                      child: const Text('Vorherige Seite'),
+                    ),
+                    TextButton(
+                      onPressed: _busy || !hasNext
+                          ? null
+                          : () => setState(() => _viewPage++),
+                      child: const Text('Nächste Seite'),
+                    ),
+                  ],
+                ),
               if (_online && !_finished)
                 TextButton(
                   onPressed: _busy ? null : () => _run(_page),

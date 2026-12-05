@@ -813,8 +813,10 @@ final class TelegramRestoreJobs {
             StorageTransportProblem.malformedResponse,
           );
         }
-        await wire.checkCacheWrite();
-        catalog.putPage(page.items);
+        if (page.items.isNotEmpty) {
+          await wire.checkCacheWrite();
+          catalog.putPage(page.items);
+        }
         cursor = next;
       } while (cursor != null &&
           (manifestBoundary == null || cursor > manifestBoundary));
@@ -848,8 +850,11 @@ final class TelegramRestoreJobs {
               afterMessage: input.reconcile ? null : marker?.direct,
             )
           : null;
-      await wire.checkCacheWrite();
-      catalog.writeSyncMarker((manifest: latestManifest, direct: latestDirect));
+      final nextMarker = (manifest: latestManifest, direct: latestDirect);
+      if (nextMarker != marker) {
+        await wire.checkCacheWrite();
+        catalog.writeSyncMarker(nextMarker);
+      }
     } finally {
       catalog.close();
     }

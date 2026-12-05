@@ -361,6 +361,7 @@ final class ForumFolderSession {
       final payload = await _uploadPayload(candidate.id, candidate.size);
       final exists = await payload.file.exists();
       await _inQueue(() async {
+        if (_activeUpload != null || locked()) return;
         for (final item in _uploads) {
           if (item.id != candidate.id) continue;
           final topic = resolveTopic(item.topic);

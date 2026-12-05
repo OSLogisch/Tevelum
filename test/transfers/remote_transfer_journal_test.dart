@@ -97,7 +97,10 @@ void main() {
       await session.loadLocal();
       await session.refreshTopics(null);
       await session.refreshMetadata(null);
-      await session.drainUploads(cancelled: () => false);
+      await Future.wait([
+        session.drainUploads(cancelled: () => false),
+        session.drainUploads(cancelled: () => false),
+      ]);
       expect(session.pendingUploads, isEmpty);
       expect(storage.media, ['${id}_000001.tvlf', '$id.tvlm']);
       expect(await file.exists(), isFalse);

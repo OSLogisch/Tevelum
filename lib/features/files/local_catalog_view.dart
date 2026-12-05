@@ -238,12 +238,9 @@ class LocalCatalogViewState extends State<LocalCatalogView> {
       );
     }
     // Folders sort before files. Continue each list using its own cursor.
-    final lastFolder = previous
-        .where((row) => row.kind == CatalogItemKind.folder)
-        .lastOrNull;
-    final lastFile = previous
-        .where((row) => row.kind == CatalogItemKind.file)
-        .lastOrNull;
+    final last = previous.lastOrNull;
+    final lastFolder = last?.kind == CatalogItemKind.folder ? last : null;
+    final lastFile = last?.kind == CatalogItemKind.file ? last : null;
     final folders = lastFile == null
         ? await catalog.children(
             CatalogItemKind.folder,

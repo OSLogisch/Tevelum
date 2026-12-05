@@ -16,12 +16,16 @@ import 'package:tevelum/services/local_vault.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 const _folders = 10;
-const _files = 9990;
+const _entries = int.fromEnvironment(
+  'TEVELUM_BENCH_ENTRIES',
+  defaultValue: 10000,
+);
+const _files = _entries - _folders;
 const _password = 'synthetic benchmark vault password';
 
 void main() {
   test(
-    'measure the first local catalog page with 10,000 entries',
+    'measure local catalog navigation and search with $_entries entries',
     () async {
       final root = await Directory.systemTemp.createTemp(
         'tevelum-catalog-bench-',
@@ -78,6 +82,14 @@ void main() {
         final unlock = watch.elapsedMicroseconds;
         try {
           final first = await _measurePage(catalog);
+          final searchWatch = Stopwatch()..start();
+          final matches = await catalog.search('Document 99');
+          searchWatch.stop();
+          expect(matches, isNotEmpty);
+          expect(
+            matches.every((row) => row.name.startsWith('Document 99')),
+            isTrue,
+          );
           final warm = [
             for (var sample = 0; sample < 10; sample++)
               await _measurePage(catalog),
@@ -87,6 +99,8 @@ void main() {
               'run': run,
               'unlockUs': unlock,
               'firstPageUs': first,
+              'searchUs': searchWatch.elapsedMicroseconds,
+              'processRssBytes': ProcessInfo.currentRss,
               'warmPageUs': warm,
             }),
           );
@@ -109,7 +123,7 @@ void main() {
         db.dispose();
       }
     },
-    timeout: const Timeout(Duration(minutes: 5)),
+    timeout: const Timeout(Duration(minutes: 20)),
   );
 }
 

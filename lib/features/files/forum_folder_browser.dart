@@ -46,6 +46,8 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   bool _online = false;
   bool _busy = false;
   bool _refreshPending = false;
+  bool _reconcilePending = false;
+  bool _reconciling = false;
   Future<void>? _syncing;
   DateTime? _lastSync;
   String? _progress;
@@ -131,16 +133,26 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
   }
 
   Future<void> sync({bool reconcile = false}) {
+    if (!mounted) return Future<void>.value();
     final running = _syncing;
-    if (running != null) return running;
+    if (running != null) {
+      if (reconcile && !_reconciling) _reconcilePending = true;
+      return running;
+    }
     if (_busy) {
       _refreshPending = true;
+      _reconcilePending = _reconcilePending || reconcile;
       return Future<void>.value();
     }
-    final run = _sync(reconcile: reconcile);
+    _reconciling = reconcile || _reconcilePending;
+    _reconcilePending = false;
+    final run = _sync(reconcile: _reconciling);
     return _syncing = run.whenComplete(() {
       _syncing = null;
-      if (mounted) setState(() {});
+      _reconciling = false;
+      if (!mounted) return;
+      setState(() {});
+      if (_reconcilePending) unawaited(sync(reconcile: true));
     });
   }
 
