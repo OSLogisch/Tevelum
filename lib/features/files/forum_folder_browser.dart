@@ -130,7 +130,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
     }
   }
 
-  Future<void> sync({bool reconcile = true}) {
+  Future<void> sync({bool reconcile = false}) {
     final running = _syncing;
     if (running != null) return running;
     if (_busy) {
@@ -826,7 +826,7 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
               IconButton(
                 tooltip: 'Ordner synchronisieren',
                 icon: const Icon(Icons.sync),
-                onPressed: sync,
+                onPressed: () => sync(reconcile: true),
               ),
             ],
           ),

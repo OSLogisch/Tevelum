@@ -132,7 +132,8 @@ class LocalCatalogViewState extends State<LocalCatalogView> {
 
   Future<void> startSync() => _catalog == null ? _unlock() : sync();
 
-  Future<void> sync() async => _forumBrowser.currentState?.sync();
+  Future<void> sync() async =>
+      _forumBrowser.currentState?.sync(reconcile: true);
 
   Future<void> _act(Future<void> Function() run) async {
     if (_busy) return;
