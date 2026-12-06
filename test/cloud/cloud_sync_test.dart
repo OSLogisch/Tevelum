@@ -3,7 +3,10 @@ library;
 
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tevelum/features/cloud/cloud_files.dart';
+import 'package:tevelum/features/cloud/cloud_style.dart';
 import 'package:tevelum/services/cloud_metadata.dart';
 import 'package:tevelum/services/cloud_sync.dart';
 import 'package:tevelum/services/cloud_tree.dart';
@@ -151,7 +154,7 @@ void main() {
       final grandchild = await session.createFolder('Sommer', parentId: child);
       final second = await session.createFolder('Archiv');
       expect(transport.topics, hasLength(2));
-      expect(transport.topics, isNot(contains('Bilder')));
+      expect(transport.topics, ['Bilder', 'Archiv']);
 
       await session.move(child, parentId: second);
       expect(session.tree.breadcrumbs(grandchild).map((entry) => entry.name), [
@@ -179,6 +182,91 @@ void main() {
       expect(restored.tree.entries[copy]!.name, 'Reisen');
     },
   );
+
+  testWidgets('CloudFiles follows native forum topics', (tester) async {
+    final directory = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('cloud-topic-ui-'),
+    ))!;
+    addTearDown(() => directory.delete(recursive: true));
+    final transport = _History(directory);
+    final session = (await tester.runAsync(() async {
+      final sodium = await LocalVault.openSodium();
+      final key = TvlVaultCrypto(sodium).createMasterKey();
+      final codec = CloudMetadataCodec(
+        sodium,
+        chatId: topic.scope.chatId,
+        topicId: topic.topicId,
+      );
+      final sync = CloudSync(
+        transport,
+        topic,
+        codec,
+        directory: () async => directory,
+      );
+      final vault = CloudVaultSession(transport, sync, codec, key);
+      key.dispose();
+      await vault.saveProfile(
+        CloudVaultProfile(name: 'Tresor', icon: 0, color: 0xffdcff37),
+      );
+      await transport.createTopic(topic.scope, 'Leere Ablage');
+      await transport.createTopic(topic.scope, '_backend');
+      await vault.refresh();
+      return vault;
+    }))!;
+    addTearDown(session.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: cloudTheme(),
+        home: Scaffold(
+          body: CloudFiles(
+            session: session,
+            record: const CloudVaultRecord(
+              id: 'fixture',
+              topic: topic,
+              name: 'Tresor',
+              icon: 0,
+              color: 0xffdcff37,
+            ),
+            local: const LocalVault(),
+            onBack: () {},
+            onLock: () {},
+            onEdit: () {},
+            connected: true,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Leere Ablage'), findsOneWidget);
+    expect(find.text('_backend'), findsNothing);
+    final root = session.tree.childrenOf(null).single;
+    final ref = (scope: topic.scope, topicId: root.topicId!);
+
+    await tester.runAsync(() async {
+      await session.createFolder('Unterordner', parentId: root.id);
+      await session.rename(root.id, 'In Tevelum benannt');
+      expect((await transport.inspectTopic(ref)).name, 'In Tevelum benannt');
+      expect(transport.topics, hasLength(2));
+      await transport.renameTopic(ref, 'In Telegram benannt');
+      transport.omittedTopic = ref.topicId;
+      await session.refresh();
+    });
+    await tester.pump();
+    expect(find.text('In Telegram benannt'), findsOneWidget);
+    expect(session.tree.entries[root.id]!.topicId, ref.topicId);
+    await tester.tap(find.text('In Telegram benannt'));
+    await tester.pumpAndSettle();
+    expect(find.text('Unterordner'), findsOneWidget);
+
+    await tester.runAsync(() async {
+      transport._additionalTopics.removeWhere((item) => item.ref == ref);
+      await session.refresh();
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('In Telegram benannt'), findsNothing);
+    expect(find.text('Unterordner'), findsNothing);
+    expect(session.tree.entries, contains(root.id));
+    expect(transport.topics, hasLength(2));
+  });
 
   test(
     'recovers paginated history and fetches only new metadata on refresh',
@@ -247,7 +335,8 @@ void main() {
   );
 }
 
-final class _History implements StorageTransport, CloudMetadataHistory {
+final class _History
+    implements StorageTransport, CloudMetadataHistory, StorageTopicLookup {
   _History(this.directory);
 
   final Directory directory;
@@ -257,6 +346,7 @@ final class _History implements StorageTransport, CloudMetadataHistory {
   final releases = <int>[];
   final topics = <String>[];
   final _additionalTopics = <StorageTopic>[];
+  int? omittedTopic;
 
   @override
   Stream<StorageChange> changes(StorageScope scope) => const Stream.empty();
@@ -286,8 +376,26 @@ final class _History implements StorageTransport, CloudMetadataHistory {
       isHidden: false,
       isOwned: true,
     ),
-    ..._additionalTopics,
+    ..._additionalTopics.where((item) => item.ref.topicId != omittedTopic),
   ], null);
+
+  @override
+  Future<StorageTopic> inspectTopic(StorageTopicRef ref) async =>
+      _additionalTopics.where((item) => item.ref == ref).firstOrNull ??
+      (throw const StorageTransportException(StorageTransportProblem.notFound));
+
+  @override
+  Future<void> renameTopic(StorageTopicRef ref, String name) async {
+    final previous = await inspectTopic(ref);
+    _additionalTopics[_additionalTopics.indexOf(previous)] = StorageTopic(
+      ref: ref,
+      name: name,
+      isGeneral: previous.isGeneral,
+      isClosed: previous.isClosed,
+      isHidden: previous.isHidden,
+      isOwned: previous.isOwned,
+    );
+  }
 
   @override
   Future<StorageTopic> createTopic(StorageScope scope, String name) async {

@@ -235,6 +235,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
   Future<CloudVaultSession?> _unlock(
     CloudVaultRecord record, {
     String? password,
+    bool discoverTopics = true,
   }) async {
     final storage = widget.telegram.storage;
     final authorization = _authorization;
@@ -245,7 +246,15 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
         setState(() => _notice = 'Verbinde das Telegram-Konto dieses Tresors.');
       return null;
     }
-    final session = await _store.unlock(storage, record, password: password);
+    final backupTopic = await widget.telegram.readBackupTopic();
+    if (!mounted || !identical(authorization, _authorization)) return null;
+    final session = await _store.unlock(
+      storage,
+      record,
+      password: password,
+      backupTopic: backupTopic,
+      discoverTopics: discoverTopics,
+    );
     if (!mounted || !identical(authorization, _authorization)) {
       await session.close();
       return null;
@@ -529,7 +538,11 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
   }
 
   Future<void> _migrate(CloudVaultRecord record, String password) async {
-    final session = await _unlock(record, password: password);
+    final session = await _unlock(
+      record,
+      password: password,
+      discoverTopics: false,
+    );
     if (session == null) return;
     final legacy = await LocalCatalog.unlock(widget.local, password);
     try {

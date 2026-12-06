@@ -62,7 +62,7 @@ class _CloudFilesState extends State<CloudFiles> {
     super.initState();
     _updates = widget.session.updates.listen((_) {
       if (!mounted) return;
-      if (_folder != null && !_tree.entries.containsKey(_folder)) {
+      if (_folder != null && !_tree.isVisible(_folder!)) {
         _navigate(null);
       } else {
         setState(() {});
@@ -95,10 +95,10 @@ class _CloudFilesState extends State<CloudFiles> {
     try {
       await operation();
       if (!mounted) return;
-      if (_folder != null && !_tree.entries.containsKey(_folder)) {
+      if (_folder != null && !_tree.isVisible(_folder!)) {
         _navigate(
           ancestors.reversed
-              .where((entry) => _tree.entries.containsKey(entry.id))
+              .where((entry) => _tree.isVisible(entry.id))
               .firstOrNull
               ?.id,
         );
@@ -249,7 +249,7 @@ class _CloudFilesState extends State<CloudFiles> {
   });
 
   Future<String?> _chooseDestination({CloudEntry? entry}) {
-    final folders = _tree.entries.values.where(
+    final folders = _tree.visibleEntries.where(
       (folder) =>
           folder.isFolder &&
           (entry == null ||
@@ -288,8 +288,8 @@ class _CloudFilesState extends State<CloudFiles> {
   List<CloudEntry> _entries() {
     final query = _search.text.trim().toLowerCase();
     final list = query.isEmpty
-        ? _tree.childrenOf(_folder).toList()
-        : _tree.entries.values
+        ? _tree.visibleChildrenOf(_folder).toList()
+        : _tree.visibleEntries
               .where(
                 (entry) =>
                     entry.name.toLowerCase().contains(query) &&

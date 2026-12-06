@@ -111,6 +111,8 @@ final class CloudTree {
   final _entries = <String, CloudEntry>{};
   final _children = <String?, Set<String>>{};
   final _topics = <int, String>{};
+  final _claimedTopics = <int>{};
+  final _unavailableTopics = <int>{};
   final _revisions = <String, int>{};
   final _folderTotals = <String, ({int files, int bytes})>{};
   final _seen = <String>{};
@@ -127,6 +129,26 @@ final class CloudTree {
 
   int? revisionOf(String id) =>
       _entries.containsKey(id) ? _revisions[id] : null;
+  bool hasTopicHistory(int topicId) => _claimedTopics.contains(topicId);
+
+  bool markTopicUnavailable(int topicId) => _unavailableTopics.add(topicId);
+
+  bool isVisible(String id) {
+    final initial = _entries[id];
+    if (initial == null) return false;
+    var entry = initial;
+    while (entry.parentId != null) {
+      entry = _entries[entry.parentId]!;
+    }
+    return !_unavailableTopics.contains(entry.topicId);
+  }
+
+  Iterable<CloudEntry> get visibleEntries =>
+      _entries.values.where((entry) => isVisible(entry.id));
+
+  Iterable<CloudEntry> visibleChildrenOf(String? parentId) =>
+      childrenOf(parentId).where((entry) => isVisible(entry.id));
+
   bool hasOperation(String id) => _seen.contains(id);
   bool hasEntryHistory(String id) => _revisions.containsKey(id);
 
@@ -208,7 +230,10 @@ final class CloudTree {
       if (entry == null) continue;
       _entries[entry.id] = entry;
       (_children[entry.parentId] ??= {}).add(entry.id);
-      if (entry.topicId case final topic?) _topics[topic] = entry.id;
+      if (entry.topicId case final topic?) {
+        _topics[topic] = entry.id;
+        _claimedTopics.add(topic);
+      }
     }
   }
 

@@ -2,7 +2,7 @@ name: Native iOS and iPadOS unsigned package
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/tevelum-build11-step1]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:

@@ -32,7 +32,9 @@ final class CloudVaultSession {
     SecureKey master, {
     LocalVault? journal,
     bool watch = false,
-  }) : _journal = journal,
+    StorageTopicRef? backupTopic,
+  }) : _backupTopic = backupTopic,
+       _journal = journal,
        _master = master.copy() {
     if (watch) {
       _remote = _storage
@@ -45,6 +47,7 @@ final class CloudVaultSession {
   final CloudSync _sync;
   final CloudMetadataCodec _codec;
   final LocalVault? _journal;
+  final StorageTopicRef? _backupTopic;
   final SecureKey _master;
   Future<void> _pending = Future<void>.value();
   Future<void>? _closing;
@@ -58,14 +61,20 @@ final class CloudVaultSession {
   Stream<void> get updates => _updates.stream;
   String newGalleryId() => _codec.newId();
 
-  Future<void> refresh() => _run(() => _sync.refresh(_master));
+  Future<void> refresh({bool discoverTopics = true}) => _run(() async {
+    await _sync.refresh(_master);
+    if (discoverTopics && tree.profile != null) await _synchronizeTopics();
+  });
 
   void _scheduleRefresh(StorageChange change) {
     if (change.scope != scope ||
-        change.topicId != _sync.topic.topicId ||
-        change.kind != StorageChangeKind.document ||
-        _closing != null)
+        _closing != null ||
+        !(change.kind == StorageChangeKind.topic ||
+            change.kind == StorageChangeKind.removed ||
+            (change.kind == StorageChangeKind.document &&
+                change.topicId == _sync.topic.topicId))) {
       return;
+    }
     _refreshTimer?.cancel();
     _refreshTimer = Timer(const Duration(milliseconds: 400), () {
       if (_closing == null) {
@@ -78,7 +87,7 @@ final class CloudVaultSession {
   /// while leaving the old database, topic history and backups intact.
   Future<int> migrateLegacy(LocalCatalog legacy, {int? backupTopic}) => _mutate(
     () async {
-      final topics = await _legacyTopics();
+      final topics = await _listTopics();
       final placements = await legacy.topicPlacements(
         accountId: scope.accountId,
         chat: scope.chatId.toString(),
@@ -130,13 +139,13 @@ final class CloudVaultSession {
 
       var imported = 0;
       for (final topic in topics) {
-        if (topic.ref.topicId == _sync.topic.topicId ||
+        if (_isSystemTopic(topic) ||
             topic.ref.topicId == backupTopic ||
             topic.name.startsWith('tvl-') ||
             !CloudEntry.validName(topic.name)) {
           continue;
         }
-        final id = _codec.migrationId(_master, 'topic:${topic.ref.topicId}');
+        final id = _topicEntryId(topic.ref.topicId);
         if (!tree.hasEntryHistory(id)) {
           final parent =
               migrated[placements[topic.ref.topicId.toString()]?.parent];
@@ -187,18 +196,104 @@ final class CloudVaultSession {
     },
   );
 
-  Future<List<StorageTopic>> _legacyTopics() async {
-    final topics = <StorageTopic>[];
+  Future<List<StorageTopic>> _listTopics() async {
+    final topics = <int, StorageTopic>{};
     StorageTopicCursor? cursor;
     final pages = <StorageTopicCursor>{};
     do {
       final page = await _storage.listTopics(scope, cursor: cursor);
-      if (page.items.any((topic) => topic.ref.scope != scope)) throw _conflict;
-      topics.addAll(page.items);
+      for (final topic in page.items) {
+        final id = topic.ref.topicId;
+        if (topic.ref.scope != scope || id <= 0) throw _conflict;
+        topics[id] = topic;
+      }
       cursor = page.next;
       if (cursor != null && !pages.add(cursor)) throw _conflict;
     } while (cursor != null);
-    return topics;
+    return topics.values.toList();
+  }
+
+  Future<void> _synchronizeTopics() async {
+    final topics = {
+      for (final topic in await _listTopics()) topic.ref.topicId: topic,
+    };
+    final roots = tree.childrenOf(null).toList(growable: false);
+    final lookup = _storage;
+    // Forum pagination can omit a topic while its order changes. Confirm
+    // absence by ID before recording any removal.
+    if (lookup is StorageTopicLookup) {
+      for (final root in roots) {
+        final id = root.topicId!;
+        if (topics.containsKey(id)) continue;
+        final ref = (scope: scope, topicId: id);
+        try {
+          final topic = await (lookup as StorageTopicLookup).inspectTopic(ref);
+          if (topic.ref != ref) throw _conflict;
+          topics[id] = topic;
+        } on StorageTransportException catch (error) {
+          if (error.problem != StorageTransportProblem.notFound) rethrow;
+        }
+      }
+    }
+
+    var visibilityChanged = false;
+    for (final root in roots) {
+      final topic = topics[root.topicId];
+      if ((topic == null && lookup is StorageTopicLookup) ||
+          (topic != null && _isSystemTopic(topic))) {
+        visibilityChanged = tree.markTopicUnavailable(root.topicId!) ||
+            visibilityChanged;
+      }
+    }
+    if (visibilityChanged) _updates.add(null);
+
+    for (final root in roots) {
+      final topic = topics[root.topicId];
+      if (topic != null &&
+          tree.isVisible(root.id) &&
+          !_provisionalName.hasMatch(topic.name)) {
+        final name = _folderName(topic.name);
+        if (name != root.name) await _renameEntry(root, name);
+      }
+    }
+
+    final imports = [
+      for (final topic in topics.values)
+        if (!_isSystemTopic(topic) &&
+            !_provisionalName.hasMatch(topic.name) &&
+            !tree.hasTopicHistory(topic.ref.topicId) &&
+            !tree.hasEntryHistory(_topicEntryId(topic.ref.topicId)))
+          CloudEdit.put(
+            CloudEntry(
+              id: _topicEntryId(topic.ref.topicId),
+              name: _folderName(topic.name),
+              topicId: topic.ref.topicId,
+            ),
+          ),
+    ];
+    const batch = 128;
+    for (var offset = 0; offset < imports.length; offset += batch) {
+      await _publish(imports.skip(offset).take(batch).toList());
+    }
+  }
+
+  bool _isSystemTopic(StorageTopic topic) =>
+      topic.ref == _sync.topic ||
+      topic.ref == _backupTopic ||
+      topic.isGeneral ||
+      topic.isHidden ||
+      topic.name == '_backend' ||
+      topic.name == 'Tevelum Vault Index';
+
+  String _topicEntryId(int topicId) =>
+      _codec.migrationId(_master, 'topic:$topicId');
+
+  static final _provisionalName = RegExp(r'^tvl-[a-f0-9]{32}$');
+
+  static String _folderName(String name) {
+    if (CloudEntry.validName(name)) return name;
+    final safe = name.replaceAll(RegExp(r'[/\\\x00-\x1f]'), '_');
+    return CloudEntry.validName(safe) ? safe : '_';
   }
 
   Future<void> upload({
@@ -351,8 +446,8 @@ final class CloudVaultSession {
       _mutate(() async {
         _checkName(name);
         _checkParent(parentId);
-        final id = _codec.newId();
-        final topic = parentId == null ? await _createTopic(id) : null;
+        final topic = parentId == null ? await _createNamedTopic(name) : null;
+        final id = topic == null ? _codec.newId() : _topicEntryId(topic);
         await _publish([
           CloudEdit.put(
             CloudEntry(id: id, name: name, parentId: parentId, topicId: topic),
@@ -377,22 +472,28 @@ final class CloudVaultSession {
     return id;
   });
 
-  Future<void> rename(String id, String name) => _mutate(() {
+  Future<void> rename(String id, String name) => _mutate(() async {
     _checkName(name);
     final entry = _entry(id);
-    return _publish([
+    if (entry.topicId case final topicId?) {
+      _checkTopicName(name);
+      await _storage.renameTopic((scope: scope, topicId: topicId), name);
+    }
+    if (entry.name != name) await _renameEntry(entry, name);
+  });
+
+  Future<void> _renameEntry(CloudEntry entry, String name) => _publish([
       CloudEdit.put(
         CloudEntry(
-          id: id,
+          id: entry.id,
           name: name,
           parentId: entry.parentId,
           topicId: entry.topicId,
           file: entry.file,
         ),
-        expected: tree.revisionOf(id),
+        expected: tree.revisionOf(entry.id),
       ),
     ]);
-  });
 
   Future<void> move(String id, {String? parentId}) => _mutate(() async {
     final entry = _entry(id);
@@ -511,18 +612,38 @@ final class CloudVaultSession {
     }
   }
 
-  Future<int> _createTopic(String id) async {
-    final topic = await _storage.createTopic(_sync.topic.scope, 'tvl-$id');
+  Future<int> _createTopic(String id) => _provisionTopic('tvl-$id');
+
+  Future<int> _createNamedTopic(String name) {
+    _checkTopicName(name);
+    return _provisionTopic(name);
+  }
+
+  Future<int> _provisionTopic(String name) async {
+    final topic = await _storage.createTopic(scope, name);
     if (topic.ref.scope != _sync.topic.scope ||
-        topic.ref.topicId == _sync.topic.topicId ||
-        topic.isGeneral ||
-        topic.isHidden ||
+        topic.ref.topicId <= 0 ||
+        tree.hasTopicHistory(topic.ref.topicId) ||
+        _isSystemTopic(topic) ||
         topic.isClosed) {
       throw const StorageTransportException(
         StorageTransportProblem.malformedResponse,
       );
     }
     return topic.ref.topicId;
+  }
+
+  static void _checkTopicName(String name) {
+    final title = name.trim();
+    if (title.runes.length > 128 ||
+        title == '_backend' ||
+        title == 'Tevelum Vault Index' ||
+        _provisionalName.hasMatch(title)) {
+      throw const TvlException(
+        TvlErrorCode.invalidFormat,
+        'Invalid Telegram topic name',
+      );
+    }
   }
 
   static void _checkName(String name) {

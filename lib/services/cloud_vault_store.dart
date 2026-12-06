@@ -123,7 +123,7 @@ final class CloudVaultStore {
     final session = CloudVaultSession(storage, sync, codec, master);
     master.dispose();
     try {
-      await session.refresh();
+      await session.refresh(discoverTopics: false);
       if (session.tree.profile == null && initialProfile != null) {
         await session.saveProfile(initialProfile);
       }
@@ -156,6 +156,8 @@ final class CloudVaultStore {
     StorageTransport storage,
     CloudVaultRecord record, {
     String? password,
+    StorageTopicRef? backupTopic,
+    bool discoverTopics = true,
   }) async {
     final sodium = await LocalVault.openSodium();
     final master = password == null
@@ -185,9 +187,19 @@ final class CloudVaultStore {
         master,
         journal: _wrapper(record.topic.scope),
         watch: true,
+        backupTopic: backupTopic,
       );
-      await session.refresh();
+      await session.refresh(discoverTopics: false);
       if (session.tree.profile == null) throw _unavailable;
+      if (discoverTopics) {
+        try {
+          await session.refresh();
+        } on StorageTransportException {
+          // Keep the authenticated vault available if the forum scan fails.
+        } on TvlException {
+          // A concurrent edit can be reconciled on the next refresh.
+        }
+      }
       return session;
     } on Object {
       await session?.close();
