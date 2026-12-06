@@ -133,16 +133,25 @@ enum StorageTransportProblem {
 
 final class StorageTransportException implements Exception {
   const StorageTransportException(this.problem, {this.retryAfter})
-    : rejectedBeforeAcceptance = false;
+    : rejectedBeforeAcceptance = false,
+      downloadInUse = false;
+
+  const StorageTransportException.leasedDownload()
+    : problem = StorageTransportProblem.unavailable,
+      retryAfter = null,
+      rejectedBeforeAcceptance = false,
+      downloadInUse = true;
 
   /// A correlated response rejected the dispatch before accepting a message.
   const StorageTransportException.sendRateLimited({this.retryAfter})
     : problem = StorageTransportProblem.rateLimited,
-      rejectedBeforeAcceptance = true;
+      rejectedBeforeAcceptance = true,
+      downloadInUse = false;
 
   final StorageTransportProblem problem;
   final Duration? retryAfter;
   final bool rejectedBeforeAcceptance;
+  final bool downloadInUse;
 
   @override
   String toString() => 'Storage transport: ${problem.name}';

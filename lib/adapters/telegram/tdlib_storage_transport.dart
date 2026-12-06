@@ -939,9 +939,7 @@ final class TdlibStorageTransport
     _requireScope(ref.topic.scope);
     final downloads = _downloads;
     if (downloads.containsKey(ref)) {
-      throw const StorageTransportException(
-        StorageTransportProblem.unavailable,
-      );
+      throw const StorageTransportException.leasedDownload();
     }
     final lease = _DownloadLease(_downloadOwner);
     downloads[ref] = lease;
@@ -965,9 +963,7 @@ final class TdlibStorageTransport
       // A second message can reference the same TDLib file. Do not let one
       // consumer delete it while another consumer still has it on loan.
       if (downloads.values.any((other) => other.fileId == candidate.fileId)) {
-        throw const StorageTransportException(
-          StorageTransportProblem.unavailable,
-        );
+        throw const StorageTransportException.leasedDownload();
       }
       lease.fileId = candidate.fileId;
       lease.direct =
@@ -1000,9 +996,7 @@ final class TdlibStorageTransport
         );
       }
       if (downloads.values.any((other) => other.path == actual)) {
-        throw const StorageTransportException(
-          StorageTransportProblem.unavailable,
-        );
+        throw const StorageTransportException.leasedDownload();
       }
       lease.path = actual;
       return File(actual);

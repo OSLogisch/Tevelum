@@ -455,7 +455,8 @@ void main() {
     await vault.create((await vault.prepare(_password)).wrapper);
     final catalog = await LocalCatalog.unlock(vault, _password);
     addTearDown(catalog.close);
-    final storage = _Transport(await root.createTemp('server-'));
+    final storage = _Transport(await root.createTemp('server-'))
+      ..serializeDownloads = true;
     final session = ForumFolderSession(storage, _topic.scope, catalog, vault);
     final scope = _topic.scope;
     final general = (scope: scope, topicId: 1);
@@ -489,6 +490,7 @@ void main() {
     final repeat = await send(general, batch.name, batch.bytes);
     final damaged = await send(general, batch.name, Uint8List(100));
     await session.refreshMetadata(null);
+    expect(storage.leaseConflicts, greaterThan(0));
     final distinct = storage.documents.values
         .where((doc) => doc.name.endsWith('.tvlb'))
         .toList();
@@ -1005,6 +1007,9 @@ final class _Transport
   int reuses = 0;
   bool pause = false;
   int _nextId = 0;
+  bool serializeDownloads = false;
+  int leaseConflicts = 0;
+  StorageDocumentRef? downloadLease;
   final removed = <String>[];
 
   @override
@@ -1206,10 +1211,21 @@ final class _Transport
   Future<File> downloadDocument(
     StorageDocumentRef ref, {
     bool includeNonstandardName = false,
-  }) async => File('${server.path}/${ref.messageId}');
+  }) async {
+    if (serializeDownloads) {
+      if (downloadLease != null) {
+        leaseConflicts++;
+        throw const StorageTransportException.leasedDownload();
+      }
+      downloadLease = ref;
+    }
+    return File('${server.path}/${ref.messageId}');
+  }
 
   @override
-  Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {}
+  Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {
+    if (downloadLease == ref) downloadLease = null;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

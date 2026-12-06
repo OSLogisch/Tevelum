@@ -1220,17 +1220,27 @@ final class ForumFolders {
       if (record != null) pending[id] = record;
     }
 
+    Future<void> flush() async {
+      try {
+        await Future.wait(window.map(read));
+      } on StorageTransportException catch (error) {
+        if (!error.downloadInUse) rethrow;
+        // Forwarded messages may share a TDLib file lease.
+        for (final document in window) {
+          await read(document);
+        }
+      }
+      window.clear();
+    }
+
     await for (final document in transport.listNewestFirst()) {
       final id = int.parse(document.id);
       if (id <= _lastScanned) break;
       if (id > latest) latest = id;
       window.add(document);
-      if (window.length == 2) {
-        await Future.wait(window.map(read));
-        window.clear();
-      }
+      if (window.length == 2) await flush();
     }
-    await Future.wait(window.map(read));
+    if (window.isNotEmpty) await flush();
     for (final entry in pending.entries) {
       switch (entry.value) {
         case final ForumChangeBatch batch:

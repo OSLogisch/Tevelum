@@ -291,7 +291,21 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           }
         }
 
-        await Future.wait([for (var i = index; i < end; i++) sync(i)]);
+        try {
+          await Future.wait([for (var i = index; i < end; i++) sync(i)]);
+        } on StorageTransportException catch (error) {
+          if (!error.downloadInUse) rethrow;
+          if (cancelled() ||
+              await workspace.readGroup() != scope ||
+              cancelled()) {
+            return;
+          }
+          stopped = false;
+          // Different topics can reference the same underlying TDLib file.
+          for (var i = index; i < end; i++) {
+            await sync(i);
+          }
+        }
       }
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;

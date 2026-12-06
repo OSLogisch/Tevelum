@@ -121,12 +121,13 @@ TdlibJson _message(
   },
 };
 
-Matcher _problem(StorageTransportProblem problem) =>
-    isA<StorageTransportException>().having(
-      (e) => e.problem,
-      'problem',
-      problem,
-    );
+TypeMatcher<StorageTransportException> _problem(
+  StorageTransportProblem problem,
+) => isA<StorageTransportException>().having(
+  (e) => e.problem,
+  'problem',
+  problem,
+);
 
 Future<File> _staged() async {
   final directory = await Directory.systemTemp.createTemp('tvl-transport-');
@@ -835,7 +836,11 @@ void main() {
       );
       await expectLater(
         other.downloadDocument(alias),
-        throwsA(_problem(StorageTransportProblem.unavailable)),
+        throwsA(
+          _problem(
+            StorageTransportProblem.unavailable,
+          ).having((error) => error.downloadInUse, 'active lease', isTrue),
+        ),
       );
       activeFileId = 11;
       final requestsBeforeRelease = wire.calls.length;
