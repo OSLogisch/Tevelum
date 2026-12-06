@@ -127,6 +127,7 @@ void main() {
                   objectId: Uint8List.fromList(List.filled(16, 0xaa)),
                   masterKey: key,
                 )
+                .cast<List<int>>()
                 .pipe(staged.openWrite());
             manifest = await (await storage.sendDocument(
               folder.ref,
@@ -171,6 +172,56 @@ void main() {
       },
     );
   }
+
+  test('recovers a deleted change while keeping surviving metadata', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'partial-index-loss-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final storage = _History(directory);
+    final local = LocalVault(directory: () async => directory);
+    final store = CloudVaultStore(local);
+    const password = 'Fixture password';
+    final record = await store.attach(
+      storage,
+      topic.scope,
+      setup: await local.prepare(password),
+      password: password,
+      initialProfile: CloudVaultProfile(
+        name: 'Tresor',
+        icon: 2,
+        color: 0xffdcff37,
+      ),
+    );
+    final before = await store.unlock(storage, record, password: password);
+    await before.createFolder('Archiv');
+    await before.close();
+    final original = storage.documents.first;
+    storage.documents.removeLast();
+
+    final recovered = await store.unlock(
+      storage,
+      record,
+      password: password,
+      confirmRecovery: (empty) async {
+        expect(empty, isFalse);
+        expect(storage.documents, [original]);
+        return true;
+      },
+    );
+    expect(recovered.tree.childrenOf(null).single.name, 'Archiv');
+    expect(storage.documents.first, original);
+    await recovered.close();
+
+    final reopened = await store.unlock(
+      storage,
+      record,
+      password: password,
+      confirmRecovery: (_) async => throw StateError('Unexpected recovery'),
+    );
+    expect(reopened.tree.childrenOf(null).single.name, 'Archiv');
+    await reopened.close();
+  });
 
   test(
     'creates a vault on first use without a local support directory',
@@ -598,6 +649,14 @@ final class _History
     final document = candidates.first;
     return StoragePage([document], document.ref.messageId);
   }
+
+  @override
+  Future<StorageDocument> inspectDocument(
+    StorageDocumentRef ref, {
+    bool includeNonstandardName = false,
+  }) async =>
+      documents.where((document) => document.ref == ref).firstOrNull ??
+      (throw const StorageTransportException(StorageTransportProblem.notFound));
 
   @override
   Future<StoragePage<StorageDocument, int>> listDocuments(

@@ -265,6 +265,7 @@ final class CloudVaultSession {
     List<CloudEdit> edits,
     CloudVaultProfile fallback,
   ) async {
+    final expected = tree.profileRevision;
     const batch = 100;
     for (var offset = 0; offset < edits.length; offset += batch) {
       await _publish(edits.skip(offset).take(batch).toList());
@@ -273,10 +274,7 @@ final class CloudVaultSession {
       _master,
       _codec.newId(),
       const [],
-      profile: (
-        value: tree.profile ?? fallback,
-        expected: tree.profileRevision,
-      ),
+      profile: (value: fallback, expected: expected),
       recovered: true,
     );
   }

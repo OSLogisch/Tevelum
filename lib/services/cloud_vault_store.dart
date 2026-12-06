@@ -202,7 +202,12 @@ final class CloudVaultStore {
       try {
         await sync.refresh(master);
       } on StorageTransportException catch (error) {
-        if (error.problem != StorageTransportProblem.notFound) rethrow;
+        if (error.problem != StorageTransportProblem.notFound &&
+            error.problem != StorageTransportProblem.failed) {
+          rethrow;
+        }
+        // A history request can fail when the thread has been deleted.
+        // Require independent forum and topic evidence before recovery.
         topicMissing = await _confirmedMissingTopic(storage, record.topic);
         if (!topicMissing) rethrow;
       }
@@ -227,7 +232,11 @@ final class CloudVaultStore {
       }
 
       if (topicMissing || missing.isNotEmpty || sync.tree.profile == null) {
+        final cachedProfile = missing.any((id) => id > sync.tree.lastMessageId)
+            ? checkpoint.profile
+            : null;
         final fallback =
+            cachedProfile ??
             sync.lastAuthenticatedProfile ??
             checkpoint.profile ??
             CloudVaultProfile(
@@ -254,51 +263,63 @@ final class CloudVaultStore {
         }
         final empty = edits.isEmpty && sync.tree.entries.isEmpty;
         if (!await confirmRecovery(empty)) return session;
-        await session.close();
-        session = null;
-        if (topicMissing) {
-          if (!await _confirmedMissingTopic(storage, record.topic)) {
+        CloudVaultSession? writer;
+        try {
+          if (topicMissing) {
+            if (!await _confirmedMissingTopic(storage, record.topic)) {
+              throw _unavailable;
+            }
+            final group = await storage.inspectGroup(scope);
+            if (group.scope != scope ||
+                group.autoDelete != Duration.zero ||
+                !group.canSendDocuments) {
+              throw _unavailable;
+            }
+            var replacement = await _findTopic(storage, scope);
+            if (replacement == null) {
+              if (!group.canCreateTopics) throw _unavailable;
+              replacement = await storage.createTopic(scope, metadataTopic);
+            }
+            if (replacement.ref.scope != scope ||
+                replacement.ref == record.topic ||
+                replacement.isGeneral ||
+                replacement.isClosed ||
+                replacement.isHidden) {
+              throw _unavailable;
+            }
+            (sync, codec) = openIndex(replacement.ref);
+            await sync.refresh(master);
+            current = record.withTopic(replacement.ref);
+          }
+          writer = CloudVaultSession(
+            storage,
+            sync,
+            codec,
+            master,
+            journal: journal,
+            backupTopic: backupTopic,
+          );
+          // Rescan if a retry found an existing replacement index. Preserve its
+          // authenticated structure and use IDs derived for its new topic only.
+          final recovered = topicMissing ? await writer.scanRecovery() : edits;
+          if (empty != (recovered.isEmpty && sync.tree.entries.isEmpty)) {
             throw _unavailable;
           }
-          final group = await storage.inspectGroup(scope);
-          if (group.scope != scope ||
-              group.autoDelete != Duration.zero ||
-              !group.canSendDocuments) {
-            throw _unavailable;
-          }
-          var replacement = await _findTopic(storage, scope);
-          if (replacement == null) {
-            if (!group.canCreateTopics) throw _unavailable;
-            replacement = await storage.createTopic(scope, metadataTopic);
-          }
-          if (replacement.ref.scope != scope ||
-              replacement.ref == record.topic ||
-              replacement.isGeneral ||
-              replacement.isClosed ||
-              replacement.isHidden) {
-            throw _unavailable;
-          }
-          (sync, codec) = openIndex(replacement.ref);
-          await sync.refresh(master);
-          current = record.withTopic(replacement.ref);
+          await writer.restoreMetadata(
+            recovered,
+            topicMissing ? sync.tree.profile ?? fallback : fallback,
+          );
+          if (current.topic != record.topic) await _saveRecord(current);
+          onRecovered?.call(current);
+        } on StorageTransportException {
+          onRecoveryDeferred?.call();
+          return session;
+        } on TvlException {
+          onRecoveryDeferred?.call();
+          return session;
+        } finally {
+          await writer?.close();
         }
-        session = CloudVaultSession(
-          storage,
-          sync,
-          codec,
-          master,
-          journal: journal,
-          backupTopic: backupTopic,
-        );
-        // Rescan if a retry found an existing replacement index. Preserve its
-        // authenticated structure and use IDs derived for its new topic only.
-        final recovered = topicMissing ? await session.scanRecovery() : edits;
-        if (empty != (recovered.isEmpty && sync.tree.entries.isEmpty)) {
-          throw _unavailable;
-        }
-        await session.restoreMetadata(recovered, fallback);
-        if (current.topic != record.topic) await _saveRecord(current);
-        onRecovered?.call(current);
         await session.close();
         session = null;
       }
