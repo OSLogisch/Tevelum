@@ -260,22 +260,38 @@ class ForumFolderBrowserState extends State<ForumFolderBrowser> {
           (!restored && previous == null) ||
           (previous != null &&
               DateTime.now().difference(previous) >= const Duration(hours: 6));
-      final jobs = TelegramRestoreJobs(widget.vault, storage);
+      const parallelTopics = 2;
+      final jobs = List.generate(
+        parallelTopics,
+        (_) => TelegramRestoreJobs(widget.vault, storage),
+      );
       final topics = session.folders.topicIds
           .where((id) => !session.folders.isSystemTopic(id))
           .toList();
-      for (var index = 0; index < topics.length; index++) {
+      for (var index = 0; index < topics.length; index += parallelTopics) {
         if (cancelled() || await workspace.readGroup() != scope || cancelled())
           return;
+        final end = (index + parallelTopics).clamp(0, topics.length);
         setState(
-          () => _progress = 'Dateikatalog ${index + 1} von ${topics.length}',
+          () =>
+              _progress = 'Dateikatalog ${index + 1}–$end von ${topics.length}',
         );
-        await jobs.syncTopic(
-          catalog: widget.catalog,
-          topic: (scope: scope, topicId: topics[index]),
-          isCancelled: cancelled,
-          reconcile: full,
-        );
+        var stopped = false;
+        Future<void> sync(int i) async {
+          try {
+            await jobs[i - index].syncTopic(
+              catalog: widget.catalog,
+              topic: (scope: scope, topicId: topics[i]),
+              isCancelled: () => stopped || cancelled(),
+              reconcile: full,
+            );
+          } catch (_) {
+            stopped = true;
+            rethrow;
+          }
+        }
+
+        await Future.wait([for (var i = index; i < end; i++) sync(i)]);
       }
       if (cancelled() || await workspace.readGroup() != scope || cancelled())
         return;

@@ -7,6 +7,8 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 import 'package:unorm_dart/unorm_dart.dart' as unicode;
 
+import 'native_sqlite.dart';
+
 import '../../services/backup_service.dart';
 import '../../services/backup_snapshot.dart';
 import '../../services/storage_transport.dart';
@@ -70,7 +72,11 @@ final class CatalogRepository {
     this.workspace,
   );
 
-  static const _schemaVersion = 4;
+  static const _schemaVersion = 5;
+  static const _thumbnailBytes = 512 * 1024;
+  static const _thumbnailBudget = 32 * 1024 * 1024;
+  static const _thumbnailEntries = 512;
+  static const _thumbnailAge = Duration(days: 30);
   // The AEAD row layout stays at v1 across additive SQLite migrations.
   static const _rowSchemaVersion = 1;
   static const _keyCheckText = 'TVL1 catalog workspace';
@@ -109,8 +115,32 @@ final class CatalogRepository {
         installationId,
         TvlLocalKey.search,
       );
-      db = sqlite3.open(path);
-      _initialize(db, path);
+      Database connect(
+        String location, {
+        bool readOnly = false,
+        bool migrateBackups = false,
+      }) => openVaultDatabase(
+        location,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        readOnly: readOnly,
+        legacyBackupPrefix: migrateBackups ? '.catalog-v1-' : null,
+        verifyLegacy: (source) {
+          if (source.userVersion < 1 || source.userVersion > _schemaVersion) {
+            throw const CatalogException(CatalogError.unsupportedSchema);
+          }
+          CatalogRepository._(
+            source,
+            sodium,
+            rowKey,
+            searchKey!,
+            workspace,
+          )._verifyWorkspaceKey(allowCreate: false);
+        },
+      );
+      db = connect(path, migrateBackups: true);
+      _initialize(db, () => _backupBeforeMigration(path, connect));
       final repository = CatalogRepository._(
         db,
         sodium,
@@ -120,12 +150,68 @@ final class CatalogRepository {
       );
       repository._verifyWorkspaceKey();
       return repository;
+    } on VaultDatabaseException {
+      db?.dispose();
+      searchKey?.dispose();
+      rowKey.dispose();
+      throw const CatalogException(CatalogError.corrupt);
     } catch (_) {
       db?.dispose();
       searchKey?.dispose();
       rowKey.dispose();
       rethrow;
     }
+  }
+
+  Uint8List? readThumbnail(String id) {
+    _validateId(id);
+    return _write(() {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final rows = _db.select(
+        'SELECT bytes FROM thumbnails WHERE workspace = ? AND id = ? AND seen >= ?',
+        [workspace, id, now - _thumbnailAge.inMilliseconds],
+      );
+      if (rows.isEmpty) return null;
+      _db.execute(
+        'UPDATE thumbnails SET seen = ? WHERE workspace = ? AND id = ?',
+        [now, workspace, id],
+      );
+      return rows.single['bytes'] as Uint8List;
+    });
+  }
+
+  void writeThumbnail(String id, Uint8List bytes) {
+    _validateId(id);
+    if (bytes.isEmpty || bytes.length > _thumbnailBytes) return;
+    _write(() {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _db.execute('DELETE FROM thumbnails WHERE seen < ?', [
+        now - _thumbnailAge.inMilliseconds,
+      ]);
+      _db.execute(
+        'INSERT OR REPLACE INTO thumbnails (workspace, id, seen, bytes) VALUES (?, ?, ?, ?)',
+        [workspace, id, now, bytes],
+      );
+      final oldest = _db.select('''
+        SELECT workspace, id, length(bytes) AS size FROM thumbnails
+        ORDER BY seen DESC, workspace, id
+      ''');
+      var total = 0;
+      var kept = 0;
+      final remove = _db.prepare(
+        'DELETE FROM thumbnails WHERE workspace = ? AND id = ?',
+      );
+      try {
+        for (final row in oldest) {
+          total += row['size'] as int;
+          if (++kept > _thumbnailEntries || total > _thumbnailBudget) {
+            remove.execute([row['workspace'], row['id']]);
+          }
+        }
+      } finally {
+        remove.dispose();
+      }
+    });
   }
 
   static const _maxForumBytes = TvlHeader.maxMetadataBytes;
@@ -1027,12 +1113,18 @@ final class CatalogRepository {
     return depth;
   }
 
-  void _verifyWorkspaceKey() {
-    _write(() {
+  void _verifyWorkspaceKey({bool allowCreate = true}) {
+    void verify() {
       final rows = _db.select('SELECT key_check FROM workspaces WHERE id = ?', [
         workspace,
       ]);
       if (rows.isEmpty) {
+        if (!allowCreate) {
+          if (_db.select('SELECT 1 FROM workspaces LIMIT 1').isNotEmpty) {
+            throw const CatalogException(CatalogError.corrupt);
+          }
+          return;
+        }
         final check = _encrypt('workspaces', 'key_check', null, _keyCheckText);
         _db.execute('INSERT INTO workspaces (id, key_check) VALUES (?, ?)', [
           workspace,
@@ -1045,7 +1137,13 @@ final class CatalogRepository {
           throw const CatalogException(CatalogError.corrupt);
         }
       }
-    });
+    }
+
+    if (allowCreate) {
+      _write(verify);
+    } else {
+      verify();
+    }
   }
 
   void _bumpRevision() {
@@ -1120,29 +1218,21 @@ final class CatalogRepository {
     }
   }
 
-  static void _initialize(Database db, String path) {
+  static void _initialize(Database db, void Function() backupVersionOne) {
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA busy_timeout = 1500');
     db.execute('PRAGMA trusted_schema = OFF');
     _transaction(db, () {
       final version = db.userVersion;
       if (version == _schemaVersion) return;
-      if (version == 3) {
-        db.execute(_pendingSchema);
-        db.userVersion = _schemaVersion;
-        return;
-      }
-      if (version == 2) {
-        db.execute(_syncSchema);
-        db.execute(_pendingSchema);
-        db.userVersion = _schemaVersion;
-        return;
-      }
-      if (version == 1) {
-        _backupBeforeMigration(path);
-        db.execute(_backupSchema);
-        db.execute(_syncSchema);
-        db.execute(_pendingSchema);
+      if (version >= 1 && version < _schemaVersion) {
+        if (version == 1) {
+          backupVersionOne();
+          db.execute(_backupSchema);
+        }
+        if (version <= 2) db.execute(_syncSchema);
+        if (version <= 3) db.execute(_pendingSchema);
+        db.execute(_thumbnailSchema);
         db.userVersion = _schemaVersion;
         return;
       }
@@ -1158,12 +1248,25 @@ final class CatalogRepository {
       db.execute(_backupSchema);
       db.execute(_syncSchema);
       db.execute(_pendingSchema);
+      db.execute(_thumbnailSchema);
       db.userVersion = _schemaVersion;
     });
     db.execute('PRAGMA journal_mode = WAL');
     db.execute('PRAGMA synchronous = FULL');
     db.execute('PRAGMA wal_autocheckpoint = 256');
   }
+
+  static const _thumbnailSchema =
+      '''
+    CREATE TABLE thumbnails (
+      workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      id TEXT NOT NULL,
+      seen INTEGER NOT NULL,
+      bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND $_thumbnailBytes),
+      PRIMARY KEY (workspace, id)
+    ) WITHOUT ROWID;
+    CREATE INDEX thumbnails_seen ON thumbnails(seen DESC, workspace, id);
+  ''';
 
   static const _pendingSchema = '''
     CREATE TABLE forum_pending (
@@ -1195,14 +1298,17 @@ final class CatalogRepository {
     ) WITHOUT ROWID;
   ''';
 
-  static void _backupBeforeMigration(String path) {
+  static void _backupBeforeMigration(
+    String path,
+    Database Function(String, {bool readOnly}) connect,
+  ) {
     // The caller holds a RESERVED lock, preventing another writer from
     // changing the v1 source while the independent read connection copies it.
     final location = File(path).absolute;
     final folder = location.parent.createTempSync('.catalog-v1-');
     final target = '${folder.path}${Platform.pathSeparator}catalog.sqlite3';
     try {
-      final source = sqlite3.open(location.path, mode: OpenMode.readOnly);
+      final source = connect(location.path, readOnly: true);
       try {
         source.execute('VACUUM INTO ?', [target]);
       } finally {
@@ -1214,7 +1320,7 @@ final class CatalogRepository {
       } finally {
         backup.closeSync();
       }
-      final verified = sqlite3.open(target, mode: OpenMode.readOnly);
+      final verified = connect(target, readOnly: true);
       try {
         final check = verified.select('PRAGMA quick_check');
         if (verified.userVersion != 1 ||

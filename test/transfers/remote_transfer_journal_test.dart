@@ -447,6 +447,76 @@ void main() {
     },
   );
 
+  test('removes equivalent snapshots and exact batch repeats only', () async {
+    final root = await Directory.systemTemp.createTemp('metadata-retention-');
+    addTearDown(() => root.delete(recursive: true));
+    final directory = await root.createTemp('vault-');
+    final vault = LocalVault(directory: () async => directory);
+    await vault.create((await vault.prepare(_password)).wrapper);
+    final catalog = await LocalCatalog.unlock(vault, _password);
+    addTearDown(catalog.close);
+    final storage = _Transport(await root.createTemp('server-'));
+    final session = ForumFolderSession(storage, _topic.scope, catalog, vault);
+    final scope = _topic.scope;
+    final general = (scope: scope, topicId: 1);
+    await session.refreshTopics(null);
+    await session.refreshMetadata(null);
+    await session.maintainSnapshots();
+    await session.refreshMetadata(null);
+    final destination = session.folders.snapshotTopics.single.ref;
+
+    Future<StorageDocument> send(
+      StorageTopicRef topic,
+      String name,
+      Uint8List contents,
+    ) async {
+      final file = await File('${root.path}/$name').writeAsBytes(contents);
+      return (await storage.sendDocument(topic, file)).confirmed;
+    }
+
+    final change = ForumChangeBatch(
+      '${ForumChangeBatch.prefix}${'0' * 24}',
+      null,
+      [
+        (
+          before: null,
+          record: ForumFolderRecord.folder(3, _id, null, 'Kept', 0, 0),
+        ),
+      ],
+    );
+    final batch = await catalog.sealForumChanges(scope.chatId, change);
+    final original = await send(general, batch.name, batch.bytes);
+    final repeat = await send(general, batch.name, batch.bytes);
+    final damaged = await send(general, batch.name, Uint8List(100));
+    await session.refreshMetadata(null);
+    final distinct = storage.documents.values
+        .where((doc) => doc.name.endsWith('.tvlb'))
+        .toList();
+    final journal = await catalog.transferCheckpoint(scope);
+    final duplicates = <StorageDocument>[];
+    for (var i = 0; i < 3; i++) {
+      final sealed = await catalog.sealForumSnapshot(
+        scope,
+        session.folders.encodeState(),
+        journal: journal.encode(),
+      );
+      duplicates.add(await send(destination, sealed.name, sealed.bytes));
+    }
+    await session.maintainSnapshots();
+    expect(storage.documents, contains(original.ref));
+    expect(storage.documents, isNot(contains(repeat.ref)));
+    expect(storage.documents, contains(damaged.ref));
+    expect(storage.documents, isNot(contains(duplicates.first.ref)));
+    for (final copy in [...duplicates.skip(1), ...distinct]) {
+      expect(storage.documents, contains(copy.ref));
+    }
+    final newDevice = ForumFolderSession(storage, scope, catalog, vault);
+    await newDevice.refreshTopics(null);
+    expect(await newDevice.bootstrapSnapshot(), isTrue);
+    await newDevice.refreshMetadata(null);
+    expect(newDevice.folders.folder(3, _id)?.name, 'Kept');
+  });
+
   test(
     'elects the first ordered claim and mirrors confirmation to a fresh device',
     () async {

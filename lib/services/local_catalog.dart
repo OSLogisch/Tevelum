@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
@@ -48,6 +49,8 @@ enum _Action {
   readForumState,
   writeForumState,
   syncKey,
+  readThumbnail,
+  writeThumbnail,
   readSync,
   recordSync,
   close,
@@ -267,16 +270,19 @@ final class LocalCatalog {
   }) async =>
       (await readForumSnapshot(scope, name, bytes, restore: restore)).state;
 
-  Future<({String state, int version, int transferCursor})> readForumSnapshot(
+  Future<({String state, int version, int transferCursor, String? digest})>
+  readForumSnapshot(
     StorageScope scope,
     String name,
     Uint8List bytes, {
     bool restore = false,
+    bool fingerprint = false,
   }) => _request(_Action.openForumSnapshot, {
     'scope': scope,
     'name': name,
     'bytes': bytes,
     'restore': restore,
+    'fingerprint': fingerprint,
   });
 
   Future<String?> readForumState(StorageScope scope) =>
@@ -313,6 +319,15 @@ final class LocalCatalog {
   ) => _withKey(
     (codec, key) => payload.save(source, codec, key, isOpen: () => isOpen),
   );
+
+  Future<Uint8List?> readThumbnail(String id) =>
+      _request(_Action.readThumbnail, {'id': id});
+
+  Future<void> writeThumbnail(String id, Uint8List bytes) =>
+      _request(_Action.writeThumbnail, {
+        'id': id,
+        'bytes': TransferableTypedData.fromList([bytes]),
+      });
 
   Future<Uint8List> previewPayload(EncryptedLocalPayload payload) async {
     if (payload.size > 16 * 1024 * 1024) {
@@ -668,6 +683,9 @@ final class LocalCatalog {
               result = File(remotePath).existsSync()
                   ? SqliteRemoteCatalog.readTopics(
                       path: remotePath,
+                      sodium: sodium,
+                      masterKey: master,
+                      installationId: installation,
                       workspace: workspace,
                       scope: data['scope'] as StorageScope,
                       after: data['after'] as int?,
@@ -892,6 +910,9 @@ final class LocalCatalog {
                 state: state,
                 version: version,
                 transferCursor: checkpoint?.cursor ?? 0,
+                digest: data['fingerprint'] == true
+                    ? sha256.convert(utf8.encode(payload)).toString()
+                    : null,
               );
             case _Action.readForumState:
               result = active.readForumState(
@@ -910,6 +931,18 @@ final class LocalCatalog {
               result = master.runUnlockedSync(
                 (bytes) => TransferableTypedData.fromList([bytes]),
               );
+            case _Action.readThumbnail:
+              result = active.readThumbnail(data['id'] as String);
+            case _Action.writeThumbnail:
+              final bytes = (data['bytes'] as TransferableTypedData)
+                  .materialize()
+                  .asUint8List();
+              try {
+                active.writeThumbnail(data['id'] as String, bytes);
+              } finally {
+                bytes.fillRange(0, bytes.length, 0);
+              }
+              result = null;
             case _Action.readSync:
               result = active.lastSync(data['scope'] as StorageScope);
             case _Action.recordSync:

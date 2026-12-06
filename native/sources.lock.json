@@ -38,18 +38,19 @@
       "license": "Apache-2.0"
     },
     {
-      "name": "sqlite",
-      "revision": "b09c88c14082339b66c7b7158d609a771e64ca69",
-      "filename": "sqlite-version-3.53.4.tar.gz",
-      "url": "https://codeload.github.com/sqlite/sqlite/tar.gz/refs/tags/version-3.53.4",
-      "bytes": 13163206,
-      "sha256": "16bc1b2027ba2653e3d262e740376be23f67cad77865db814493267494326c3c",
-      "license": "blessing"
+      "name": "sqlcipher",
+      "revision": "367f8d64f4252a7c1dd478a56ebe4b31c66b1867",
+      "filename": "sqlcipher-4.21.0.tar.gz",
+      "url": "https://codeload.github.com/sqlcipher/sqlcipher/tar.gz/367f8d64f4252a7c1dd478a56ebe4b31c66b1867",
+      "bytes": 19657511,
+      "sha256": "caa05dc47d87800af28ae83c7185d4adbcb9406ec3f66b8e4c9110b6687a11ca",
+      "license": "BSD-3-Clause"
     }
   ],
   "platforms": {
-    "android": ["tdlib", "libsodium", "zstd", "openssl", "sqlite"],
-    "ios": ["tdlib", "libsodium", "zstd", "openssl", "sqlite"],
-    "windows": ["tdlib", "libsodium", "zstd"]
+    "android": ["tdlib", "libsodium", "zstd", "openssl", "sqlcipher"],
+    "ios": ["tdlib", "libsodium", "zstd", "openssl", "sqlcipher"],
+    "windows": ["tdlib", "libsodium", "zstd", "sqlcipher"],
+    "linux": ["sqlcipher"]
   }
 }

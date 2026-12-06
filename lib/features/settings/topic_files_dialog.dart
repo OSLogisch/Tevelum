@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -35,6 +36,8 @@ import '../files/forum_folder_controls.dart';
 import '../transfers/transfer_list.dart';
 import 'backup_dialog.dart';
 import 'telegram_group_dialog.dart';
+
+enum _PreviewAction { export, original }
 
 Future<void> showTopicFiles(
   BuildContext context,
@@ -749,15 +752,15 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           await _exportOfflinePayload(payload, name);
           return;
         }
+        Future<void> export() => _exportOfflinePayload(payload, name);
+        if (image && await _showThumbnail(revision, name, export: export)) {
+          return;
+        }
         final bytes = await catalog.previewPayload(payload);
         try {
+          if (image) await _cacheThumbnail(revision, bytes);
           if (mounted && catalog.isOpen)
-            await _showPreviewBytes(
-              bytes,
-              name,
-              image: image,
-              export: () => _exportOfflinePayload(payload, name),
-            );
+            await _showPreviewBytes(bytes, name, image: image, export: export);
         } finally {
           bytes.fillRange(0, bytes.length, 0);
         }
@@ -828,6 +831,24 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
     final video =
         document.mediaKind == StorageMediaKind.video ||
         mime.startsWith('video/');
+    final image =
+        document.mediaKind == StorageMediaKind.photo ||
+        const {
+          'image/jpeg',
+          'image/png',
+          'image/gif',
+          'image/webp',
+        }.contains(mime);
+    final revision = image && document.revision != null
+        ? _directKey(document)
+        : null;
+    if (!export &&
+        !retain &&
+        !video &&
+        revision != null &&
+        await _showThumbnail(revision, document.name)) {
+      return;
+    }
     try {
       await direct.use(document, (file) async {
         if (!mounted) return;
@@ -894,14 +915,6 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           }
           return;
         }
-        final image =
-            document.mediaKind == StorageMediaKind.photo ||
-            const {
-              'image/jpeg',
-              'image/png',
-              'image/gif',
-              'image/webp',
-            }.contains(mime);
         final text = mime.startsWith('text/');
         if (!image && !text) {
           setState(
@@ -909,7 +922,12 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           );
           return;
         }
-        await _showFilePreview(file, document.name, image: image);
+        await _showFilePreview(
+          file,
+          document.name,
+          image: image,
+          revision: revision,
+        );
       }, maximum: retain || export || video && _mobile ? null : 16 * 1024 * 1024);
     } on TvlException catch (error) {
       final status = _directProblem(error);
@@ -927,24 +945,115 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
         _ => null,
       };
 
+  Future<String> _thumbnailId(
+    LocalCatalog catalog,
+    String revision,
+  ) => catalog.deriveTransferId(
+    'image-thumbnail-v1',
+    '${_topicRef.scope.accountId}/${_topicRef.scope.chatId}/$_topicId/$revision',
+  );
+
+  Future<bool> _showThumbnail(
+    String revision,
+    String name, {
+    Future<void> Function()? export,
+  }) async {
+    final catalog = widget.catalog;
+    if (catalog == null || !catalog.isOpen) return false;
+    final Uint8List? bytes;
+    try {
+      bytes = await catalog.readThumbnail(
+        await _thumbnailId(catalog, revision),
+      );
+    } on Exception {
+      return false;
+    } on StateError {
+      return false;
+    }
+    if (bytes == null) return false;
+    try {
+      if (mounted && catalog.isOpen) {
+        final original = await _showPreviewBytes(
+          bytes,
+          name,
+          image: true,
+          export: export,
+          thumbnail: true,
+        );
+        return !original || !mounted || !catalog.isOpen;
+      }
+      return true;
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  Future<void> _cacheThumbnail(String revision, Uint8List bytes) async {
+    final catalog = widget.catalog;
+    if (catalog == null || !catalog.isOpen) return;
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (descriptor.width * descriptor.height > 32 * 1024 * 1024) return;
+      final longest = max(descriptor.width, descriptor.height);
+      final scale = min(1.0, 384 / longest);
+      codec = await descriptor.instantiateCodec(
+        targetWidth: max(1, (descriptor.width * scale).round()),
+        targetHeight: max(1, (descriptor.height * scale).round()),
+      );
+      image = (await codec.getNextFrame()).image;
+      final png = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (png != null && catalog.isOpen) {
+        final data = png.buffer.asUint8List(
+          png.offsetInBytes,
+          png.lengthInBytes,
+        );
+        try {
+          await catalog.writeThumbnail(
+            await _thumbnailId(catalog, revision),
+            data,
+          );
+        } finally {
+          data.fillRange(0, data.length, 0);
+        }
+      }
+    } on Exception {
+      // Cache I/O or an unsupported image must not prevent normal preview.
+    } on StateError {
+      // The vault can lock while an image is being decoded.
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
   Future<void> _showFilePreview(
     File file,
     String name, {
     required bool image,
+    String? revision,
   }) async {
     final bytes = await file.readAsBytes();
     try {
+      if (revision != null) await _cacheThumbnail(revision, bytes);
       if (mounted) await _showPreviewBytes(bytes, name, image: image);
     } finally {
       bytes.fillRange(0, bytes.length, 0);
     }
   }
 
-  Future<void> _showPreviewBytes(
+  Future<bool> _showPreviewBytes(
     Uint8List bytes,
     String name, {
     required bool image,
     Future<void> Function()? export,
+    bool thumbnail = false,
   }) async {
     final provider = image
         ? ResizeImage(
@@ -956,7 +1065,7 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           )
         : null;
     try {
-      final exporting = await showDialog<bool>(
+      final action = await showDialog<_PreviewAction>(
         context: context,
         builder: (dialog) => FutureBuilder<void>(
           future: widget.catalog?.whenClosed,
@@ -985,9 +1094,16 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                       ),
                     ),
               actions: [
+                if (thumbnail)
+                  TextButton(
+                    onPressed: () =>
+                        Navigator.pop(dialog, _PreviewAction.original),
+                    child: const Text('Original anzeigen'),
+                  ),
                 if (export != null)
                   TextButton(
-                    onPressed: () => Navigator.pop(dialog, true),
+                    onPressed: () =>
+                        Navigator.pop(dialog, _PreviewAction.export),
                     child: const Text('Exportieren'),
                   ),
                 TextButton(
@@ -999,7 +1115,8 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
           },
         ),
       );
-      if (exporting == true && mounted) await export?.call();
+      if (action == _PreviewAction.export && mounted) await export?.call();
+      return action == _PreviewAction.original;
     } finally {
       await provider?.evict();
     }
@@ -2273,12 +2390,19 @@ class _TopicFilesState extends State<_TopicFilesDialog> {
                                   await const NativeDocumentSources()
                                       .previewVideo(file.path))
                                 return;
+                            } else if (_verifiedFingerprint case final revision?
+                                when await _showThumbnail(
+                                  revision,
+                                  verified.manifest.name,
+                                )) {
+                              return;
                             } else if (await file.length() <=
                                 16 * 1024 * 1024) {
                               await _showFilePreview(
                                 file,
                                 verified.manifest.name,
                                 image: true,
+                                revision: _verifiedFingerprint,
                               );
                               return;
                             }

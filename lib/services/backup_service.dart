@@ -5,6 +5,7 @@ import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
 import 'backup_snapshot.dart';
+import 'storage_transport.dart';
 
 final class BackupTreeRevision {
   BackupTreeRevision({
@@ -39,10 +40,11 @@ abstract interface class BackupCatalog {
 }
 
 final class BackupDocument {
-  const BackupDocument({required this.id, required this.name});
+  const BackupDocument({required this.id, required this.name, this.remote});
 
   final String id;
   final String name;
+  final StorageDocument? remote;
 }
 
 abstract interface class BackupTransport {

@@ -1,6 +1,6 @@
 # Native Quellarchive
 
-`dart run tool/bootstrap_native.dart <android|ios|windows>` liest
+`dart run tool/bootstrap_native.dart <android|ios|windows|linux>` liest
 `sources.lock.json` und lädt die für das Ziel gepinnten Archive per HTTPS.
 Dafür muss `curl` verfügbar sein, unter Windows als `curl.exe`. Jedes Archiv
 wird nach Dateigröße und SHA-256 geprüft und erst danach unter
@@ -22,5 +22,5 @@ Die Bereitstellung der Archive und die ABI-Tests erfordern keinen Telegram-Login
 TDLib-Archiv und TDLib-Schema stammen aus dem im Lock angegebenen Commit.
 Der TDLib-Hash basiert auf dem archivierten Commit-Abbild. Die Hashes der beiden
 getaggten Release-Archive wurden mit den in den Release-Assets veröffentlichten
-SHA-256-Werten abgeglichen. Die Lizenztexte basieren auf denselben Archiven und
+SHA-256-Werten abgeglichen. SQLCipher 4.21.0 ersetzt SQLite in den Tresordatenbanken. Die Lizenztexte basieren auf denselben Archiven und
 liegen in `licenses/`. [TDLib](https://github.com/tdlib/td/tree/1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d) · [libsodium](https://github.com/jedisct1/libsodium/releases/tag/1.0.22-RELEASE) · [Zstd](https://github.com/meta/zstd/releases/tag/v1.6.0)

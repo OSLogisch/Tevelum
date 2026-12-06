@@ -93,6 +93,9 @@ void main() {
       expect(
         SqliteRemoteCatalog.readTopics(
           path: path,
+          sodium: sodium,
+          masterKey: master,
+          installationId: installationId,
           workspace: _workspace,
           scope: _topic.scope,
         ).items,
@@ -153,9 +156,14 @@ void main() {
     catalog.writeRebuildCheckpoint((cursor: 273, completed: false));
     final wrongKey = sodium.secureRandom(32);
     addTearDown(wrongKey.dispose);
-    expect(open(key: wrongKey).readRebuildCheckpoint, corrupt);
+    expect(() => open(key: wrongKey), corrupt);
 
-    final raw = sqlite3.open(path);
+    final raw = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
     addTearDown(raw.dispose);
     final checkpoint = raw
         .select('SELECT payload FROM remote_rebuild_checkpoints')
@@ -210,7 +218,6 @@ void main() {
         ),
       );
       final raw = sqlite3.open(path);
-      addTearDown(raw.dispose);
       // Keep the v1 connection open so its newest committed pages stay in WAL.
       raw.execute('''
         PRAGMA journal_mode = WAL;
@@ -232,9 +239,23 @@ void main() {
         ],
       );
 
+      // A live legacy connection prevents atomic replacement. Simulate
+      // restart after a process crash by restoring its uncheckpointed WAL.
+      expect(() => open(readOnly: true), throwsA(isA<SqliteException>()));
+      final source = File(path).readAsBytesSync();
+      final wal = File('$path-wal').readAsBytesSync();
+      raw.dispose();
+      File(path).writeAsBytesSync(source);
+      File('$path-wal').writeAsBytesSync(wal);
+      File('$path.cipher-stage').writeAsStringSync('interrupted export');
       final offline = open(readOnly: true);
       expect(offline.readRebuildCheckpoint(), isNull);
       expect(offline.readPage().items.single.metadata.name, 'legacy.txt');
+      expect(File('$path.cipher-stage').existsSync(), isFalse);
+      expect(
+        String.fromCharCodes(File(path).readAsBytesSync().take(16)),
+        isNot(startsWith('SQLite format 3')),
+      );
       offline.close();
 
       final migrated = open();
@@ -244,9 +265,12 @@ void main() {
       migrated.close();
 
       final backupDir = root.listSync().whereType<Directory>().single;
-      final backup = sqlite3.open(
+      final backup = openVaultDatabase(
         backupDir.listSync().whereType<File>().single.path,
-        mode: OpenMode.readOnly,
+        sodium: sodium,
+        masterKey: master,
+        installationId: installationId,
+        readOnly: true,
       );
       addTearDown(backup.dispose);
       expect(backup.userVersion, 1);

@@ -552,6 +552,39 @@ void main() {
   });
 
   test(
+    'shares a flood deadline across transports before issuing another request',
+    () async {
+      wire.responders['getChat'] = (_) => {
+        '@type': 'error',
+        'code': 429,
+        'message': 'FLOOD_WAIT_44',
+      };
+      await expectLater(
+        transport.inspectDocument((topic: _topic, messageId: 400)),
+        throwsA(
+          isA<StorageTransportException>().having(
+            (error) => error.problem,
+            'problem',
+            StorageTransportProblem.rateLimited,
+          ),
+        ),
+      );
+      final calls = wire.calls.length;
+      await expectLater(
+        transport.listDocuments(_topic),
+        throwsA(
+          isA<StorageTransportException>().having(
+            (error) => error.problem,
+            'problem',
+            StorageTransportProblem.rateLimited,
+          ),
+        ),
+      );
+      expect(wire.calls, hasLength(calls));
+    },
+  );
+
+  test(
     'reconnects to a temporary ID and sanitizes an asynchronous rate limit',
     () async {
       wire.responders['getMessageLocally'] = (request) {

@@ -1195,11 +1195,11 @@ final class ForumFolders {
     Future<Object> Function(String, Uint8List) decode,
   ) async {
     final pending = SplayTreeMap<int, Object>();
+    final window = <BackupDocument>[];
     var latest = _lastScanned;
-    await for (final document in transport.listNewestFirst()) {
+
+    Future<void> read(BackupDocument document) async {
       final id = int.parse(document.id);
-      if (id <= _lastScanned) break;
-      if (id > latest) latest = id;
       Object? record;
       try {
         final bytes = BytesBuilder(copy: false);
@@ -1219,6 +1219,18 @@ final class ForumFolders {
       }
       if (record != null) pending[id] = record;
     }
+
+    await for (final document in transport.listNewestFirst()) {
+      final id = int.parse(document.id);
+      if (id <= _lastScanned) break;
+      if (id > latest) latest = id;
+      window.add(document);
+      if (window.length == 2) {
+        await Future.wait(window.map(read));
+        window.clear();
+      }
+    }
+    await Future.wait(window.map(read));
     for (final entry in pending.entries) {
       switch (entry.value) {
         case final ForumChangeBatch batch:

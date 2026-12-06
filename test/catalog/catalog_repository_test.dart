@@ -4,15 +4,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
-import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/services/backup_snapshot.dart';
-
-void _openSqliteForLinux() => open.overrideFor(
-  OperatingSystem.linux,
-  () => DynamicLibrary.open('libsqlite3.so.0'),
-);
 
 String _id(int value) => value.toRadixString(16).padLeft(32, '0');
 
@@ -33,7 +28,7 @@ void main() {
 
   setUpAll(() async {
     if (Platform.isLinux) {
-      _openSqliteForLinux();
+      configureNativeSqlite();
     }
     final library =
         Platform.environment['TEVELUM_SODIUM_LIBRARY'] ?? 'libsodium.so.23';
@@ -368,7 +363,12 @@ void main() {
     addTearDown(other.close);
     expect(other.search(marker), isEmpty);
 
-    final inspection = sqlite3.open(path);
+    final inspection = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
     try {
       final blobs = inspection.select('SELECT metadata FROM files ORDER BY id');
       expect(blobs[0]['metadata'], isA<Uint8List>());
@@ -436,7 +436,12 @@ void main() {
       addTearDown(reopened.close);
       expect(reopened.lastSync(scope), time);
       expect(reopened.lastSync(other), isNull);
-      final db = sqlite3.open(path);
+      final db = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: master,
+        installationId: Uint8List(16),
+      );
       try {
         expect(
           db.select('SELECT completed FROM vault_sync').single['completed'],
@@ -448,10 +453,62 @@ void main() {
     },
   );
 
+  test('thumbnail cache keeps a bounded encrypted working set', () {
+    final bytes = Uint8List(512 * 1024);
+    final marker = 'SyntheticThumbnailContent';
+    bytes.setAll(0, marker.codeUnits);
+    final old = DateTime(2000).millisecondsSinceEpoch;
+    for (var i = 100; i < 166; i++) {
+      repository.writeThumbnail(_id(i), bytes);
+    }
+    final raw = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
+    addTearDown(raw.dispose);
+    expect(
+      raw
+          .select('SELECT sum(length(bytes)) FROM thumbnails')
+          .single
+          .values
+          .single,
+      32 * 1024 * 1024,
+    );
+    expect(repository.readThumbnail(_id(100)), isNull);
+    expect(repository.readThumbnail(_id(165)), bytes);
+    raw.execute('UPDATE thumbnails SET seen = ? WHERE id = ?', [old, _id(165)]);
+    expect(repository.readThumbnail(_id(165)), isNull);
+    repository.writeThumbnail(_id(166), bytes);
+    expect(
+      raw.select('SELECT id FROM thumbnails WHERE id = ?', [_id(165)]),
+      isEmpty,
+    );
+    raw.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    final onDisk = File(path).readAsBytesSync();
+    expect(
+      String.fromCharCodes(onDisk.take(16)),
+      isNot(startsWith('SQLite format 3')),
+    );
+    final unkeyed = sqlite3.open(path, mode: OpenMode.readOnly);
+    addTearDown(unkeyed.dispose);
+    expect(
+      () => unkeyed.select('SELECT name FROM sqlite_schema'),
+      throwsA(isA<SqliteException>()),
+    );
+  });
+
   test('migrates version one and refuses an unknown schema version', () {
     repository.createFolder(id: _id(3), name: 'Persisted name');
     repository.close();
-    final legacy = sqlite3.open(path);
+    final legacy = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
+    legacy.execute('DROP TABLE thumbnails');
     legacy.execute('DROP TABLE topics');
     legacy.execute('DROP TABLE backup_state');
     legacy.execute('DROP TABLE vault_sync');
@@ -464,8 +521,13 @@ void main() {
     expect(reopened.search('persist').single.id, _id(3));
     reopened.close();
 
-    final inspection = sqlite3.open(path);
-    expect(inspection.userVersion, 4);
+    final inspection = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
+    expect(inspection.userVersion, 5);
     inspection.userVersion = 999;
     inspection.dispose();
     expect(

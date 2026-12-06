@@ -30,6 +30,7 @@ final class TdlibStorageTransport
   static const _maxTdlibSize = 0x1fffffffffffff;
   static final _clientDownloads =
       Expando<Map<StorageDocumentRef, _DownloadLease>>();
+  static final _floodDeadline = Expando<DateTime>();
   static final _validName = RegExp(
     r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mbo])$',
   );
@@ -912,6 +913,22 @@ final class TdlibStorageTransport
     StorageDocumentRef ref, {
     required int maxBytes,
     bool includeNonstandardName = false,
+  }) => _download(
+    ref,
+    maxBytes: maxBytes,
+    includeNonstandardName: includeNonstandardName,
+  );
+
+  Future<File> downloadMatchingDocument(
+    StorageDocument expected,
+    int maxBytes,
+  ) => _download(expected.ref, maxBytes: maxBytes, expected: expected);
+
+  Future<File> _download(
+    StorageDocumentRef ref, {
+    required int maxBytes,
+    bool includeNonstandardName = false,
+    StorageDocument? expected,
   }) => _mapped(() async {
     if (maxBytes < 1) throw ArgumentError.value(maxBytes, 'maxBytes');
     if (downloadCache == null) {
@@ -931,8 +948,16 @@ final class TdlibStorageTransport
     try {
       await _loadGroup(ref.topic.scope);
       final candidate = await _loadDocument(ref, includeNonstandardName);
-      final size = candidate.document.size;
-      if (size == null || size > maxBytes || size > _maxTdlibSize) {
+      final current = candidate.document;
+      final size = current.size;
+      if (size == null ||
+          size > maxBytes ||
+          size > _maxTdlibSize ||
+          expected != null &&
+              (current.name != expected.name ||
+                  size != expected.size ||
+                  current.revision != expected.revision ||
+                  current.mediaKind != expected.mediaKind)) {
         throw const StorageTransportException(
           StorageTransportProblem.invalidDocument,
         );
@@ -1258,14 +1283,32 @@ final class TdlibStorageTransport
     Duration timeout = const Duration(seconds: 30),
     bool localCleanup = false,
   }) async {
-    if (!localCleanup) _requireReady();
-    final result = await _client.request({
-      '@type': type,
-      ...fields,
-    }, timeout: localCleanup ? const Duration(seconds: 5) : timeout);
-    if (!localCleanup) _requireReady();
-    if (result['@type'] != expects) _malformed();
-    return result;
+    if (!localCleanup) {
+      _requireReady();
+      final remaining = _floodDeadline[_client]?.difference(DateTime.now());
+      if (remaining != null && remaining > Duration.zero) {
+        throw TdlibRequestError(429, retryAfter: remaining);
+      }
+    }
+    try {
+      final result = await _client.request({
+        '@type': type,
+        ...fields,
+      }, timeout: localCleanup ? const Duration(seconds: 5) : timeout);
+      if (!localCleanup) _requireReady();
+      if (result['@type'] != expects) _malformed();
+      return result;
+    } on TdlibRequestError catch (error) {
+      if (!localCleanup && error.code == 429) {
+        final end = DateTime.now().add(
+          error.retryAfter ?? const Duration(seconds: 30),
+        );
+        final existing = _floodDeadline[_client];
+        if (existing == null || end.isAfter(existing))
+          _floodDeadline[_client] = end;
+      }
+      rethrow;
+    }
   }
 
   void _requireScope(StorageScope scope) {

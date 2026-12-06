@@ -5,6 +5,8 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import 'native_sqlite.dart';
+
 import '../../services/remote_transfer_journal.dart';
 import '../../services/storage_transport.dart';
 import '../../services/upload_coordinator.dart';
@@ -53,10 +55,28 @@ final class SqliteUploadJournal implements UploadJournal {
       final key = sodium.secureCopy(bytes);
       Database? db;
       try {
-        db = sqlite3.open(path);
+        db = openVaultDatabase(
+          path,
+          sodium: sodium,
+          masterKey: masterKey,
+          installationId: installationId,
+          verifyLegacy: (source) {
+            if (source.userVersion != _schemaVersion ||
+                source.select('PRAGMA application_id').single.values.single !=
+                    _applicationId) {
+              throw const UploadJournalException(
+                UploadJournalError.unsupportedSchema,
+              );
+            }
+          },
+        );
         final journal = SqliteUploadJournal._(db, sodium, key, workspace);
         journal._initialize();
         return journal;
+      } on VaultDatabaseException {
+        db?.dispose();
+        key.dispose();
+        throw const UploadJournalException(UploadJournalError.corrupt);
       } catch (_) {
         db?.dispose();
         key.dispose();

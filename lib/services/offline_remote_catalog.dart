@@ -152,6 +152,9 @@ final class OfflineRemoteCatalog {
               request.reply.send(
                 SqliteRemoteCatalog.readTopics(
                   path: path,
+                  sodium: sodium,
+                  masterKey: master,
+                  installationId: await _readInstallationId(root),
                   workspace: workspace,
                   scope: scope,
                   after: request.topicCursor,

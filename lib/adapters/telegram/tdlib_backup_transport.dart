@@ -7,6 +7,7 @@ import '../../services/backup_service.dart';
 import '../../services/forum_folders.dart';
 import '../../services/remote_transfer_journal.dart';
 import '../../services/storage_transport.dart';
+import 'tdlib_storage_transport.dart';
 
 /// Backup access for one explicitly bound Telegram topic. The scratch root
 /// must be private to the application and excluded from device backup.
@@ -62,7 +63,7 @@ final class TdlibBackupTransport implements BackupTransport {
         final previous = last;
         if (previous != null && previous < id) throw _invalid;
         last = id;
-        yield BackupDocument(id: '$id', name: document.name);
+        yield BackupDocument(id: '$id', name: document.name, remote: document);
       }
       cursor = page.next;
       if (cursor != null && !cursors.add(cursor)) throw _invalid;
@@ -82,7 +83,10 @@ final class TdlibBackupTransport implements BackupTransport {
       throw _invalid;
     }
     final ref = (topic: _topic, messageId: id);
-    final remote = await _storage.inspectDocument(ref);
+    final storage = _storage;
+    final hint = document.remote;
+    final matching = storage is TdlibStorageTransport && hint?.revision != null;
+    final remote = matching ? hint! : await storage.inspectDocument(ref);
     if (remote.ref != ref || remote.name != document.name) throw _invalid;
     final size = remote.size;
     final incomingLimit = _folderRecords
@@ -97,11 +101,9 @@ final class TdlibBackupTransport implements BackupTransport {
     }
     final maxBytes =
         downloadBudget?.call(size, incomingLimit) ?? size ?? incomingLimit;
-    final file = await downloadStorageDocument(
-      _storage,
-      ref,
-      maxBytes: maxBytes,
-    );
+    final file = matching
+        ? await storage.downloadMatchingDocument(remote, maxBytes)
+        : await downloadStorageDocument(storage, ref, maxBytes: maxBytes);
     try {
       final input = await file.open();
       try {
@@ -173,7 +175,11 @@ final class TdlibBackupTransport implements BackupTransport {
         throw _invalid;
       }
       confirmed = true;
-      return BackupDocument(id: '${document.ref.messageId}', name: name);
+      return BackupDocument(
+        id: '${document.ref.messageId}',
+        name: name,
+        remote: document,
+      );
     } finally {
       // An uncertain send may still be reading its encrypted source in TDLib.
       if (!dispatchStarted || confirmed)

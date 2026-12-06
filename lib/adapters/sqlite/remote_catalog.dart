@@ -6,6 +6,8 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import 'native_sqlite.dart';
+
 import '../../services/remote_manifest_index.dart';
 import '../../services/storage_transport.dart';
 import '../../services/telegram_direct_files.dart';
@@ -98,9 +100,18 @@ final class SqliteRemoteCatalog {
     Database? db;
     try {
       key = sodium.secureCopy(derived);
-      db = _connect(path, readOnly: readOnly);
+      Database connect(String location, {required bool readOnly}) => _connect(
+        location,
+        sodium,
+        masterKey,
+        installationId,
+        readOnly: readOnly,
+      );
+      db = connect(path, readOnly: readOnly);
       final catalog = SqliteRemoteCatalog._(db, sodium, key, workspace, topic);
-      if (!readOnly) catalog._initialize(path);
+      if (!readOnly) {
+        catalog._initialize(() => _backupBeforeMigration(path, connect));
+      }
       return catalog;
     } catch (_) {
       db?.dispose();
@@ -115,6 +126,9 @@ final class SqliteRemoteCatalog {
   /// IDs are routing information. File names are authenticated on readPage.
   static StoragePage<int, int> readTopics({
     required String path,
+    required Sodium sodium,
+    required SecureKey masterKey,
+    required Uint8List installationId,
     required String workspace,
     required StorageScope scope,
     int? after,
@@ -128,7 +142,13 @@ final class SqliteRemoteCatalog {
         limit > _pageSize) {
       throw ArgumentError('Invalid remote catalog topic page');
     }
-    final db = _connect(path, readOnly: true);
+    final db = _connect(
+      path,
+      sodium,
+      masterKey,
+      installationId,
+      readOnly: true,
+    );
     try {
       const filter =
           'WHERE workspace = ? AND account_id = ? AND chat_id = ? AND topic_id > ?';
@@ -152,11 +172,33 @@ final class SqliteRemoteCatalog {
     }
   }
 
-  static Database _connect(String path, {required bool readOnly}) {
-    final db = sqlite3.open(
-      path,
-      mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
-    );
+  static Database _connect(
+    String path,
+    Sodium sodium,
+    SecureKey masterKey,
+    Uint8List installationId, {
+    required bool readOnly,
+  }) {
+    final Database db;
+    try {
+      db = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        readOnly: readOnly,
+        legacyBackupPrefix: readOnly ? null : '.remote-catalog-v1-',
+        verifyLegacy: (source) {
+          if (_readApplicationId(source) != _applicationId ||
+              source.userVersion < _legacySchemaVersion ||
+              source.userVersion > _schemaVersion) {
+            throw const CatalogException(CatalogError.unsupportedSchema);
+          }
+        },
+      );
+    } on VaultDatabaseException {
+      throw _corrupt;
+    }
     try {
       db.execute('PRAGMA busy_timeout = 1500');
       db.execute('PRAGMA trusted_schema = OFF');
@@ -964,7 +1006,7 @@ final class SqliteRemoteCatalog {
   static Object? _readApplicationId(Database db) =>
       db.select('PRAGMA application_id').single.values.single;
 
-  void _initialize(String path) {
+  void _initialize(void Function() backupVersionOne) {
     _write(() {
       final version = _db.userVersion;
       final applicationId = _readApplicationId(_db);
@@ -983,7 +1025,7 @@ final class SqliteRemoteCatalog {
           return;
         }
         if (version == _legacySchemaVersion) {
-          _backupBeforeMigration(path);
+          backupVersionOne();
           _db.execute(_checkpointSchema);
           _db.execute(_directSchema);
           _createSyncSchema();
@@ -1048,7 +1090,10 @@ final class SqliteRemoteCatalog {
     ) WITHOUT ROWID;
   ''';
 
-  static void _backupBeforeMigration(String path) {
+  static void _backupBeforeMigration(
+    String path,
+    Database Function(String, {required bool readOnly}) connect,
+  ) {
     // The migration transaction holds the write lock while a separate
     // connection takes a consistent copy, including committed WAL pages.
     final location = File(path).absolute;
@@ -1056,7 +1101,7 @@ final class SqliteRemoteCatalog {
     final target =
         '${folder.path}${Platform.pathSeparator}remote-catalog.sqlite3';
     try {
-      final source = _connect(location.path, readOnly: true);
+      final source = connect(location.path, readOnly: true);
       try {
         source.execute('VACUUM INTO ?', [target]);
       } finally {
@@ -1068,7 +1113,7 @@ final class SqliteRemoteCatalog {
       } finally {
         backupFile.closeSync();
       }
-      final backup = _connect(target, readOnly: true);
+      final backup = connect(target, readOnly: true);
       try {
         final check = backup.select('PRAGMA quick_check');
         if (backup.userVersion != _legacySchemaVersion ||

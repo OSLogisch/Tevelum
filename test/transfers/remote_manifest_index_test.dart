@@ -8,7 +8,6 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
-import 'package:sqlite3/sqlite3.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
 import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/adapters/sqlite/remote_catalog.dart';
@@ -235,6 +234,9 @@ void main() {
       expect((await reader.topics()).items, [11, 15]);
       final first = SqliteRemoteCatalog.readTopics(
         path: path,
+        sodium: sodium,
+        masterKey: master,
+        installationId: installationId,
         workspace: workspace,
         scope: _topic.scope,
         limit: 1,
@@ -357,7 +359,12 @@ void main() {
       final path = '${transport.cache.path}/catalog.sqlite3';
       final cache = openCache(path);
       cache.putPage(page.items);
-      final raw = sqlite3.open(path);
+      final raw = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: master,
+        installationId: Uint8List(16),
+      );
       try {
         raw.execute('UPDATE remote_manifests SET message_id = 10');
       } finally {
