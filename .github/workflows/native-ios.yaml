@@ -229,5 +229,7 @@ jobs:
               --dart-define=TEVELUM_NATIVE_RESTART_PROBE="$probe"
           done
           restart_simulator
-          flutter test --no-pub integration_test/ios_keychain_presence_test.dart \
+          flutter drive --debug --no-pub --keep-app-running --timeout=480 \
+            --driver=integration_test/native_storage_driver.dart \
+            --target=integration_test/ios_keychain_presence_test.dart \
             -d "$SIMULATOR_UDID" --dart-define=TEVELUM_IOS_PRESENCE_PROBE=no-passcode
