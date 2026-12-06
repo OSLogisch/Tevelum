@@ -56,7 +56,7 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
     super.dispose();
   }
 
-  CloudVaultProfile get _profile => widget.session.tree.profile!;
+  CloudVaultProfile get _profile => widget.session.profile!;
 
   CloudGallery? get _active =>
       _profile.galleries
@@ -87,7 +87,7 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
     CloudVaultSession? target,
   }) => _run(() {
     final session = target ?? widget.session;
-    final profile = session.tree.profile!;
+    final profile = session.profile!;
     return session.saveProfile(
       CloudVaultProfile(
         name: profile.name,
@@ -136,7 +136,7 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
       folderId: result.folder.id,
     );
     await _write([
-      for (final gallery in target.tree.profile!.galleries)
+      for (final gallery in target.profile!.galleries)
         if (gallery.id == item.id) item else gallery,
       if (previous == null) item,
     ], target: target);
@@ -200,7 +200,7 @@ class _CloudGalleryPaneState extends State<CloudGalleryPane> {
       for (final entry in widget.sourceVaults.entries)
         if (entry.key.id != widget.vault.id)
           for (final gallery
-              in entry.value.tree.profile?.galleries ?? const <CloudGallery>[])
+              in entry.value.profile?.galleries ?? const <CloudGallery>[])
             (vault: entry.key, gallery: gallery),
     ];
     final accent = active == null ? cloudAccent : Color(active.color);

@@ -84,12 +84,14 @@ final class CloudChange {
     this.operationId,
     Iterable<CloudEdit> edits, {
     this.profile,
+    this.recovered = false,
   }) : edits = List.unmodifiable(edits);
 
   final int messageId;
   final String operationId;
   final List<CloudEdit> edits;
   final CloudProfileEdit? profile;
+  final bool recovered;
 }
 
 /// Reconstructs the logical tree from authenticated changes in one metadata

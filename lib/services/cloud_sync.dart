@@ -29,6 +29,13 @@ final class CloudSync {
   final CloudMetadataCodec _codec;
   final Future<Directory> Function() _directory;
   final tree = CloudTree();
+  final messageIds = <int>{};
+  final _requiredMessages = <int>{};
+  CloudVaultProfile? lastAuthenticatedProfile;
+  Future<void> Function(SecureKey key)? rememberMessages;
+
+  Iterable<int> get missingDependencies =>
+      _requiredMessages.where((id) => !messageIds.contains(id));
   Future<void> _current = Future<void>.value();
 
   Future<void> refresh(SecureKey master) => _serialize(() => _refresh(master));
@@ -39,10 +46,17 @@ final class CloudSync {
     String operationId,
     List<CloudEdit> edits, {
     CloudProfileEdit? profile,
+    bool recovered = false,
   }) => _serialize(() async {
     await _refresh(master);
     if (!tree.hasOperation(operationId)) {
-      final bytes = _codec.encode(master, operationId, edits, profile: profile);
+      final bytes = _codec.encode(
+        master,
+        operationId,
+        edits,
+        profile: profile,
+        recovered: recovered,
+      );
       final root = await _directory();
       await root.create(recursive: true);
       final staging = await root.createTemp('tevelum-cloud-');
@@ -132,7 +146,22 @@ final class CloudSync {
     changes.sort((left, right) => left.messageId.compareTo(right.messageId));
     for (final change in changes) {
       tree.apply(change);
+      messageIds.add(change.messageId);
+      if (change.profile case final profile?) {
+        lastAuthenticatedProfile = profile.value;
+      }
+      if (change.recovered && tree.profileRevision == change.messageId) {
+        _requiredMessages.clear();
+        continue;
+      }
+      if (change.profile?.expected case final expected?) {
+        _requiredMessages.add(expected);
+      }
+      for (final edit in change.edits) {
+        if (edit.expected case final expected?) _requiredMessages.add(expected);
+      }
     }
+    if (changes.isNotEmpty) await rememberMessages?.call(master);
   }
 
   static const _invalidHistory = StorageTransportException(

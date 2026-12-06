@@ -58,6 +58,7 @@ final class CloudMetadataCodec {
     String operation,
     List<CloudEdit> edits, {
     CloudProfileEdit? profile,
+    bool recovered = false,
   }) {
     if (!isId(operation) ||
         edits.isEmpty && profile == null ||
@@ -67,6 +68,7 @@ final class CloudMetadataCodec {
     final aead = _sodium.crypto.aeadXChaCha20Poly1305IETF;
     final plain = utf8.encode(
       jsonEncode({
+        if (recovered) 'recovered': true,
         'edits': edits.map(_encodeEdit).toList(),
         'profile': profile == null ? null : _encodeProfile(profile),
       }),
@@ -135,6 +137,7 @@ final class CloudMetadataCodec {
           operation,
           edits.map(_decodeEdit),
           profile: profile == null ? null : _decodeProfile(profile),
+          recovered: data['recovered'] == true,
         );
       }
       throw _invalid;

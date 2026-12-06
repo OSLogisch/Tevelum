@@ -1,7 +1,9 @@
 @TestOn('linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +25,153 @@ const operationB = '22222222222222222222222222222222';
 const rootId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 void main() {
+  for (final deleteTopic in [false, true]) {
+    test(
+      'unlocks and recovers a missing index (topic deleted: $deleteTopic)',
+      () async {
+        final directory = await Directory.systemTemp.createTemp('index-loss-');
+        addTearDown(() => directory.delete(recursive: true));
+        final local = LocalVault(directory: () async => directory);
+        final storage = _History(directory);
+        final store = CloudVaultStore(local);
+        const password = 'Fixture password';
+        final setup = await local.prepare(password);
+        final record = await store.attach(
+          storage,
+          topic.scope,
+          setup: setup,
+          password: password,
+          initialProfile: CloudVaultProfile(
+            name: 'Tresor',
+            icon: 2,
+            color: 0xffdcff37,
+          ),
+        );
+        final wrapper = await store.localTools(record).readWrapper();
+
+        storage.historyFailure = StorageTransportProblem.unavailable;
+        await expectLater(
+          store.unlock(
+            storage,
+            record,
+            password: password,
+            confirmRecovery: (_) async =>
+                throw StateError('Unexpected recovery'),
+          ),
+          throwsA(
+            isA<StorageTransportException>().having(
+              (error) => error.problem,
+              'problem',
+              StorageTransportProblem.unavailable,
+            ),
+          ),
+        );
+        storage.historyFailure = null;
+        storage.documents.clear();
+        storage.metadataDeleted = deleteTopic;
+
+        final declined = await store.unlock(
+          storage,
+          record,
+          password: password,
+          confirmRecovery: (empty) async {
+            expect(empty, isTrue);
+            return false;
+          },
+        );
+        expect(declined.profile?.name, record.name);
+        expect(storage.documents, isEmpty);
+        expect(storage.topics, isEmpty);
+        await declined.close();
+
+        StorageDocument? manifest;
+        if (deleteTopic) {
+          final folder = await storage.createTopic(
+            topic.scope,
+            'Surviving folder',
+          );
+          final sodium = await LocalVault.openSodium();
+          final key = TvlVaultCrypto(sodium).unwrap(wrapper, password);
+          try {
+            final codec = TvlCodec(sodium, LocalVault.sodiumLibrary());
+            final staged = File('${directory.path}/$rootId.tvlm');
+            await codec
+                .encode(
+                  Stream.value(
+                    utf8.encode(
+                      jsonEncode({
+                        'version': 1,
+                        'id': rootId,
+                        'name': 'Archiv.txt',
+                        'size': '1',
+                        'mime': 'text/plain',
+                        'created': null,
+                        'modified': null,
+                        'uploaded': '2026-12-01T00:00:00.000Z',
+                        'compression': 'raw',
+                        'count': 1,
+                        'parts': [
+                          {
+                            'n': 1,
+                            'plain': '1',
+                            'stored': '83',
+                            'hash': 'a' * 64,
+                            'messageId': '12',
+                          },
+                        ],
+                        'contentHash': 'b' * 64,
+                      }),
+                    ),
+                  ),
+                  kind: TvlKind.manifest,
+                  objectId: Uint8List.fromList(List.filled(16, 0xaa)),
+                  masterKey: key,
+                )
+                .pipe(staged.openWrite());
+            manifest = await (await storage.sendDocument(
+              folder.ref,
+              staged,
+            )).confirmed;
+          } finally {
+            key.dispose();
+          }
+        }
+        final recovered = await store.unlock(
+          storage,
+          record,
+          password: password,
+          confirmRecovery: (empty) async {
+            expect(empty, !deleteTopic);
+            return true;
+          },
+        );
+        expect(recovered.profile?.name, record.name);
+        expect(recovered.tree.entries.length, deleteTopic ? 2 : 0);
+        if (manifest != null) {
+          expect(recovered.tree.entries[rootId]?.name, 'Archiv.txt');
+          expect(
+            recovered.tree.entries[rootId]?.file?.manifestMessageId,
+            manifest.ref.messageId,
+          );
+          expect(storage.documents, contains(manifest));
+        }
+        await recovered.close();
+
+        final persisted = (await store.list()).single;
+        expect(persisted.id, record.id);
+        expect(persisted.topic == record.topic, !deleteTopic);
+        expect(await store.localTools(persisted).readWrapper(), wrapper);
+        final reopened = await store.unlock(
+          storage,
+          persisted,
+          password: password,
+          confirmRecovery: (_) async => throw StateError('Unexpected recovery'),
+        );
+        await reopened.close();
+      },
+    );
+  }
+
   test(
     'creates a vault on first use without a local support directory',
     () async {
@@ -360,6 +509,9 @@ final class _History
   final topics = <String>[];
   final _additionalTopics = <StorageTopic>[];
   int? omittedTopic;
+  bool metadataDeleted = false;
+  StorageTransportProblem? historyFailure;
+  int _nextMessageId = 0;
 
   @override
   Stream<StorageChange> changes(StorageScope scope) => const Stream.empty();
@@ -381,14 +533,15 @@ final class _History
     StorageScope scope, {
     StorageTopicCursor? cursor,
   }) async => StoragePage([
-    const StorageTopic(
-      ref: topic,
-      name: CloudVaultStore.metadataTopic,
-      isGeneral: false,
-      isClosed: false,
-      isHidden: false,
-      isOwned: true,
-    ),
+    if (!metadataDeleted)
+      const StorageTopic(
+        ref: topic,
+        name: CloudVaultStore.metadataTopic,
+        isGeneral: false,
+        isClosed: false,
+        isHidden: false,
+        isOwned: true,
+      ),
     ..._additionalTopics.where((item) => item.ref.topicId != omittedTopic),
   ], null);
 
@@ -430,9 +583,16 @@ final class _History
     StorageTopicRef ref, {
     int? before,
   }) async {
-    expect(ref, topic);
+    if (historyFailure case final problem?) {
+      throw StorageTransportException(problem);
+    }
+    if (metadataDeleted && ref == topic) {
+      throw const StorageTransportException(StorageTransportProblem.notFound);
+    }
     final candidates = documents.reversed.where(
-      (document) => before == null || document.ref.messageId < before,
+      (document) =>
+          document.ref.topic == ref &&
+          (before == null || document.ref.messageId < before),
     );
     if (candidates.isEmpty) return const StoragePage([], null);
     final document = candidates.first;
@@ -440,11 +600,22 @@ final class _History
   }
 
   @override
+  Future<StoragePage<StorageDocument, int>> listDocuments(
+    StorageTopicRef ref, {
+    int? cursor,
+    String? fileName,
+    bool includeNonstandardNames = false,
+  }) async => StoragePage(
+    documents.where((document) => document.ref.topic == ref).toList(),
+    null,
+  );
+
+  @override
   Future<StorageSendReceipt> sendDocument(
     StorageTopicRef ref,
     File staged,
   ) async {
-    final id = documents.length + 1;
+    final id = ++_nextMessageId;
     final document = StorageDocument(
       ref: (topic: ref, messageId: id),
       name: staged.uri.pathSegments.last,

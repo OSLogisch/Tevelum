@@ -253,12 +253,53 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       // Optional legacy backup settings must not block vault unlock.
     }
     if (!mounted || !identical(authorization, _authorization)) return null;
+    var current = record;
     final session = await _store.unlock(
       storage,
       record,
       password: password,
       backupTopic: backupTopic,
       discoverTopics: discoverTopics,
+      onRecovered: (updated) => current = updated,
+      onRecoveryDeferred: () {
+        if (mounted && identical(authorization, _authorization)) {
+          setState(
+            () => _notice =
+                'Die Wiederherstellung konnte nicht vorbereitet werden.',
+          );
+        }
+      },
+      confirmRecovery: (empty) async {
+        if (!mounted || !identical(authorization, _authorization)) return false;
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('Tresor-Metadaten wiederherstellen'),
+            content: Text(
+              empty
+                  ? 'Die Telegram-Metadaten fehlen. Es wurden keine '
+                        'wiederherstellbaren Themen oder Dateien gefunden. '
+                        'Möchtest du eine leere Tresorstruktur anlegen?'
+                  : 'Die Telegram-Metadaten sind unvollständig. Möchtest du '
+                        'die Tresorstruktur aus den verbliebenen Themen und '
+                        'Dateimanifesten wiederherstellen?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const Text('Später'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: Text(empty ? 'Leer initialisieren' : 'Wiederherstellen'),
+              ),
+            ],
+          ),
+        );
+        return confirmed == true &&
+            mounted &&
+            identical(authorization, _authorization);
+      },
     );
     if (!mounted || !identical(authorization, _authorization)) {
       await session.close();
@@ -266,7 +307,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     }
     await _sessions[record.id]?.close();
     _sessions[record.id] = session;
-    final updated = await _store.cacheProfile(record, session.tree.profile!);
+    final updated = await _store.cacheProfile(current, session.profile!);
     if (mounted && identical(_sessions[record.id], session)) {
       setState(() => _replace(updated));
       return session;
@@ -624,7 +665,7 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
 
   Future<void> _edit(CloudVaultRecord record, CloudVaultSession session) =>
       _run(() async {
-        final profile = session.tree.profile!;
+        final profile = session.profile!;
         final appearance = await showCloudAppearance(
           context,
           title: 'Tresor bearbeiten',

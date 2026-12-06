@@ -3,7 +3,7 @@ name: Verify
 on:
   pull_request:
   push:
-    branches: [main, codex/tevelum-build11-step1]
+    branches: [main, codex/tevelum-build11-step1, codex/tevelum-build13]
 
 permissions:
   contents: read

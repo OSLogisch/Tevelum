@@ -34,6 +34,15 @@ final class CloudVaultRecord {
   final int color;
   final bool quickAccess;
 
+  CloudVaultRecord withTopic(StorageTopicRef updated) => CloudVaultRecord(
+    id: id,
+    topic: updated,
+    name: name,
+    icon: icon,
+    color: color,
+    quickAccess: quickAccess,
+  );
+
   CloudVaultRecord withProfile(CloudVaultProfile profile) => CloudVaultRecord(
     id: id,
     topic: topic,
@@ -158,6 +167,9 @@ final class CloudVaultStore {
     String? password,
     StorageTopicRef? backupTopic,
     bool discoverTopics = true,
+    Future<bool> Function(bool empty)? confirmRecovery,
+    void Function(CloudVaultRecord)? onRecovered,
+    void Function()? onRecoveryDeferred,
   }) async {
     final sodium = await LocalVault.openSodium();
     final master = password == null
@@ -168,29 +180,148 @@ final class CloudVaultStore {
             password,
           );
     CloudVaultSession? session;
-    try {
+    final scope = record.topic.scope;
+    final journal = _wrapper(scope);
+    var current = record;
+
+    (CloudSync, CloudMetadataCodec) openIndex(StorageTopicRef ref) {
       final codec = CloudMetadataCodec(
         sodium,
-        chatId: record.topic.scope.chatId,
-        topicId: record.topic.topicId,
+        chatId: scope.chatId,
+        topicId: ref.topicId,
       );
-      final sync = CloudSync(
-        storage,
-        record.topic,
+      return (
+        CloudSync(storage, ref, codec, directory: _local.directory),
         codec,
-        directory: _local.directory,
       );
+    }
+
+    try {
+      var (sync, codec) = openIndex(record.topic);
+      var topicMissing = false;
+      try {
+        await sync.refresh(master);
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.notFound) rethrow;
+        topicMissing = await _confirmedMissingTopic(storage, record.topic);
+        if (!topicMissing) rethrow;
+      }
+
+      final checkpoint = await _readCheckpoint(record.topic, codec, master);
+      final missing = {...checkpoint.ids, ...sync.missingDependencies}
+        ..removeAll(sync.messageIds);
+      if (sync.tree.profile == null && !topicMissing) {
+        topicMissing = await _confirmedMissingTopic(storage, record.topic);
+      }
+      if (!topicMissing) {
+        for (final id in missing) {
+          try {
+            await storage.inspectDocument((topic: record.topic, messageId: id));
+          } on StorageTransportException catch (error) {
+            if (error.problem == StorageTransportProblem.notFound) continue;
+            rethrow;
+          }
+          // The document still exists. History is incomplete.
+          throw _unavailable;
+        }
+      }
+
+      if (topicMissing || missing.isNotEmpty || sync.tree.profile == null) {
+        final fallback =
+            sync.lastAuthenticatedProfile ??
+            checkpoint.profile ??
+            CloudVaultProfile(
+              name: record.name,
+              icon: record.icon,
+              color: record.color,
+            );
+        session = CloudVaultSession(
+          storage,
+          sync,
+          codec,
+          master,
+          journal: journal,
+          backupTopic: backupTopic,
+          fallbackProfile: fallback,
+        );
+        if (confirmRecovery == null) return session;
+        final List<CloudEdit> edits;
+        try {
+          edits = await session.scanRecovery();
+        } on StorageTransportException {
+          onRecoveryDeferred?.call();
+          return session;
+        }
+        final empty = edits.isEmpty && sync.tree.entries.isEmpty;
+        if (!await confirmRecovery(empty)) return session;
+        await session.close();
+        session = null;
+        if (topicMissing) {
+          if (!await _confirmedMissingTopic(storage, record.topic)) {
+            throw _unavailable;
+          }
+          final group = await storage.inspectGroup(scope);
+          if (group.scope != scope ||
+              group.autoDelete != Duration.zero ||
+              !group.canSendDocuments) {
+            throw _unavailable;
+          }
+          var replacement = await _findTopic(storage, scope);
+          if (replacement == null) {
+            if (!group.canCreateTopics) throw _unavailable;
+            replacement = await storage.createTopic(scope, metadataTopic);
+          }
+          if (replacement.ref.scope != scope ||
+              replacement.ref == record.topic ||
+              replacement.isGeneral ||
+              replacement.isClosed ||
+              replacement.isHidden) {
+            throw _unavailable;
+          }
+          (sync, codec) = openIndex(replacement.ref);
+          await sync.refresh(master);
+          current = record.withTopic(replacement.ref);
+        }
+        session = CloudVaultSession(
+          storage,
+          sync,
+          codec,
+          master,
+          journal: journal,
+          backupTopic: backupTopic,
+        );
+        // Rescan if a retry found an existing replacement index. Preserve its
+        // authenticated structure and use IDs derived for its new topic only.
+        final recovered = topicMissing ? await session.scanRecovery() : edits;
+        if (empty != (recovered.isEmpty && sync.tree.entries.isEmpty)) {
+          throw _unavailable;
+        }
+        await session.restoreMetadata(recovered, fallback);
+        if (current.topic != record.topic) await _saveRecord(current);
+        onRecovered?.call(current);
+        await session.close();
+        session = null;
+      }
+
+      final indexTopic = current.topic;
+      Future<void> checkpointIndex(SecureKey key) => _writeCheckpoint(
+        indexTopic,
+        sync.messageIds,
+        codec,
+        key,
+        sync.tree.profile!,
+      );
+      await checkpointIndex(master);
+      sync.rememberMessages = checkpointIndex;
       session = CloudVaultSession(
         storage,
         sync,
         codec,
         master,
-        journal: _wrapper(record.topic.scope),
+        journal: journal,
         watch: true,
         backupTopic: backupTopic,
       );
-      await session.refresh(discoverTopics: false);
-      if (session.tree.profile == null) throw _unavailable;
       if (discoverTopics) {
         try {
           await session.refresh();
@@ -206,6 +337,92 @@ final class CloudVaultStore {
       rethrow;
     } finally {
       master.dispose();
+    }
+  }
+
+  static Future<bool> _confirmedMissingTopic(
+    StorageTransport storage,
+    StorageTopicRef ref,
+  ) async {
+    StorageTopicCursor? cursor;
+    final seen = <StorageTopicCursor>{};
+    do {
+      final page = await storage.listTopics(ref.scope, cursor: cursor);
+      for (final topic in page.items) {
+        if (topic.ref.scope != ref.scope) throw _unavailable;
+        if (topic.ref == ref) return false;
+      }
+      cursor = page.next;
+      if (cursor != null && !seen.add(cursor)) throw _unavailable;
+    } while (cursor != null);
+    if (storage is! StorageTopicLookup) throw _unavailable;
+    try {
+      final current = await (storage as StorageTopicLookup).inspectTopic(ref);
+      if (current.ref != ref) throw _unavailable;
+      return false;
+    } on StorageTransportException catch (error) {
+      if (error.problem != StorageTransportProblem.notFound) rethrow;
+      return true;
+    }
+  }
+
+  Future<File> _checkpoint(StorageTopicRef ref) async => File.fromUri(
+    (await _directory(ref.scope)).uri.resolve('index-${ref.topicId}.json'),
+  );
+
+  Future<({Set<int> ids, CloudVaultProfile? profile})> _readCheckpoint(
+    StorageTopicRef ref,
+    CloudMetadataCodec codec,
+    SecureKey key,
+  ) async {
+    final file = await _checkpoint(ref);
+    if (!await file.exists()) return (ids: <int>{}, profile: null);
+    final value = jsonDecode(await file.readAsString());
+    if (value case {
+      'ids': List ids,
+      'operation': String operation,
+      'envelope': String envelope,
+    } when ids.every((id) => id is int && id > 0)) {
+      return (
+        ids: ids.cast<int>().toSet(),
+        profile: codec
+            .decode(key, operation, 1, base64Decode(envelope))
+            .profile
+            ?.value,
+      );
+    }
+    throw _unavailable;
+  }
+
+  Future<void> _writeCheckpoint(
+    StorageTopicRef ref,
+    Set<int> ids,
+    CloudMetadataCodec codec,
+    SecureKey key,
+    CloudVaultProfile profile,
+  ) async {
+    final operation = codec.newId();
+    final encrypted = codec.encode(
+      key,
+      operation,
+      const [],
+      profile: (value: profile, expected: null),
+    );
+    final file = await _checkpoint(ref);
+    final scratch = await file.parent.createTemp('index-');
+    try {
+      final staging = File.fromUri(scratch.uri.resolve('checkpoint.json'));
+      await staging.writeAsString(
+        jsonEncode({
+          'ids': ids.toList(),
+          'operation': operation,
+          'envelope': base64Encode(encrypted),
+        }),
+        flush: true,
+      );
+      await staging.rename(file.path);
+    } finally {
+      await scratch.delete(recursive: true);
     }
   }
 

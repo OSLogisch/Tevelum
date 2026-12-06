@@ -33,7 +33,9 @@ final class CloudVaultSession {
     LocalVault? journal,
     bool watch = false,
     StorageTopicRef? backupTopic,
-  }) : _backupTopic = backupTopic,
+    CloudVaultProfile? fallbackProfile,
+  }) : _fallbackProfile = fallbackProfile,
+       _backupTopic = backupTopic,
        _journal = journal,
        _master = master.copy() {
     if (watch) {
@@ -49,6 +51,9 @@ final class CloudVaultSession {
   final LocalVault? _journal;
   final StorageTopicRef? _backupTopic;
   final SecureKey _master;
+  final CloudVaultProfile? _fallbackProfile;
+
+  CloudVaultProfile? get profile => tree.profile ?? _fallbackProfile;
   Future<void> _pending = Future<void>.value();
   Future<void>? _closing;
   StreamSubscription<StorageChange>? _remote;
@@ -62,6 +67,7 @@ final class CloudVaultSession {
   String newGalleryId() => _codec.newId();
 
   Future<void> refresh({bool discoverTopics = true}) => _run(() async {
+    if (_fallbackProfile != null) return;
     await _sync.refresh(_master);
     if (discoverTopics && tree.profile != null) await _synchronizeTopics();
   });
@@ -194,6 +200,90 @@ final class CloudVaultSession {
       }
       return imported;
     },
+  );
+
+  // Scan the complete forum before asking for confirmation or writing metadata.
+  Future<List<CloudEdit>> scanRecovery() async {
+    final edits = <CloudEdit>[];
+    final files = <String, CloudEdit?>{};
+    final roots = {
+      for (final root in tree.childrenOf(null)) root.topicId: root.id,
+    };
+    for (final topic in await _listTopics()) {
+      if (topic.isGeneral || _isSystemTopic(topic)) continue;
+      final topicId = topic.ref.topicId;
+      final parent = roots[topicId] ?? _topicEntryId(topicId);
+      if (!roots.containsKey(topicId)) {
+        if (tree.hasTopicHistory(topicId) || tree.hasEntryHistory(parent)) {
+          continue;
+        }
+        edits.add(
+          CloudEdit.put(
+            CloudEntry(
+              id: parent,
+              name: _folderName(topic.name),
+              topicId: topicId,
+            ),
+          ),
+        );
+      }
+
+      final index = await _index(topic.ref);
+      final results = <String, RemoteManifestFile>{};
+      final cursors = <int>{};
+      int? cursor;
+      do {
+        final page = await index.scanPage(masterKey: _master, cursor: cursor);
+        for (final file in page.items) {
+          if (tree.hasEntryHistory(file.objectId)) continue;
+          results.update(
+            file.objectId,
+            (previous) => previous.merge(file),
+            ifAbsent: () => file,
+          );
+        }
+        cursor = page.next;
+        if (cursor != null && !cursors.add(cursor)) throw _conflict;
+      } while (cursor != null);
+      for (final file in results.values) {
+        if (file.revisions.isEmpty) continue;
+        if (files.containsKey(file.objectId) ||
+            file.status != RemoteManifestStatus.authenticated) {
+          files[file.objectId] = null;
+          continue;
+        }
+        final edit = _entryForRevision(file, parent);
+        files[file.objectId] = CloudEntry.validName(edit.entry!.name)
+            ? edit
+            : null;
+      }
+    }
+    return [...edits, ...files.values.whereType<CloudEdit>()];
+  }
+
+  Future<void> restoreMetadata(
+    List<CloudEdit> edits,
+    CloudVaultProfile fallback,
+  ) async {
+    const batch = 100;
+    for (var offset = 0; offset < edits.length; offset += batch) {
+      await _publish(edits.skip(offset).take(batch).toList());
+    }
+    await _sync.publish(
+      _master,
+      _codec.newId(),
+      const [],
+      profile: (
+        value: tree.profile ?? fallback,
+        expected: tree.profileRevision,
+      ),
+      recovered: true,
+    );
+  }
+
+  static const _recoveryRequired = TvlException(
+    TvlErrorCode.ioFailure,
+    'Cloud metadata recovery required',
   );
 
   Future<List<StorageTopic>> _listTopics() async {
@@ -435,6 +525,7 @@ final class CloudVaultSession {
   }
 
   Future<void> saveProfile(CloudVaultProfile value) {
+    if (_fallbackProfile != null) throw _recoveryRequired;
     final expected = tree.profileRevision;
     return _run(
       () => _sync.publish(
@@ -583,6 +674,7 @@ final class CloudVaultSession {
   }
 
   Future<T> _mutate<T>(Future<T> Function() action) => _run(() async {
+    if (_fallbackProfile != null) throw _recoveryRequired;
     await _sync.refresh(_master);
     return action();
   });
