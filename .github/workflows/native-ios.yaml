@@ -221,7 +221,10 @@ jobs:
           probe=$(python3 -c 'import secrets; print("f347" + secrets.token_hex(14))')
           for phase in seed verify; do
             restart_simulator
-            flutter test --no-pub integration_test/native_storage_restart_test.dart \
+            # flutter test uninstalls the integration app after each run.
+            flutter drive --debug --no-pub --keep-app-running --timeout=480 \
+              --driver=integration_test/native_storage_driver.dart \
+              --target=integration_test/native_storage_restart_test.dart \
               -d "$SIMULATOR_UDID" --dart-define=TEVELUM_NATIVE_RESTART_PHASE="$phase" \
               --dart-define=TEVELUM_NATIVE_RESTART_PROBE="$probe"
           done
