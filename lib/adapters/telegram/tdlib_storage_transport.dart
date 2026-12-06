@@ -899,14 +899,22 @@ final class TdlibStorageTransport
             topic?['@type'] == 'messageTopicForum' &&
             topicId is int &&
             messageId is int &&
-            _map(message?['content'])?['@type'] == 'messageDocument' &&
             message?['sending_state'] == null) {
-          yield (
-            kind: StorageChangeKind.document,
-            scope: scope,
-            topicId: topicId,
-            messageId: messageId,
-          );
+          final kind = switch (_map(message?['content'])?['@type']) {
+            'messageDocument' => StorageChangeKind.document,
+            'messageForumTopicCreated' ||
+            'messageForumTopicEdited' ||
+            'messageForumTopicIsHiddenToggled' => StorageChangeKind.topic,
+            _ => null,
+          };
+          if (kind != null) {
+            yield (
+              kind: kind,
+              scope: scope,
+              topicId: topicId,
+              messageId: messageId,
+            );
+          }
         }
       } else if (type == 'updateSupergroup' &&
           _map(update['supergroup'])?['id'] == loaded.supergroupId) {

@@ -139,7 +139,7 @@ final class CloudVaultSession {
 
       var imported = 0;
       for (final topic in topics) {
-        if (_isSystemTopic(topic) ||
+        if (topic.ref == _sync.topic ||
             topic.ref.topicId == backupTopic ||
             topic.name.startsWith('tvl-') ||
             !CloudEntry.validName(topic.name)) {
@@ -259,7 +259,8 @@ final class CloudVaultSession {
 
     final imports = [
       for (final topic in topics.values)
-        if (!_isSystemTopic(topic) &&
+        if (!topic.isGeneral &&
+            !_isSystemTopic(topic) &&
             !_provisionalName.hasMatch(topic.name) &&
             !tree.hasTopicHistory(topic.ref.topicId) &&
             !tree.hasEntryHistory(_topicEntryId(topic.ref.topicId)))
@@ -280,7 +281,6 @@ final class CloudVaultSession {
   bool _isSystemTopic(StorageTopic topic) =>
       topic.ref == _sync.topic ||
       topic.ref == _backupTopic ||
-      topic.isGeneral ||
       topic.isHidden ||
       topic.name == '_backend' ||
       topic.name == 'Tevelum Vault Index';
@@ -625,6 +625,7 @@ final class CloudVaultSession {
         topic.ref.topicId <= 0 ||
         tree.hasTopicHistory(topic.ref.topicId) ||
         _isSystemTopic(topic) ||
+        topic.isGeneral ||
         topic.isClosed) {
       throw const StorageTransportException(
         StorageTransportProblem.malformedResponse,
