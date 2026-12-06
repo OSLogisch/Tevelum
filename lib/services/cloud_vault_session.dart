@@ -220,7 +220,7 @@ final class CloudVaultSession {
     final roots = tree.childrenOf(null).toList(growable: false);
     final lookup = _storage;
     // Forum pagination can omit a topic while its order changes. Confirm
-    // absence by ID before recording any removal.
+    // absence by ID before hiding an existing folder.
     if (lookup is StorageTopicLookup) {
       for (final root in roots) {
         final id = root.topicId!;
@@ -241,19 +241,21 @@ final class CloudVaultSession {
       final topic = topics[root.topicId];
       if ((topic == null && lookup is StorageTopicLookup) ||
           (topic != null && _isSystemTopic(topic))) {
-        visibilityChanged = tree.markTopicUnavailable(root.topicId!) ||
-            visibilityChanged;
+        visibilityChanged =
+            tree.markTopicUnavailable(root.topicId!) || visibilityChanged;
       }
     }
     if (visibilityChanged) _updates.add(null);
 
     for (final root in roots) {
-      final topic = topics[root.topicId];
-      if (topic != null &&
-          tree.isVisible(root.id) &&
+      final current = tree.entries[root.id];
+      final topic = topics[current?.topicId];
+      if (current != null &&
+          topic != null &&
+          tree.isVisible(current.id) &&
           !_provisionalName.hasMatch(topic.name)) {
         final name = _folderName(topic.name);
-        if (name != root.name) await _renameEntry(root, name);
+        if (name != current.name) await _renameEntry(current, name);
       }
     }
 
@@ -483,17 +485,17 @@ final class CloudVaultSession {
   });
 
   Future<void> _renameEntry(CloudEntry entry, String name) => _publish([
-      CloudEdit.put(
-        CloudEntry(
-          id: entry.id,
-          name: name,
-          parentId: entry.parentId,
-          topicId: entry.topicId,
-          file: entry.file,
-        ),
-        expected: tree.revisionOf(entry.id),
+    CloudEdit.put(
+      CloudEntry(
+        id: entry.id,
+        name: name,
+        parentId: entry.parentId,
+        topicId: entry.topicId,
+        file: entry.file,
       ),
-    ]);
+      expected: tree.revisionOf(entry.id),
+    ),
+  ]);
 
   Future<void> move(String id, {String? parentId}) => _mutate(() async {
     final entry = _entry(id);

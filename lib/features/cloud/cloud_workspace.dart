@@ -246,7 +246,12 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
         setState(() => _notice = 'Verbinde das Telegram-Konto dieses Tresors.');
       return null;
     }
-    final backupTopic = await widget.telegram.readBackupTopic();
+    StorageTopicRef? backupTopic;
+    try {
+      backupTopic = await widget.telegram.readBackupTopic();
+    } on Exception {
+      // Optional legacy backup settings must not block vault unlock.
+    }
     if (!mounted || !identical(authorization, _authorization)) return null;
     final session = await _store.unlock(
       storage,
