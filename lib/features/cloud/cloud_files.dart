@@ -62,7 +62,9 @@ class _CloudFilesState extends State<CloudFiles> {
     super.initState();
     _updates = widget.session.updates.listen((_) {
       if (!mounted) return;
-      if (_folder != null && !_tree.isVisible(_folder!)) {
+      if (_folder != null &&
+          _tree.entries.containsKey(_folder) &&
+          !_tree.isVisible(_folder!)) {
         _navigate(null);
       } else {
         setState(() {});

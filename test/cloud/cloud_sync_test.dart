@@ -258,6 +258,19 @@ void main() {
     expect(find.text('Unterordner'), findsOneWidget);
 
     await tester.runAsync(() async {
+      await transport.renameTopic(ref, '_backend');
+      await session.refresh();
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Unterordner'), findsNothing);
+    await tester.runAsync(() async {
+      await transport.renameTopic(ref, 'In Telegram benannt');
+      await session.refresh();
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('In Telegram benannt'), findsOneWidget);
+
+    await tester.runAsync(() async {
       transport._additionalTopics.removeWhere((item) => item.ref == ref);
       await session.refresh();
     });

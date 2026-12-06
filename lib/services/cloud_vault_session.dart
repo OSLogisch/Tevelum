@@ -239,11 +239,13 @@ final class CloudVaultSession {
     var visibilityChanged = false;
     for (final root in roots) {
       final topic = topics[root.topicId];
-      if ((topic == null && lookup is StorageTopicLookup) ||
-          (topic != null && _isSystemTopic(topic))) {
-        visibilityChanged =
-            tree.markTopicUnavailable(root.topicId!) || visibilityChanged;
-      }
+      if (topic == null && lookup is! StorageTopicLookup) continue;
+      visibilityChanged =
+          tree.setTopicAvailable(
+            root.topicId!,
+            topic != null && !_isSystemTopic(topic),
+          ) ||
+          visibilityChanged;
     }
     if (visibilityChanged) _updates.add(null);
 

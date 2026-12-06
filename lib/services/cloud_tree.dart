@@ -131,7 +131,9 @@ final class CloudTree {
       _entries.containsKey(id) ? _revisions[id] : null;
   bool hasTopicHistory(int topicId) => _claimedTopics.contains(topicId);
 
-  bool markTopicUnavailable(int topicId) => _unavailableTopics.add(topicId);
+  bool setTopicAvailable(int topicId, bool available) => available
+      ? _unavailableTopics.remove(topicId)
+      : _unavailableTopics.add(topicId);
 
   bool isVisible(String id) {
     final initial = _entries[id];
