@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium_sumo.dart';
 import 'package:tevelum/adapters/platform/document_sources.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/services/cloud_thumbnail.dart';
 import 'package:tevelum/services/local_vault.dart';
 import 'package:tevelum/services/storage_transport.dart';
@@ -64,6 +65,134 @@ void main() {
         for (final image in images) {
           image?.dispose();
         }
+      }
+    },
+  );
+
+  test(
+    'reopens verified thumbnails offline with the encrypted vault catalog',
+    () async {
+      final scratch = await Directory.systemTemp.createTemp(
+        'tevelum-preview-cache-',
+      );
+      addTearDown(() => scratch.delete(recursive: true));
+      final sodium = await LocalVault.openSodium();
+      final key = TvlVaultCrypto(sodium).createMasterKey();
+      addTearDown(key.dispose);
+      final path = '${scratch.path}/vault.sqlite3';
+      final installation = Uint8List(16);
+      final transport = _PreviewStorage(scratch);
+      final sender = CloudThumbnail(sodium, transport, () async => scratch);
+      addTearDown(sender.close);
+      final id = await sender.publish(
+        topic: _topic,
+        fileId: _id,
+        master: key,
+        mime: 'image/png',
+        source: _PreviewSource(await _png()),
+      );
+      final ref = (topic: _topic, messageId: id!);
+      final database = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: key,
+        installationId: installation,
+      );
+      final receiver = CloudThumbnail(
+        sodium,
+        transport,
+        () async => scratch,
+        cache: database,
+      );
+      try {
+        final online = await receiver.load(ref, key);
+        expect(online?.width, 20);
+        online?.dispose();
+        expect(transport.downloaded, [ref]);
+        final row = database
+            .select('SELECT envelope FROM cloud_thumbnail_cache')
+            .single;
+        expect(row['envelope'], await transport.cache.readAsBytes());
+      } finally {
+        receiver.close();
+        database.dispose();
+      }
+      final bytes = File(path).readAsBytesSync();
+      expect(
+        String.fromCharCodes(bytes.take(16)),
+        isNot(startsWith('SQLite format 3')),
+      );
+      expect(String.fromCharCodes(bytes), isNot(contains(_id)));
+
+      final reopened = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: key,
+        installationId: installation,
+      );
+      final offline = CloudThumbnail(
+        sodium,
+        null,
+        () async => scratch,
+        cache: reopened,
+      );
+      try {
+        final fromDisk = await offline.load(ref, key);
+        expect(fromDisk?.height, 16);
+        fromDisk?.dispose();
+        expect(
+          await offline.load((
+            topic: _topic,
+            messageId: ref.messageId + 1,
+          ), key),
+          isNull,
+        );
+        expect(transport.downloaded, [ref]);
+        reopened.execute('''
+          WITH RECURSIVE sequence(id) AS (
+            VALUES (100)
+            UNION ALL SELECT id + 1 FROM sequence WHERE id < 359
+          )
+          INSERT INTO cloud_thumbnail_cache
+          SELECT account_id, chat_id, topic_id, id, object_id, envelope, accessed - 3600000
+          FROM cloud_thumbnail_cache, sequence WHERE message_id = 42;
+        ''');
+        final connected = CloudThumbnail(
+          sodium,
+          null,
+          () async => scratch,
+          cache: reopened,
+          currentStorage: () => transport,
+        );
+        addTearDown(connected.close);
+        expect(
+          await connected.publish(
+            topic: _topic,
+            fileId: _id,
+            master: key,
+            mime: 'image/png',
+            source: _PreviewSource(await _png()),
+          ),
+          id,
+        );
+        expect(
+          reopened
+              .select('SELECT count(*) AS quantity FROM cloud_thumbnail_cache')
+              .single['quantity'],
+          256,
+        );
+        reopened.execute('UPDATE cloud_thumbnail_cache SET accessed = 1');
+        final expired = CloudThumbnail(
+          sodium,
+          null,
+          () async => scratch,
+          cache: reopened,
+        );
+        addTearDown(expired.close);
+        expect(await expired.load(ref, key), isNull);
+      } finally {
+        offline.close();
+        reopened.dispose();
       }
     },
   );
