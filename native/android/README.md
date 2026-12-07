@@ -13,10 +13,10 @@ flutter build apk --release --split-per-abi --target-platform android-arm64,andr
 ```
 
 Der Bootstrap lädt die gepinnten Quellen für TDLib, libsodium, Zstd,
-OpenSSL und SQLite. Das Buildrezept prüft ihre Größe und SHA-256-Prüfsumme
+OpenSSL und SQLCipher. Das Buildrezept prüft ihre Größe und SHA-256-Prüfsumme
 erneut vor der Extraktion. TDLib verwendet statisches OpenSSL, NDK-Zlib und
 statische libc++. Die C-Schnittstelle `tdjson` meldet den Quellcommit über
-`commit_hash`. SQLite wird aus der mit Hostwerkzeugen erzeugten Amalgamation
+`commit_hash`. SQLCipher wird aus der mit Hostwerkzeugen erzeugten Amalgamation
 gebaut. Der Build verwendet keine Telegram-Credentials.
 
 Der native Build legt pro ABI die vier Bibliotheken unter

@@ -98,9 +98,14 @@ void main() {
     catalog.writeRebuildCheckpoint((cursor: 273, completed: false));
     final wrongKey = sodium.secureRandom(32);
     addTearDown(wrongKey.dispose);
-    expect(open(key: wrongKey).readRebuildCheckpoint, corrupt);
+    expect(() => open(key: wrongKey), corrupt);
 
-    final raw = sqlite3.open(path);
+    final raw = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: installationId,
+    );
     addTearDown(raw.dispose);
     final checkpoint = raw
         .select('SELECT payload FROM remote_rebuild_checkpoints')
@@ -155,8 +160,6 @@ void main() {
         ),
       );
       final raw = sqlite3.open(path);
-      addTearDown(raw.dispose);
-      // Keep the v1 connection open so its newest committed pages stay in WAL.
       raw.execute('''
         PRAGMA journal_mode = WAL;
         PRAGMA wal_autocheckpoint = 0;
@@ -177,7 +180,15 @@ void main() {
         ],
       );
 
+      // Simulate restart after a crash with committed pages still in WAL.
+      final source = File(path).readAsBytesSync();
+      final wal = File('$path-wal').readAsBytesSync();
+      raw.dispose();
+      File(path).writeAsBytesSync(source);
+      File('$path-wal').writeAsBytesSync(wal);
+      File('$path.cipher-stage').writeAsStringSync('interrupted export');
       final offline = open(readOnly: true);
+      expect(File('$path.cipher-stage').existsSync(), isFalse);
       expect(offline.readRebuildCheckpoint(), isNull);
       expect(offline.readPage().items.single.metadata.name, 'legacy.txt');
       offline.close();
@@ -189,9 +200,17 @@ void main() {
       migrated.close();
 
       final backupDir = root.listSync().whereType<Directory>().single;
-      final backup = sqlite3.open(
-        backupDir.listSync().whereType<File>().single.path,
-        mode: OpenMode.readOnly,
+      final backupPath = backupDir
+          .listSync()
+          .where((entry) => entry.path.endsWith('remote-catalog.sqlite3'))
+          .single
+          .path;
+      final backup = openVaultDatabase(
+        backupPath,
+        sodium: sodium,
+        masterKey: master,
+        installationId: installationId,
+        readOnly: true,
       );
       addTearDown(backup.dispose);
       expect(backup.userVersion, 1);

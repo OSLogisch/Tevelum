@@ -3,7 +3,7 @@ name: Verify
 on:
   pull_request:
   push:
-    branches: [main, codex/tevelum-build11-step1, codex/tevelum-build13]
+    branches: [main, codex/tevelum-build11-step1, codex/tevelum-build13, build-14]
 
 permissions:
   contents: read
@@ -22,13 +22,19 @@ jobs:
           test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Install Linux test libraries
-        run: sudo apt-get update && sudo apt-get install -y libsodium23 libzstd1
+        run: sudo apt-get update && sudo apt-get install -y libsodium23 libzstd1 libssl-dev tcl
       - run: flutter --version
       - run: flutter pub get --enforce-lockfile
       - run: dart pub get --enforce-lockfile
         working-directory: packages/tvl_core
       - run: dart format --output=none --set-exit-if-changed lib test integration_test packages tool
       - run: flutter analyze
+      - name: Build pinned SQLCipher for Linux tests
+        run: |
+          dart run tool/bootstrap_native.dart linux
+          bash native/build_linux_sqlcipher.sh "$RUNNER_TEMP/libsqlcipher.so"
+          python3 native/smoke_abi.py --sqlcipher "$RUNNER_TEMP/libsqlcipher.so"
+          echo "TEVELUM_SQLCIPHER_LIBRARY=$RUNNER_TEMP/libsqlcipher.so" >> "$GITHUB_ENV"
       - run: flutter test --dart-define=TEVELUM_CAPTURE_DIRECTORY=build/ui-screenshots
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

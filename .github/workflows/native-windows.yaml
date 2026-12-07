@@ -57,7 +57,7 @@ jobs:
           python native/windows/build.py --vcpkg (Join-Path $env:RUNNER_TEMP tv) --windows-sdk $env:WINDOWS_SDK
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bin = 'build/native/windows-x64/bin'
-          python native/smoke_abi.py --tdlib "$bin/tdjson.dll" --sodium "$bin/libsodium.dll" --zstd "$bin/zstd.dll" --sqlite "$bin/sqlite3.dll"
+          python native/smoke_abi.py --tdlib "$bin/tdjson.dll" --sodium "$bin/libsodium.dll" --zstd "$bin/zstd.dll" --sqlcipher "$bin/sqlite3.dll"
       - name: Test Windows archive paths
         run: |
           $env:TEVELUM_TEST_SODIUM = (Resolve-Path build/native/windows-x64/bin/libsodium.dll).Path

@@ -9,7 +9,6 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
-import 'package:sqlite3/open.dart';
 import 'package:tevelum/adapters/platform/document_sources.dart';
 import 'package:tevelum/adapters/sqlite/upload_journal.dart';
 import 'package:tevelum/services/tvl_upload_staging.dart';
@@ -40,10 +39,6 @@ void main() {
   );
 
   setUpAll(() async {
-    open.overrideFor(
-      OperatingSystem.linux,
-      () => DynamicLibrary.open('libsqlite3.so.0'),
-    );
     final library = DynamicLibrary.open(
       Platform.environment['TEVELUM_SODIUM_LIBRARY'] ?? 'libsodium.so.23',
     );

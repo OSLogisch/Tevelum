@@ -5,8 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
-import 'package:sqlite3/open.dart';
-import 'package:sqlite3/sqlite3.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/adapters/sqlite/upload_journal.dart';
 import 'package:tevelum/services/upload_coordinator.dart';
 import 'package:tvl_core/tvl_core.dart';
@@ -31,12 +30,6 @@ void main() {
   );
 
   setUpAll(() async {
-    if (Platform.isLinux) {
-      open.overrideFor(
-        OperatingSystem.linux,
-        () => DynamicLibrary.open('libsqlite3.so.0'),
-      );
-    }
     sodium = await SodiumInit.init(
       () => DynamicLibrary.open(
         Platform.environment['TEVELUM_SODIUM_LIBRARY'] ?? 'libsodium.so.23',
@@ -308,7 +301,12 @@ void main() {
         expect(printable, isNot(contains('-984521346521')));
       }
 
-      final db = sqlite3.open('${directory.path}/journal.sqlite');
+      final db = openVaultDatabase(
+        '${directory.path}/journal.sqlite',
+        sodium: sodium,
+        masterKey: master,
+        installationId: Uint8List(16),
+      );
       try {
         db.execute(
           'INSERT INTO job_parts (workspace, job, ordinal, payload) '

@@ -158,14 +158,18 @@ def build_zstd(source, work, ndk, abi, jobs):
     return build_dir / "lib/libzstd.so"
 
 
-def build_sqlite(amalgamation, work, toolchain, abi):
+def build_sqlite(amalgamation, openssl, work, toolchain, abi):
     target, _, _ = ABIS[abi]
     output = work / "libsqlite3.so"
     run(
         toolchain / f"{target}{MIN_API}-clang", "-shared", "-fPIC", "-O2",
+        "-DSQLITE_HAS_CODEC", "-DSQLITE_TEMP_STORE=3",
+        "-DSQLITE_EXTRA_INIT=sqlcipher_extra_init",
+        "-DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown",
         "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_COLUMN_METADATA",
+        "-I", openssl / "include",
         "-Wl,-z,max-page-size=16384", "-Wl,-soname,libsqlite3.so",
-        "-o", output, amalgamation, "-lm",
+        "-o", output, amalgamation, openssl / "lib/libcrypto.a", "-ldl", "-lm",
     )
     return output
 
@@ -188,6 +192,12 @@ def verify_elf(path, toolchain, abi):
     ]
     if not loads or any(alignment < 16384 for alignment in loads):
         raise ValueError(f"{path.name} has an ELF load segment below 16 KiB alignment")
+    if path.name == "libsqlite3.so":
+        symbols = subprocess.check_output(
+            [readelf, "--dyn-syms", "--wide", str(path)], text=True,
+        )
+        if not any(line.split()[-1:] == ["sqlite3_key"] for line in symbols.splitlines()):
+            raise ValueError("SQLite Android library does not export sqlite3_key")
     dynamic = subprocess.check_output([readelf, "-dW", str(path)], text=True)
     for dependency in ("libcrypto.so", "libssl.so", "libc++_shared.so"):
         if dependency in dynamic:
@@ -251,7 +261,7 @@ def build(args):
     abis = args.abi or ABIS
     if any(not (jni / abi).exists() for abi in abis):
         prepare_tdlib(source_trees["tdlib"], work, args.jobs)
-        sqlite = prepare_sqlite(source_trees["sqlite"], work, args.jobs)
+        sqlite = prepare_sqlite(source_trees["sqlcipher"], work, args.jobs)
         for abi in abis:
             if (jni / abi).exists():
                 continue
@@ -260,8 +270,8 @@ def build(args):
             # Build the smaller libraries first so diagnostics arrive before TDLib.
             sodium = build_sodium(source_trees["libsodium"], target_work, toolchain, abi, args.jobs)
             zstd = build_zstd(source_trees["zstd"], target_work, ndk, abi, args.jobs)
-            sqlite_so = build_sqlite(sqlite, target_work, toolchain, abi)
             openssl = build_openssl(source_trees["openssl"], target_work, ndk, toolchain, abi, args.jobs)
+            sqlite_so = build_sqlite(sqlite, openssl, target_work, toolchain, abi)
             tdlib = build_tdlib(
                 source_trees["tdlib"], sources["tdlib"]["revision"], openssl,
                 target_work, ndk, abi, args.jobs,

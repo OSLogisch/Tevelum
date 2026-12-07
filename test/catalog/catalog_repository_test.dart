@@ -4,15 +4,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
-import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tevelum/adapters/sqlite/catalog_repository.dart';
+import 'package:tevelum/adapters/sqlite/native_sqlite.dart';
 import 'package:tevelum/services/backup_snapshot.dart';
-
-void _openSqliteForLinux() => open.overrideFor(
-  OperatingSystem.linux,
-  () => DynamicLibrary.open('libsqlite3.so.0'),
-);
 
 String _id(int value) => value.toRadixString(16).padLeft(32, '0');
 
@@ -32,9 +27,6 @@ void main() {
   );
 
   setUpAll(() async {
-    if (Platform.isLinux) {
-      _openSqliteForLinux();
-    }
     final library =
         Platform.environment['TEVELUM_SODIUM_LIBRARY'] ?? 'libsodium.so.23';
     sodium = await SodiumInit.init(() => DynamicLibrary.open(library));
@@ -368,7 +360,12 @@ void main() {
     addTearDown(other.close);
     expect(other.search(marker), isEmpty);
 
-    final inspection = sqlite3.open(path);
+    final inspection = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
     try {
       final blobs = inspection.select('SELECT metadata FROM files ORDER BY id');
       expect(blobs[0]['metadata'], isA<Uint8List>());
@@ -423,16 +420,73 @@ void main() {
   test('migrates version one and refuses an unknown schema version', () {
     repository.createFolder(id: _id(3), name: 'Persisted name');
     repository.close();
+    final encrypted = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
+    final plaintext = '$path.build13';
+    encrypted.execute("ATTACH DATABASE ? AS legacy KEY ''", [plaintext]);
+    encrypted.select("SELECT sqlcipher_export('legacy')");
+    encrypted.execute('DETACH DATABASE legacy');
+    encrypted.dispose();
+    File(plaintext).renameSync(path);
     final legacy = sqlite3.open(path);
     legacy.execute('DROP TABLE topics');
     legacy.execute('DROP TABLE backup_state');
     legacy.userVersion = 1;
     legacy.dispose();
+    final wrong = sodium.secureRandom(32);
+    addTearDown(wrong.dispose);
+    final original = File(path).readAsBytesSync();
+    expect(
+      () => CatalogRepository.open(
+        path: path,
+        sodium: sodium,
+        masterKey: wrong,
+        installationId: Uint8List(16),
+        workspace: _id(1),
+      ),
+      throwsA(isA<CatalogException>()),
+    );
+    expect(File(path).readAsBytesSync(), original);
     final reopened = open();
     expect(reopened.search('persist').single.id, _id(3));
     reopened.close();
+    for (final file in [
+      File(path),
+      directory
+          .listSync()
+          .whereType<Directory>()
+          .single
+          .listSync()
+          .where((entry) => entry.path.endsWith('catalog.sqlite3'))
+          .whereType<File>()
+          .single,
+    ]) {
+      final bytes = file.readAsBytesSync();
+      expect(
+        String.fromCharCodes(bytes.take(16)),
+        isNot(startsWith('SQLite format 3')),
+      );
+    }
+    final unkeyed = sqlite3.open(path, mode: OpenMode.readOnly);
+    try {
+      expect(
+        () => unkeyed.select('SELECT name FROM sqlite_schema'),
+        throwsA(isA<SqliteException>()),
+      );
+    } finally {
+      unkeyed.dispose();
+    }
 
-    final inspection = sqlite3.open(path);
+    final inspection = openVaultDatabase(
+      path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: Uint8List(16),
+    );
     expect(inspection.userVersion, 2);
     inspection.userVersion = 999;
     inspection.dispose();

@@ -95,7 +95,13 @@ void main() {
         }
       }
 
-      final db = sqlite3.open(database.path, mode: OpenMode.readOnly);
+      final db = openVaultDatabase(
+        database.path,
+        sodium: sodium,
+        masterKey: key,
+        installationId: File('${root.path}/installation-id').readAsBytesSync(),
+        readOnly: true,
+      );
       try {
         expect(
           db.select('SELECT count(*) FROM folders').single.values.single,

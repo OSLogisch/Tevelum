@@ -9,6 +9,7 @@ import 'package:tvl_core/tvl_core.dart';
 import '../../services/remote_manifest_index.dart';
 import '../../services/storage_transport.dart';
 import 'catalog_repository.dart';
+import 'native_sqlite.dart';
 
 typedef RemoteCatalogCursor = ({String objectId, int messageId});
 
@@ -70,23 +71,43 @@ final class SqliteRemoteCatalog {
         topic.topicId <= 0) {
       throw ArgumentError('Invalid remote catalog scope');
     }
+    final key = _deriveRowKey(sodium, masterKey, installationId);
+    Database? db;
+    try {
+      Database connect(String location, {required bool readOnly}) => _connect(
+        location,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        workspace: workspace,
+        rowKey: key,
+        readOnly: readOnly,
+      );
+      db = connect(path, readOnly: readOnly);
+      final catalog = SqliteRemoteCatalog._(db, sodium, key, workspace, topic);
+      if (!readOnly) {
+        catalog._initialize(() => _backupBeforeMigration(path, connect));
+      }
+      return catalog;
+    } catch (_) {
+      db?.dispose();
+      key.dispose();
+      rethrow;
+    }
+  }
+
+  static SecureKey _deriveRowKey(
+    Sodium sodium,
+    SecureKey masterKey,
+    Uint8List installationId,
+  ) {
     final derived = sodium.crypto.genericHash(
       message: TvlKeyDomains.local(installationId, TvlLocalKey.row),
       key: masterKey,
       outLen: 32,
     );
-    SecureKey? key;
-    Database? db;
     try {
-      key = sodium.secureCopy(derived);
-      db = _connect(path, readOnly: readOnly);
-      final catalog = SqliteRemoteCatalog._(db, sodium, key, workspace, topic);
-      if (!readOnly) catalog._initialize(path);
-      return catalog;
-    } catch (_) {
-      db?.dispose();
-      key?.dispose();
-      rethrow;
+      return sodium.secureCopy(derived);
     } finally {
       derived.fillRange(0, derived.length, 0);
     }
@@ -96,6 +117,9 @@ final class SqliteRemoteCatalog {
   /// IDs are routing information. File names are authenticated on readPage.
   static StoragePage<int, int> readTopics({
     required String path,
+    required Sodium sodium,
+    required SecureKey masterKey,
+    required Uint8List installationId,
     required String workspace,
     required StorageScope scope,
     int? after,
@@ -109,8 +133,18 @@ final class SqliteRemoteCatalog {
         limit > _pageSize) {
       throw ArgumentError('Invalid remote catalog topic page');
     }
-    final db = _connect(path, readOnly: true);
+    final key = _deriveRowKey(sodium, masterKey, installationId);
+    Database? db;
     try {
+      db = _connect(
+        path,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        workspace: workspace,
+        rowKey: key,
+        readOnly: true,
+      );
       final rows = db.select(
         'SELECT DISTINCT topic_id FROM remote_manifests '
         'WHERE workspace = ? AND account_id = ? AND chat_id = ? '
@@ -122,15 +156,35 @@ final class SqliteRemoteCatalog {
       );
       return StoragePage(items, rows.length > limit ? items.last : null);
     } finally {
-      db.dispose();
+      db?.dispose();
+      key.dispose();
     }
   }
 
-  static Database _connect(String path, {required bool readOnly}) {
-    final db = sqlite3.open(
-      path,
-      mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
-    );
+  static Database _connect(
+    String path, {
+    required Sodium sodium,
+    required SecureKey masterKey,
+    required Uint8List installationId,
+    required String workspace,
+    required SecureKey rowKey,
+    required bool readOnly,
+  }) {
+    final Database db;
+    try {
+      db = openVaultDatabase(
+        path,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        readOnly: readOnly,
+        legacyBackupPrefix: readOnly ? null : '.remote-catalog-v1-',
+        verifyLegacy: (source) =>
+            _verifyLegacy(source, sodium, rowKey, workspace),
+      );
+    } on VaultDatabaseException {
+      throw _corrupt;
+    }
     try {
       db.execute('PRAGMA busy_timeout = 1500');
       db.execute('PRAGMA trusted_schema = OFF');
@@ -144,6 +198,52 @@ final class SqliteRemoteCatalog {
     } catch (_) {
       db.dispose();
       rethrow;
+    }
+  }
+
+  static void _verifyLegacy(
+    Database source,
+    Sodium sodium,
+    SecureKey rowKey,
+    String workspace,
+  ) {
+    final version = source.userVersion;
+    if (_readApplicationId(source) != _applicationId ||
+        (version != _legacySchemaVersion && version != _schemaVersion)) {
+      throw const CatalogException(CatalogError.unsupportedSchema);
+    }
+    SqliteRemoteCatalog forRow(Row row) =>
+        SqliteRemoteCatalog._(source, sodium, rowKey, workspace, (
+          scope: (
+            accountId: row['account_id'] as int,
+            chatId: row['chat_id'] as int,
+          ),
+          topicId: row['topic_id'] as int,
+        ));
+    final manifests = source.select(
+      'SELECT account_id, chat_id, topic_id, message_id, object_id, deleted, '
+      '$_payloadProjection FROM remote_manifests WHERE workspace = ? LIMIT 1',
+      [workspace],
+    );
+    if (manifests.isNotEmpty) {
+      forRow(manifests.single)._decode(manifests.single);
+      return;
+    }
+    if (source.select('SELECT 1 FROM remote_manifests LIMIT 1').isNotEmpty) {
+      throw _corrupt;
+    }
+    if (version == _legacySchemaVersion) return;
+    final checkpoints = source.select(
+      'SELECT account_id, chat_id, topic_id FROM remote_rebuild_checkpoints '
+      'WHERE workspace = ? LIMIT 1',
+      [workspace],
+    );
+    if (checkpoints.isNotEmpty) {
+      forRow(checkpoints.single).readRebuildCheckpoint();
+    } else if (source
+        .select('SELECT 1 FROM remote_rebuild_checkpoints LIMIT 1')
+        .isNotEmpty) {
+      throw _corrupt;
     }
   }
 
@@ -500,14 +600,14 @@ final class SqliteRemoteCatalog {
   static Object? _readApplicationId(Database db) =>
       db.select('PRAGMA application_id').single.values.single;
 
-  void _initialize(String path) {
+  void _initialize(void Function() backupVersionOne) {
     _write(() {
       final version = _db.userVersion;
       final applicationId = _readApplicationId(_db);
       if (applicationId == _applicationId) {
         if (version == _schemaVersion) return;
         if (version == _legacySchemaVersion) {
-          _backupBeforeMigration(path);
+          backupVersionOne();
           _db.execute(_checkpointSchema);
           _db.userVersion = _schemaVersion;
           return;
@@ -555,7 +655,10 @@ final class SqliteRemoteCatalog {
     ) WITHOUT ROWID;
   ''';
 
-  static void _backupBeforeMigration(String path) {
+  static void _backupBeforeMigration(
+    String path,
+    Database Function(String, {required bool readOnly}) connect,
+  ) {
     // The migration transaction holds the write lock while a separate
     // connection takes a consistent copy, including committed WAL pages.
     final location = File(path).absolute;
@@ -563,7 +666,7 @@ final class SqliteRemoteCatalog {
     final target =
         '${folder.path}${Platform.pathSeparator}remote-catalog.sqlite3';
     try {
-      final source = _connect(location.path, readOnly: true);
+      final source = connect(location.path, readOnly: true);
       try {
         source.execute('VACUUM INTO ?', [target]);
       } finally {
@@ -575,7 +678,7 @@ final class SqliteRemoteCatalog {
       } finally {
         backupFile.closeSync();
       }
-      final backup = _connect(target, readOnly: true);
+      final backup = connect(target, readOnly: true);
       try {
         final check = backup.select('PRAGMA quick_check');
         if (backup.userVersion != _legacySchemaVersion ||

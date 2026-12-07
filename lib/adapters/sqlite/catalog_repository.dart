@@ -7,6 +7,8 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 import 'package:unorm_dart/unorm_dart.dart' as unicode;
 
+import 'native_sqlite.dart';
+
 import '../../services/backup_service.dart';
 import '../../services/backup_snapshot.dart';
 
@@ -108,8 +110,32 @@ final class CatalogRepository {
         installationId,
         TvlLocalKey.search,
       );
-      db = sqlite3.open(path);
-      _initialize(db, path);
+      Database connect(
+        String location, {
+        bool readOnly = false,
+        bool migrateBackups = false,
+      }) => openVaultDatabase(
+        location,
+        sodium: sodium,
+        masterKey: masterKey,
+        installationId: installationId,
+        readOnly: readOnly,
+        legacyBackupPrefix: migrateBackups ? '.catalog-v1-' : null,
+        verifyLegacy: (source) {
+          if (source.userVersion < 1 || source.userVersion > _schemaVersion) {
+            throw const CatalogException(CatalogError.unsupportedSchema);
+          }
+          CatalogRepository._(
+            source,
+            sodium,
+            rowKey,
+            searchKey!,
+            workspace,
+          )._verifyWorkspaceKey(allowCreate: false);
+        },
+      );
+      db = connect(path, migrateBackups: true);
+      _initialize(db, () => _backupBeforeMigration(path, connect));
       final repository = CatalogRepository._(
         db,
         sodium,
@@ -119,6 +145,11 @@ final class CatalogRepository {
       );
       repository._verifyWorkspaceKey();
       return repository;
+    } on VaultDatabaseException {
+      db?.dispose();
+      searchKey?.dispose();
+      rowKey.dispose();
+      throw const CatalogException(CatalogError.corrupt);
     } catch (_) {
       db?.dispose();
       searchKey?.dispose();
@@ -875,12 +906,18 @@ final class CatalogRepository {
     return depth;
   }
 
-  void _verifyWorkspaceKey() {
-    _write(() {
+  void _verifyWorkspaceKey({bool allowCreate = true}) {
+    void verify() {
       final rows = _db.select('SELECT key_check FROM workspaces WHERE id = ?', [
         workspace,
       ]);
       if (rows.isEmpty) {
+        if (!allowCreate) {
+          if (_db.select('SELECT 1 FROM workspaces LIMIT 1').isNotEmpty) {
+            throw const CatalogException(CatalogError.corrupt);
+          }
+          return;
+        }
         final check = _encrypt('workspaces', 'key_check', null, _keyCheckText);
         _db.execute('INSERT INTO workspaces (id, key_check) VALUES (?, ?)', [
           workspace,
@@ -893,7 +930,13 @@ final class CatalogRepository {
           throw const CatalogException(CatalogError.corrupt);
         }
       }
-    });
+    }
+
+    if (allowCreate) {
+      _write(verify);
+    } else {
+      verify();
+    }
   }
 
   void _bumpRevision() {
@@ -968,7 +1011,7 @@ final class CatalogRepository {
     }
   }
 
-  static void _initialize(Database db, String path) {
+  static void _initialize(Database db, void Function() backupVersionOne) {
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA busy_timeout = 1500');
     db.execute('PRAGMA trusted_schema = OFF');
@@ -976,7 +1019,7 @@ final class CatalogRepository {
       final version = db.userVersion;
       if (version == _schemaVersion) return;
       if (version == 1) {
-        _backupBeforeMigration(path);
+        backupVersionOne();
         db.execute(_backupSchema);
         db.userVersion = _schemaVersion;
         return;
@@ -998,14 +1041,17 @@ final class CatalogRepository {
     db.execute('PRAGMA wal_autocheckpoint = 256');
   }
 
-  static void _backupBeforeMigration(String path) {
+  static void _backupBeforeMigration(
+    String path,
+    Database Function(String, {bool readOnly}) connect,
+  ) {
     // The caller holds a RESERVED lock, preventing another writer from
     // changing the v1 source while the independent read connection copies it.
     final location = File(path).absolute;
     final folder = location.parent.createTempSync('.catalog-v1-');
     final target = '${folder.path}${Platform.pathSeparator}catalog.sqlite3';
     try {
-      final source = sqlite3.open(location.path, mode: OpenMode.readOnly);
+      final source = connect(location.path, readOnly: true);
       try {
         source.execute('VACUUM INTO ?', [target]);
       } finally {
@@ -1017,7 +1063,7 @@ final class CatalogRepository {
       } finally {
         backup.closeSync();
       }
-      final verified = sqlite3.open(target, mode: OpenMode.readOnly);
+      final verified = connect(target, readOnly: true);
       try {
         final check = verified.select('PRAGMA quick_check');
         if (verified.userVersion != 1 ||

@@ -28,7 +28,8 @@ python native/windows/build.py --vcpkg $vcpkg --windows-sdk 10.0.26100.0
 
 Das Rezept prüft die Archivhashes vor der Extraktion und nutzt den
 vcpkg-Stand aus `vcpkg.json`. Der Stand enthält OpenSSL 3.6.5#2,
-Zlib 1.3.2#2, SQLite 3.53.4#2 und gperf 3.3#1. OpenSSL und Zlib werden
+Zlib 1.3.2#2 und gperf 3.3#1. Tcl erzeugt den C-Quelltext aus dem
+gepinnten SQLCipher-Archiv. OpenSSL und Zlib werden
 für TDLib statisch mit dynamischer MSVC-Laufzeit gebunden. Der erste
 vcpkg-Lauf kann Prüfsummen-gepinnte Quellen und Buildwerkzeuge herunterladen.
 `TD_GIT_COMMIT_HASH` trägt den im Lock angegebenen Commit in die TDLib-ABI ein.
@@ -42,7 +43,7 @@ lokalen ABI-Test ausführen.
 
 ```powershell
 $nativeBin = 'build/native/windows-x64/bin'
-python native/smoke_abi.py --tdlib "$nativeBin/tdjson.dll" --sodium "$nativeBin/libsodium.dll" --zstd "$nativeBin/zstd.dll" --sqlite "$nativeBin/sqlite3.dll"
+python native/smoke_abi.py --tdlib "$nativeBin/tdjson.dll" --sodium "$nativeBin/libsodium.dll" --zstd "$nativeBin/zstd.dll" --sqlcipher "$nativeBin/sqlite3.dll"
 ```
 
 Der ABI-Test verwendet bei TDLib nur synchrone lokale Optionen und öffnet

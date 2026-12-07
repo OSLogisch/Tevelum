@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'format.dart';
 
-enum TvlLocalKey { row, search }
+enum TvlLocalKey { row, search, database }
 
 /// Byte-exact v1 inputs for 32-byte keyed BLAKE2b via libsodium.
 /// Hashing and master-key memory ownership stay with the native crypto adapter.
@@ -32,6 +32,7 @@ abstract final class TvlKeyDomains {
     final label = switch (purpose) {
       TvlLocalKey.row => 'row',
       TvlLocalKey.search => 'search',
+      TvlLocalKey.database => 'database',
     };
     return Uint8List.fromList([
       ...ascii.encode('TVL1 local'),

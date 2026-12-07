@@ -5,7 +5,7 @@
   "dependencies": [
     {"name": "gperf", "host": true},
     "openssl",
-    {"name": "sqlite3", "host": true},
+    {"name": "tcl", "host": true},
     "zlib"
   ]
 }

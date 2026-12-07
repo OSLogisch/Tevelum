@@ -4,6 +4,7 @@ import argparse
 import ctypes as c
 import json
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -111,6 +112,47 @@ def smoke_sqlite(library):
     return version().decode()
 
 
+def smoke_sqlcipher(library):
+    version = smoke_sqlite(library)
+    open_db = bind(library, "sqlite3_open", c.c_int, c.c_char_p, c.POINTER(c.c_void_p))
+    set_key = bind(library, "sqlite3_key", c.c_int, c.c_void_p, c.c_char_p, c.c_int)
+    execute = bind(library, "sqlite3_exec", c.c_int, c.c_void_p, c.c_char_p,
+                   c.c_void_p, c.c_void_p, c.c_void_p)
+    close = bind(library, "sqlite3_close", c.c_int, c.c_void_p)
+    key = b"x'" + (b"1a" * 32) + b"'"
+    with tempfile.TemporaryDirectory(prefix="tevelum-cipher-") as root:
+        path = Path(root) / "smoke.sqlite3"
+        database = c.c_void_p()
+        try:
+            require(open_db(os.fsencode(path), c.byref(database)) == 0, "SQLCipher open failed")
+            require(set_key(database, key, len(key)) == 0, "SQLCipher key failed")
+            require(execute(database, b"CREATE TABLE smoke (value INTEGER)",
+                            None, None, None) == 0, "SQLCipher create failed")
+        finally:
+            if database:
+                close(database)
+        with path.open("rb") as file:
+            require(file.read(16) != b"SQLite format 3\x00", "SQLCipher stored a clear header")
+        database = c.c_void_p()
+        try:
+            require(open_db(os.fsencode(path), c.byref(database)) == 0, "SQLCipher reopen failed")
+            require(execute(database, b"SELECT name FROM sqlite_schema",
+                            None, None, None) == 26, "Database opened without key")
+        finally:
+            if database:
+                close(database)
+        database = c.c_void_p()
+        try:
+            require(open_db(os.fsencode(path), c.byref(database)) == 0, "SQLCipher reopen failed")
+            require(set_key(database, key, len(key)) == 0, "SQLCipher key failed")
+            require(execute(database, b"SELECT value FROM smoke",
+                            None, None, None) == 0, "Key did not open encrypted pages")
+        finally:
+            if database:
+                close(database)
+    return version
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     checks = {
@@ -118,6 +160,7 @@ def main():
         "sodium": smoke_sodium,
         "zstd": smoke_zstd,
         "sqlite": smoke_sqlite,
+        "sqlcipher": smoke_sqlcipher,
     }
     for name in checks:
         parser.add_argument(f"--{name}", type=Path)

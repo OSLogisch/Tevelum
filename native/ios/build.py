@@ -27,7 +27,7 @@ MINIMUM_OS = "13.0"
 IPA_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 IPA_MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 IPA_MAX_ENTRIES = 20_000
-SOURCE_NAMES = {"tdlib", "libsodium", "zstd", "openssl", "sqlite"}
+SOURCE_NAMES = {"tdlib", "libsodium", "zstd", "openssl", "sqlcipher"}
 ABI = {
     "_td_create_client_id", "_td_send", "_td_receive", "_td_execute",
     "_sodium_init", "_sodium_version_string", "_sodium_malloc", "_sodium_free",
@@ -44,7 +44,7 @@ ABI = {
         "getFrameContentSize", "getDictID_fromFrame", "findFrameCompressedSize",
     )),
     "_sqlite3_libversion", "_sqlite3_open_v2", "_sqlite3_prepare_v3",
-    "_sqlite3_exec", "_sqlite3_close_v2",
+    "_sqlite3_exec", "_sqlite3_close_v2", "_sqlite3_key",
 }
 
 
@@ -188,7 +188,7 @@ def build_native(args, work, result, sources, sdk, versions):
     )
     run("cmake", "--build", zstd, "--target", "libzstd_static", "--parallel", args.jobs, env=env)
 
-    sqlite = trees["sqlite"]
+    sqlite = trees["sqlcipher"]
     run(sqlite / "configure", "--disable-tcl", cwd=sqlite, env=env)
     run(*make, "sqlite3.c", cwd=sqlite, env=env)
     sqlite_object = work / "tevelum_sqlite3.o"
@@ -196,7 +196,11 @@ def build_native(args, work, result, sources, sdk, versions):
         *apple("clang"), "-arch", "arm64", "-isysroot", sdk,
         f"-miphoneos-version-min={MINIMUM_OS}", "-O2", "-DNDEBUG",
         "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5",
-        "-DSQLITE_OMIT_LOAD_EXTENSION", "-c", sqlite / "sqlite3.c",
+        "-DSQLITE_HAS_CODEC", "-DSQLITE_TEMP_STORE=3",
+        "-DSQLITE_EXTRA_INIT=sqlcipher_extra_init",
+        "-DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown",
+        "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_COLUMN_METADATA",
+        "-I", install / "include", "-c", sqlite / "sqlite3.c",
         "-o", sqlite_object, env=env,
     )
 

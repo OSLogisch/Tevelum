@@ -74,6 +74,7 @@ def build(args, output, work):
     tdlib = unpack(sources["tdlib"], work / "tdlib")
     sodium = unpack(sources["libsodium"], work / "sodium")
     zstd = unpack(sources["zstd"], work / "zstd")
+    sqlcipher = unpack(sources["sqlcipher"], work / "sqlcipher")
 
     install = work / "vcpkg"
     vcpkg = args.vcpkg.resolve()
@@ -124,25 +125,42 @@ def build(args, output, work):
         f"/p:OutDir={sodium_output}{os.sep}",
     )
 
+    (tclsh,) = (install / HOST_TRIPLET / "tools/tcl/bin").glob("tclsh*.exe")
+    tcl_version = "".join(char for char in tclsh.stem if char.isdigit())
+    run("nmake", "-f", "Makefile.msc", "/NOLOGO", "sqlite3.c",
+        f"TCLSH_CMD={tclsh}", f"TCLVERSION={tcl_version}", cwd=sqlcipher)
+    openssl = install / TARGET_TRIPLET
+    sqlite = work / "sqlite3.dll"
+    run(
+        "cl", "/nologo", "/LD", "/MD", "/O2",
+        "/DSQLITE_API=__declspec(dllexport)",
+        "/DSQLITE_HAS_CODEC", "/DSQLITE_TEMP_STORE=3",
+        "/DSQLITE_EXTRA_INIT=sqlcipher_extra_init",
+        "/DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown",
+        "/DSQLITE_ENABLE_COLUMN_METADATA", "/DSQLITE_OMIT_LOAD_EXTENSION",
+        f"/I{openssl / 'include'}", sqlcipher / "sqlite3.c",
+        "/link", f"/OUT:{sqlite}", openssl / "lib/libcrypto.lib",
+        "bcrypt.lib", "crypt32.lib", "ws2_32.lib", "advapi32.lib", "user32.lib", "gdi32.lib",
+        cwd=work,
+    )
+
     bin_dir = output / "bin"
     bin_dir.mkdir(parents=True)
     binaries = [
         tdlib_build / "Release/tdjson.dll",
         zstd_build / "lib/Release/zstd.dll",
         sodium_output / "libsodium.dll",
-        install / HOST_TRIPLET / "bin/sqlite3.dll",
+        sqlite,
     ]
     for binary in binaries:
         shutil.copy2(binary, bin_dir)
 
     licenses = output / "licenses"
     shutil.copytree(NATIVE / "licenses", licenses)
-    for name, triplet in (
-        ("openssl", TARGET_TRIPLET), ("zlib", TARGET_TRIPLET),
-        ("sqlite3", HOST_TRIPLET),
-    ):
-        shutil.copy2(install / triplet / "share" / name / "copyright",
+    for name in ("openssl", "zlib"):
+        shutil.copy2(install / TARGET_TRIPLET / "share" / name / "copyright",
                      licenses / f"{name}.txt")
+    shutil.copyfile(sqlcipher / "LICENSE.md", licenses / "sqlite3.txt")
 
     hashes = []
     for binary in sorted(bin_dir.iterdir()):

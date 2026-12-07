@@ -5,7 +5,7 @@ verwendet nur `td_execute` mit lokalen Log- und Versionsoptionen und liest die
 Symbole für die übrigen Clientfunktionen. Der Test erzeugt keinen Client.
 
 Auf Linux x86_64 mit C++-Compiler, CMake, Ninja, gperf, OpenSSL- und
-Zlib-Entwicklungspaketen, GNU Make und Python ab 3.12 aus dem Repository ausführen.
+Zlib-Entwicklungspaketen, GNU Make, Tcl und Python ab 3.12 aus dem Repository ausführen.
 Für die lokale Prüfung wurden GCC 14.2.0, CMake 3.31.6, Ninja 1.13.2,
 gperf 3.1, OpenSSL 3.5.7 und Zlib 1.3.1 verwendet.
 
@@ -46,14 +46,16 @@ cmake -G Ninja -S "$work/zstd-1.6.0/build/cmake" -B "$work/zstd-build" \
   -DZSTD_BUILD_STATIC=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF
 cmake --build "$work/zstd-build" --parallel 2
 
+bash native/build_linux_sqlcipher.sh "$work/libsqlcipher.so"
+
 strace -f -e trace=network -o "$work/network.log" python3 native/smoke_abi.py \
   --tdlib "$work/td-build/libtdjson.so" \
   --sodium "$work/sodium-build/src/libsodium/.libs/libsodium.so" \
   --zstd "$work/zstd-build/lib/libzstd.so" \
-  --sqlite /usr/lib/x86_64-linux-gnu/libsqlite3.so.0
+  --sqlcipher "$work/libsqlcipher.so"
 ```
 
 Der Bootstrap-Aufruf verwendet die gemeinsame Quellarchivgruppe der
-Windows-Konfiguration. Der SQLite-Pfad stammt von Debian und kann je nach
-Distribution abweichen. Die Linux-Konfiguration dient dem ABI-Test. Die
-Release- und Gerätematrix prüft die jeweiligen ausgelieferten Binärdateien.
+Windows-Konfiguration. Für Flutter-Tests unter Linux verweist
+`TEVELUM_SQLCIPHER_LIBRARY` auf den absoluten Pfad der gebauten Bibliothek.
+Die Release- und Gerätematrix prüft die jeweiligen ausgelieferten Binärdateien.
