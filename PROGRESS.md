@@ -8,5 +8,12 @@
 
 ## Work and verification
 
-- In progress: SQLCipher and indexed catalog. Independent work underway on transfer persistence, snapshot foundation, file operations and platform verification. Main integration covers unlock, synchronization, durable offline commands and direct files.
-- No feature acceptance tests or release artifacts yet. Complete wired coverage, synthetic tests, UI comparison and platform verification before producing the IPA.
+- `aa2fefd` SQLCipher packaging/migration. 37 targeted suites passed, plus Linux ABI and 23 iOS packaging checks. Actual native builds are pending.
+- `b932dd2` persistent SQL catalog and indexed paging. Seven targeted tests passed, including 100,005 entries, restart, wrong key and rollback.
+- `a9cab15` encrypted queue and `7ca59a6` integration tests. 17 targeted offline, restart, recovery and conflict checks passed before the latest recovery integration.
+- `4b35b34` authenticated persistent thumbnail cache. Two cache tests passed.
+- `1b410fd` streaming snapshots, independent recovery-chain verification and exact-digest metadata compaction. Three snapshot tests passed.
+- In progress: production wiring of indexed sync, snapshots after partial/full .tvli loss, UI operations, direct Telegram documents, cross-device transfer recovery and guarded purge. Some changes are in the worktree ahead of their scoped commits.
+- UI baseline: Build 13 had 252 Flutter tests pass and seven official screenshots reproduced pixel-identically. Build 14's first comparison differed only in the folder sync button and the gallery access label. Final rerun pending.
+- Linux SDK `/workspace/tevelum-flutter`, `PUB_CACHE=/workspace/tevelum-pub-cache`, `TEVELUM_SQLCIPHER_LIBRARY=/workspace/scratch/tevelum-build14/libsqlcipher.so`. Flutter tests can need escalated localhost to run.
+- Final gates: cross-device and recovery integration, full regression, Android/Windows, device/SideStore verification and one final production IPA. Build 14 has not been released.
