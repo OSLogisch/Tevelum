@@ -482,6 +482,233 @@ void main() {
   });
 
   test(
+    'offline restart lists the catalog and replays trash and copy once',
+    () async {
+      final fixture = await _offlineFixture();
+      final online = await fixture.open();
+      addTearDown(online.close);
+      final root = await online.createFolder('Documents');
+      final destination = await online.createFolder(
+        'Copy here',
+        parentId: root,
+      );
+      final discarded = await online.createFolder('Old folder', parentId: root);
+      final CloudFile payload = (
+        topicId: online.tree.entries[root]!.topicId!,
+        manifestMessageId: 1234,
+        thumbnailMessageId: null,
+        size: 12,
+        mimeType: 'application/pdf',
+        addedAt: DateTime.utc(2026),
+      );
+      final original = await online.addFile(
+        'Original.pdf',
+        payload,
+        parentId: root,
+      );
+      final before = fixture.storage.documents.last.ref.messageId;
+      await online.close();
+
+      fixture.storage.downloads.clear();
+      final offline = await fixture.open(offline: true);
+      addTearDown(offline.close);
+      expect(offline.tree.entries[original]?.file, payload);
+      expect(offline.tree.breadcrumbs(discarded).map((entry) => entry.name), [
+        'Documents',
+        'Old folder',
+      ]);
+      await offline.copyMany([original], parentId: destination);
+      await offline.trashMany([discarded]);
+      expect(offline.pendingCount, 2);
+      expect(fixture.storage.downloads, isEmpty);
+      expect(fixture.storage.documents.last.ref.messageId, before);
+      await offline.close();
+
+      final restarted = await fixture.open(offline: true);
+      addTearDown(restarted.close);
+      expect(restarted.pendingCount, 2);
+      restarted.bindStorage(fixture.storage);
+      await restarted.refresh();
+      expect(restarted.pendingCount, 0);
+      final copied = restarted.tree.visibleChildrenOf(destination).single;
+      expect(copied.id, isNot(original));
+      expect(copied.file, payload);
+      expect(restarted.tree.isTrashed(discarded), isTrue);
+      expect(fixture.storage.downloads, isNotEmpty);
+      expect(fixture.storage.downloads, everyElement(greaterThan(before)));
+
+      final sent = fixture.storage.documents.length;
+      await restarted.refresh();
+      expect(fixture.storage.documents.length, sent);
+      expect(
+        restarted.tree.visibleChildrenOf(destination).single.id,
+        copied.id,
+      );
+    },
+  );
+
+  test(
+    'an offline move detects a newer remote revision and can be retried',
+    () async {
+      final fixture = await _offlineFixture();
+      final online = await fixture.open();
+      addTearDown(online.close);
+      final root = await online.createFolder('Root');
+      final source = await online.createFolder('Source', parentId: root);
+      final target = await online.createFolder('Target', parentId: root);
+      await online.close();
+
+      final offline = await fixture.open(offline: true);
+      addTearDown(offline.close);
+      await offline.moveMany([source], parentId: target);
+      expect(offline.pendingCount, 1);
+      await offline.close();
+
+      final remoteStore = CloudVaultStore(
+        LocalVault(
+          directory: () async =>
+              Directory.fromUri(fixture.directory.uri.resolve('other/')),
+        ),
+      );
+      final remoteRecord = await remoteStore.attach(
+        fixture.storage,
+        topic.scope,
+        setup: fixture.setup,
+        password: _offlinePassword,
+      );
+      final other = await remoteStore.unlock(
+        fixture.storage,
+        remoteRecord,
+        password: _offlinePassword,
+      );
+      addTearDown(other.close);
+      await other.rename(source, 'Source from other device');
+      await other.close();
+
+      final restarted = await fixture.open(offline: true);
+      addTearDown(restarted.close);
+      restarted.bindStorage(fixture.storage);
+      await restarted.refresh();
+      expect(restarted.tree.entries[source]?.name, 'Source from other device');
+      expect(restarted.tree.entries[source]?.parentId, root);
+      expect(restarted.pendingCount, 0);
+      final conflict = restarted.queuedConflicts.single;
+      await restarted.retryQueued(conflict.id);
+      await restarted.refresh();
+      expect(restarted.conflictCount, 0);
+      expect(restarted.tree.entries[source]?.parentId, target);
+      expect(restarted.tree.entries[source]?.name, 'Source from other device');
+    },
+  );
+
+  test(
+    'a lost send receipt does not duplicate queued operations on restart',
+    () async {
+      final fixture = await _offlineFixture();
+      final online = await fixture.open();
+      addTearDown(online.close);
+      final root = await online.createFolder('Root');
+      final source = await online.createFolder('Copy me', parentId: root);
+      final target = await online.createFolder('Copy here', parentId: root);
+      await online.close();
+
+      final offline = await fixture.open(offline: true);
+      addTearDown(offline.close);
+      await offline.copyMany([source], parentId: target);
+      final count = fixture.storage.documents.length;
+      offline.bindStorage(fixture.storage);
+      fixture.storage.loseNextReceipt = true;
+      try {
+        await offline.refresh();
+      } on StorageTransportException catch (error) {
+        expect(error.problem, StorageTransportProblem.outcomeUnknown);
+      }
+      expect(fixture.storage.documents.length, count + 1);
+      await offline.close();
+
+      final restarted = await fixture.open(offline: true);
+      addTearDown(restarted.close);
+      restarted.bindStorage(fixture.storage);
+      await restarted.refresh();
+      expect(fixture.storage.documents.length, count + 1);
+      expect(restarted.pendingCount, 0);
+      expect(restarted.tree.visibleChildrenOf(target).single.name, 'Copy me');
+    },
+  );
+
+  test(
+    'prepared offline upload survives restart after source removal',
+    () async {
+      final fixture = await _offlineFixture();
+      final online = await fixture.open();
+      addTearDown(online.close);
+      final parent = await online.createFolder('Uploads');
+      await online.close();
+
+      const contents = 'Prepared synthetic upload';
+      final source = await File.fromUri(
+        fixture.directory.uri.resolve('offline.txt'),
+      ).writeAsString(contents);
+      final offline = await fixture.open(offline: true);
+      addTearDown(offline.close);
+      await offline.upload(
+        parentId: parent,
+        fragmentBytes: 1024,
+        path: source.path,
+      );
+      expect(offline.pendingCount, 1);
+      expect(offline.tree.visibleChildrenOf(parent), isEmpty);
+      await source.delete();
+      await offline.close();
+
+      final restarted = await fixture.open(offline: true);
+      addTearDown(restarted.close);
+      expect(restarted.pendingCount, 1);
+      restarted.bindStorage(fixture.storage);
+      await restarted.refresh();
+      expect(restarted.pendingCount, 0);
+      expect(restarted.conflictCount, 0);
+      final file = restarted.tree.visibleChildrenOf(parent).single;
+      expect(file.name, 'offline.txt');
+      expect(file.file?.size, utf8.encode(contents).length);
+      expect(
+        fixture.storage.documents.where((doc) => doc.name.endsWith('.tvlf')),
+        hasLength(1),
+      );
+      expect(
+        fixture.storage.documents.where((doc) => doc.name.endsWith('.tvlm')),
+        hasLength(1),
+      );
+    },
+  );
+
+  test('a missing history result keeps the verified local tree', () async {
+    final fixture = await _offlineFixture();
+    final session = await fixture.open();
+    addTearDown(session.close);
+    final folder = await session.createFolder('Keep this');
+    final omitted = session.tree.revisionOf(folder)!;
+    final before = fixture.storage.documents.length;
+    fixture.storage.omittedMetadata = omitted;
+
+    var reportedLoss = false;
+    session.onHistoryLoss = () => reportedLoss = true;
+    try {
+      await session.refresh();
+    } on StorageTransportException catch (error) {
+      expect(error.problem, StorageTransportProblem.unavailable);
+    }
+    expect(reportedLoss, isFalse);
+    expect(session.tree.entries[folder]?.name, 'Keep this');
+    expect(fixture.storage.documents.length, before);
+    await session.close();
+
+    final restarted = await fixture.open(offline: true);
+    addTearDown(restarted.close);
+    expect(restarted.tree.entries[folder]?.name, 'Keep this');
+  });
+
+  test(
     'recovers paginated history and fetches only new metadata on refresh',
     () async {
       final directory = await Directory.systemTemp.createTemp(
@@ -548,8 +775,54 @@ void main() {
   );
 }
 
+const _offlinePassword = 'Offline fixture password';
+
+Future<
+  ({
+    Directory directory,
+    _History storage,
+    VaultSetup setup,
+    Future<CloudVaultSession> Function({bool offline}) open,
+  })
+>
+_offlineFixture() async {
+  final directory = await Directory.systemTemp.createTemp('cloud-offline-');
+  addTearDown(() => directory.delete(recursive: true));
+  final local = LocalVault(
+    directory: () async => Directory.fromUri(directory.uri.resolve('device/')),
+  );
+  final storage = _History(directory);
+  final setup = await local.prepare(_offlinePassword);
+  final store = CloudVaultStore(local);
+  final record = await store.attach(
+    storage,
+    topic.scope,
+    setup: setup,
+    password: _offlinePassword,
+    initialProfile: CloudVaultProfile(
+      name: 'Offline',
+      icon: 0,
+      color: 0xffdcff37,
+    ),
+  );
+  return (
+    directory: directory,
+    storage: storage,
+    setup: setup,
+    open: ({bool offline = false}) => store.unlock(
+      offline ? null : storage,
+      record,
+      password: _offlinePassword,
+    ),
+  );
+}
+
 final class _History
-    implements StorageTransport, CloudMetadataHistory, StorageTopicLookup {
+    implements
+        StorageTransport,
+        CloudMetadataHistory,
+        StorageTopicLookup,
+        TransferJournalHistory {
   _History(this.directory);
 
   final Directory directory;
@@ -560,7 +833,9 @@ final class _History
   final topics = <String>[];
   final _additionalTopics = <StorageTopic>[];
   int? omittedTopic;
+  int? omittedMetadata;
   bool metadataDeleted = false;
+  bool loseNextReceipt = false;
   StorageTransportProblem? historyFailure;
   int _nextMessageId = 0;
 
@@ -640,14 +915,38 @@ final class _History
     if (metadataDeleted && ref == topic) {
       throw const StorageTransportException(StorageTransportProblem.notFound);
     }
-    final candidates = documents.reversed.where(
+    return _history(
+      ref,
+      before,
       (document) =>
-          document.ref.topic == ref &&
-          (before == null || document.ref.messageId < before),
+          document.ref.messageId != omittedMetadata &&
+          CloudMetadataCodec.operationFromFilename(document.name) != null,
     );
-    if (candidates.isEmpty) return const StoragePage([], null);
-    final document = candidates.first;
-    return StoragePage([document], document.ref.messageId);
+  }
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listTransferJournal(
+    StorageTopicRef ref, {
+    int? before,
+  }) async =>
+      _history(ref, before, (document) => document.name.endsWith('.tvlo'));
+
+  StoragePage<StorageDocument, int> _history(
+    StorageTopicRef ref,
+    int? before,
+    bool Function(StorageDocument) match,
+  ) {
+    final document = documents.reversed
+        .where(
+          (document) =>
+              document.ref.topic == ref &&
+              (before == null || document.ref.messageId < before) &&
+              match(document),
+        )
+        .firstOrNull;
+    return document == null
+        ? const StoragePage([], null)
+        : StoragePage([document], document.ref.messageId);
   }
 
   @override
@@ -665,7 +964,13 @@ final class _History
     String? fileName,
     bool includeNonstandardNames = false,
   }) async => StoragePage(
-    documents.where((document) => document.ref.topic == ref).toList(),
+    documents
+        .where(
+          (document) =>
+              document.ref.topic == ref &&
+              (fileName == null || document.name == fileName),
+        )
+        .toList(),
     null,
   );
 
@@ -683,6 +988,12 @@ final class _History
     );
     await staged.copy('${directory.path}/$id');
     documents.add(document);
+    if (loseNextReceipt) {
+      loseNextReceipt = false;
+      throw const StorageTransportException(
+        StorageTransportProblem.outcomeUnknown,
+      );
+    }
     return StorageSendReceipt(
       null,
       Future.value(document),
