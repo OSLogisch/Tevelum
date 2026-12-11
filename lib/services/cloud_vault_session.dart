@@ -104,6 +104,7 @@ final class CloudVaultSession {
   final _updates = StreamController<void>.broadcast();
   final _suspectMessages = <int>{};
   final _changedTopics = <int>{};
+  final _changedDirectMessages = <int>{};
   final _directDownloads =
       <
         StorageDocumentRef,
@@ -147,6 +148,14 @@ final class CloudVaultSession {
       await _drainQueue();
       if (_discoverDirectFiles && discoverTopics) {
         await _discoverDocuments(all: scanAllDocuments);
+        final catalog = _sync.catalog;
+        if (catalog != null && _changedDirectMessages.isNotEmpty) {
+          final direct = CloudDirectFiles(_storage, catalog, scope);
+          for (final id in _changedDirectMessages.toList()) {
+            await direct.recheck(id, _publish);
+            _changedDirectMessages.remove(id);
+          }
+        }
         if (scanAllDocuments) {
           try {
             await _resumeVerifiedTransfers();
@@ -193,6 +202,14 @@ final class CloudVaultSession {
     final knownMetadata = id != null && _sync.containsMessage(id);
     if (change.kind == StorageChangeKind.removed && knownMetadata) {
       _suspectMessages.add(id);
+    }
+    if (_discoverDirectFiles &&
+        id != null &&
+        !knownMetadata &&
+        change.topicId == null &&
+        (change.kind == StorageChangeKind.document ||
+            change.kind == StorageChangeKind.removed)) {
+      _changedDirectMessages.add(id);
     }
     final changedTopic = change.topicId;
     if (changedTopic != null && changedTopic != _sync.topic.topicId) {

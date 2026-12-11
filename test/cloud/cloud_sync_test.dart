@@ -1,6 +1,7 @@
 @TestOn('linux')
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -764,6 +765,31 @@ void main() {
           'Synthetic Telegram document',
         );
       }
+      final removable = File('${fixture.directory.path}/remote-deletion.txt');
+      await removable.writeAsString('Synthetic Telegram document');
+      final remote = await (await fixture.storage.sendDocument(
+        ref,
+        removable,
+      )).confirmed;
+      await session.refresh();
+      final imported = session.tree
+          .childrenOf(root)
+          .singleWhere(
+            (entry) => entry.file?.manifestMessageId == remote.ref.messageId,
+          );
+      fixture.storage.documents.remove(remote);
+      final updated = session.updates.firstWhere(
+        (_) =>
+            session.tree.entries[imported.id]?.directKind ==
+            CloudDirectKind.unreadable,
+      );
+      fixture.storage.events.add((
+        kind: StorageChangeKind.removed,
+        scope: ref.scope,
+        topicId: null,
+        messageId: remote.ref.messageId,
+      ));
+      await updated.timeout(const Duration(seconds: 5));
     },
   );
 
@@ -916,6 +942,7 @@ _offlineFixture() async {
     directory: () async => Directory.fromUri(directory.uri.resolve('device/')),
   );
   final storage = _History(directory);
+  addTearDown(storage.events.close);
   final setup = await local.prepare(_offlinePassword);
   final store = CloudVaultStore(local);
   final record = await store.attach(
@@ -953,6 +980,7 @@ final class _History
   _History(this.directory);
 
   final Directory directory;
+  final events = StreamController<StorageChange>.broadcast();
   final documents = <StorageDocument>[];
   final downloads = <int>[];
   final allDownloads = <int>[];
@@ -967,7 +995,7 @@ final class _History
   int _nextMessageId = 0;
 
   @override
-  Stream<StorageChange> changes(StorageScope scope) => const Stream.empty();
+  Stream<StorageChange> changes(StorageScope scope) => events.stream;
 
   @override
   Future<StorageGroup> inspectGroup(StorageScope scope) async => StorageGroup(

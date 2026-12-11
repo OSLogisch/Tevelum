@@ -90,6 +90,73 @@ final class CloudDirectFiles {
     }
   }
 
+  Future<void> recheck(
+    int messageId,
+    Future<void> Function(List<CloudEdit>) publish,
+  ) async {
+    final database = catalog.database;
+    final topics = database.select(
+      'SELECT DISTINCT file_topic_id FROM cloud_entries '
+      'WHERE manifest_id = ? AND direct_kind IS NOT NULL',
+      [messageId],
+    );
+    for (final row in topics) {
+      final topic = (scope: scope, topicId: row['file_topic_id'] as int);
+      final ref = (topic: topic, messageId: messageId);
+      StorageDocument? current;
+      try {
+        current = await storage.inspectDocument(
+          ref,
+          includeNonstandardName: true,
+        );
+        if (current.ref != ref) {
+          throw const StorageTransportException(
+            StorageTransportProblem.malformedResponse,
+          );
+        }
+      } on StorageTransportException catch (error) {
+        if (error.problem != StorageTransportProblem.notFound &&
+            error.problem != StorageTransportProblem.invalidDocument)
+          rethrow;
+      }
+      var after = '';
+      while (true) {
+        final rows = database.select(
+          'SELECT id FROM cloud_entries '
+          'WHERE file_topic_id = ? AND manifest_id = ? '
+          'AND direct_kind IS NOT NULL AND id > ? ORDER BY id LIMIT 48',
+          [topic.topicId, messageId, after],
+        );
+        if (rows.isEmpty) break;
+        final edits = <CloudEdit>[];
+        for (final row in rows) {
+          after = row['id'] as String;
+          final entry = catalog.tree.entries[after]!;
+          final described = current == null
+              ? null
+              : describe(entry.parentId!, entry.id, current);
+          final kind = described?.directKind ?? CloudDirectKind.unreadable;
+          final file = described?.file ?? entry.file!;
+          if (kind == entry.directKind && file == entry.file) continue;
+          edits.add(
+            CloudEdit.put(
+              CloudEntry(
+                id: entry.id,
+                name: entry.name,
+                parentId: entry.parentId,
+                file: file,
+                directKind: kind,
+                trashed: entry.trashed,
+              ),
+              expected: catalog.tree.revisionOf(entry.id),
+            ),
+          );
+        }
+        if (edits.isNotEmpty) await publish(edits);
+      }
+    }
+  }
+
   static CloudEntry? describe(
     String parentId,
     String id,

@@ -723,6 +723,8 @@ final class CloudCatalog {
       ON cloud_entries(parent_id, media, (-added_at), id);
     CREATE INDEX IF NOT EXISTS cloud_entries_payload
       ON cloud_entries(file_topic_id, manifest_id, id);
+    CREATE INDEX IF NOT EXISTS cloud_entries_direct_message
+      ON cloud_entries(manifest_id, file_topic_id, id) WHERE direct_kind IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cloud_entries_trash
       ON cloud_entries(trashed, id);
     CREATE TABLE IF NOT EXISTS cloud_revisions (
