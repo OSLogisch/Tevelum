@@ -14,6 +14,8 @@ enum CloudOfflineKind {
   rename,
   createFolder,
   upload,
+  encryptDirect,
+  encryptDirectAndRemove,
 }
 
 enum CloudOfflineState { pending, running, conflict }
@@ -55,6 +57,9 @@ final class CloudOfflineAction {
         this.entries.isNotEmpty && destinationId == null && name == null,
       CloudOfflineKind.rename =>
         this.entries.length == 1 && destinationId == null && name != null,
+      CloudOfflineKind.encryptDirect ||
+      CloudOfflineKind.encryptDirectAndRemove =>
+        this.entries.length == 1 && destinationId == null && name == null,
       CloudOfflineKind.createFolder => this.entries.isEmpty && name != null,
       CloudOfflineKind.upload =>
         this.entries.isEmpty &&

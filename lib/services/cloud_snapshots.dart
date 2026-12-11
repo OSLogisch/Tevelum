@@ -227,6 +227,33 @@ final class CloudSnapshots {
     return List.unmodifiable(chains);
   }
 
+  Future<void> ensureRecoveryChains(
+    CloudCatalog catalog,
+    SecureKey master, {
+    required int metadataTopicId,
+  }) async {
+    final watermark = catalog.tree.lastMessageId;
+    final previous = await verifiedRecoveryChains(
+      master,
+      metadataTopicId: metadataTopicId,
+      minimumMessageId: watermark,
+    );
+    final refs = {for (final root in previous) root.ref};
+    for (var attempt = 0; refs.length < 2 && attempt < 3; attempt++) {
+      final root = await publish(
+        catalog,
+        master,
+        metadataTopicId: metadataTopicId,
+      );
+      if (root != null &&
+          root.metadataTopicId == metadataTopicId &&
+          root.throughMessageId >= watermark) {
+        refs.add(root.ref);
+      }
+    }
+    if (refs.length < 2) throw _retry;
+  }
+
   /// Tests exact archived revisions against two independently readable roots.
   /// A mere remote listing or a snapshot watermark is insufficient evidence.
   Future<Set<int>> verifiedCoverage(

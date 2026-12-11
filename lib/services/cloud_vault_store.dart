@@ -422,11 +422,26 @@ final class CloudVaultStore {
         final empty =
             edits.isEmpty &&
             sync.tree.entries.isEmpty &&
-            (!topicMissing || catalog.tree.entries.isEmpty);
+            catalog.tree.entries.isEmpty;
         if (!await confirmRecovery(empty)) return session;
         CloudVaultSession? writer;
         CloudCatalog? replacementCatalog;
         try {
+          final hasVerifiedTree =
+              catalog.tree.profile != null && catalog.tree.entries.isNotEmpty;
+          final snapshots = CloudSnapshots(
+            storage,
+            scope,
+            sodium,
+            directory: _local.directory,
+          );
+          if (hasVerifiedTree) {
+            await snapshots.ensureRecoveryChains(
+              catalog,
+              master,
+              metadataTopicId: record.topic.topicId,
+            );
+          }
           if (topicMissing) {
             if (!await _confirmedMissingTopic(storage, record.topic)) {
               throw _unavailable;
@@ -450,12 +465,6 @@ final class CloudVaultStore {
               throw _unavailable;
             }
             replacementCatalog = openCatalog(replacement.ref);
-            final snapshots = CloudSnapshots(
-              storage,
-              scope,
-              sodium,
-              directory: _local.directory,
-            );
             if (replacementCatalog.tree.profile == null) {
               final installed = await snapshots.restoreLatest(
                 replacementCatalog,
@@ -476,6 +485,9 @@ final class CloudVaultStore {
             );
             await sync.refresh(master);
             current = record.withTopic(replacement.ref);
+          } else if (hasVerifiedTree) {
+            (sync, codec) = openIndex(record.topic, persistent: catalog);
+            await sync.refresh(master);
           }
           writer = CloudVaultSession(
             storage,
@@ -488,13 +500,15 @@ final class CloudVaultStore {
           );
           // Rescan if a retry found an existing replacement index. Preserve its
           // authenticated structure and use IDs derived for its new topic only.
-          final recovered = topicMissing ? await writer.scanRecovery() : edits;
+          final recovered = topicMissing || hasVerifiedTree
+              ? await writer.scanRecovery()
+              : edits;
           if (empty && (recovered.isNotEmpty || sync.tree.entries.isNotEmpty)) {
             throw _unavailable;
           }
           await writer.restoreMetadata(
             recovered,
-            topicMissing ? sync.tree.profile ?? fallback : fallback,
+            sync.catalog == null ? fallback : sync.tree.profile ?? fallback,
           );
           if (replacementCatalog != null) {
             CloudOfflineQueue(
@@ -506,31 +520,11 @@ final class CloudVaultStore {
             ).isNotEmpty) {
               // The replacement topic needs two independent recovery roots
               // before any device can rely on its inherited revisions.
-              final snapshots = CloudSnapshots(
-                storage,
-                scope,
-                sodium,
-                directory: _local.directory,
-              );
-              final watermark = replacementCatalog.tree.lastMessageId;
-              var chains = await snapshots.verifiedRecoveryChains(
+              await snapshots.ensureRecoveryChains(
+                replacementCatalog,
                 master,
                 metadataTopicId: current.topic.topicId,
-                minimumMessageId: watermark,
               );
-              for (var i = chains.length; i < 2; i++) {
-                await snapshots.publish(
-                  replacementCatalog,
-                  master,
-                  metadataTopicId: current.topic.topicId,
-                );
-              }
-              chains = await snapshots.verifiedRecoveryChains(
-                master,
-                metadataTopicId: current.topic.topicId,
-                minimumMessageId: watermark,
-              );
-              if (chains.length < 2) throw _unavailable;
             }
             await _saveRecord(current);
             catalog.close();

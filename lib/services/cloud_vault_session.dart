@@ -146,11 +146,15 @@ final class CloudVaultSession {
       if (discoverTopics && tree.profile != null) await _synchronizeTopics();
       await _drainQueue();
       if (_discoverDirectFiles && discoverTopics) {
-        if (scanAllDocuments) {
-          await _resumeVerifiedTransfers();
-          await _drainExternalDeletions();
-        }
         await _discoverDocuments(all: scanAllDocuments);
+        if (scanAllDocuments) {
+          try {
+            await _resumeVerifiedTransfers();
+            await _drainExternalDeletions();
+          } on StorageTransportException {
+            // Transfer history and permissions can lag behind metadata sync.
+          }
+        }
       }
     } on CloudMetadataMissing {
       _needsHistoryRecovery = true;
@@ -223,6 +227,13 @@ final class CloudVaultSession {
         idFor: (topic, message) =>
             _codec.stableId(_master, 'direct:$topic:$message'),
         publish: _publish,
+        canAuthenticateManifest: (candidate) async {
+          final file = await (await _index(
+            candidate.ref.topic,
+          )).inspect(candidate, masterKey: _master);
+          return file.status == RemoteManifestStatus.authenticated ||
+              file.status == RemoteManifestStatus.missing;
+        },
       );
       _changedTopics.remove(root.topicId);
     }
@@ -239,22 +250,11 @@ final class CloudVaultSession {
     final catalog = _sync.catalog;
     if (catalog == null || _journal == null) throw _recoveryRequired;
     await _readTransfers(includeFinished: true);
-    final snapshots = await _snapshots();
-    final topicId = _sync.topic.topicId;
-    if (await snapshots.publish(catalog, _master, metadataTopicId: topicId) ==
-        null) {
-      throw _recoveryRequired;
-    }
-    final chains = await snapshots.verifiedRecoveryChains(
+    await (await _snapshots()).ensureRecoveryChains(
+      catalog,
       _master,
-      metadataTopicId: topicId,
+      metadataTopicId: _sync.topic.topicId,
     );
-    if (chains.length == 1 &&
-        await snapshots.publish(catalog, _master, metadataTopicId: topicId) ==
-            null) {
-      throw _recoveryRequired;
-    }
-    if (chains.isEmpty) throw _recoveryRequired;
   });
 
   Future<int> compactMetadata() => _mutate(() async {
@@ -1094,7 +1094,11 @@ final class CloudVaultSession {
 
   Future<void> _drainQueue() async {
     final queue = _queue;
-    if (queue == null || !online || _closing != null) return;
+    if (queue == null ||
+        !online ||
+        _closing != null ||
+        queue.pending(limit: 1).isEmpty)
+      return;
     await _sync.refresh(_master);
     while (online && _closing == null) {
       final pending = queue.pending();
@@ -1204,6 +1208,14 @@ final class CloudVaultSession {
           ),
         ], operation: id);
         if (parent == null) await _nameOperationRoots(action);
+      case CloudOfflineKind.encryptDirect:
+      case CloudOfflineKind.encryptDirectAndRemove:
+        await _convertDirect(
+          action.entries.single,
+          operation: id,
+          deleteOriginal:
+              action.kind == CloudOfflineKind.encryptDirectAndRemove,
+        );
       case CloudOfflineKind.upload:
         final parent = action.destinationId!;
         if (!tree.isVisible(parent)) throw _conflict;
@@ -1351,7 +1363,6 @@ final class CloudVaultSession {
   Future<TdlibTransferJournalStore> _transferJournal() async {
     final directory = await _journal!.directory();
     final db = _sync.catalog?.database;
-    final metadata = _sync.topic;
     return TdlibTransferJournalStore(
       _storage,
       directory,
@@ -1362,16 +1373,19 @@ final class CloudVaultSession {
               while (true) {
                 final page = db.select(
                   'SELECT * FROM cloud_transfer_journal '
-                  'WHERE message_id > ? AND topic_id = ? AND name LIKE ? '
+                  'WHERE message_id > ? AND name LIKE ? '
                   'ORDER BY message_id LIMIT 128',
-                  [position, metadata.topicId, '$prefix%'],
+                  [position, '$prefix%'],
                 );
                 if (page.isEmpty) return;
                 for (final row in page) {
                   position = row['message_id'] as int;
                   yield (
                     document: StorageDocument(
-                      ref: (topic: metadata, messageId: position),
+                      ref: (
+                        topic: (scope: scope, topicId: row['topic_id'] as int),
+                        messageId: position,
+                      ),
                       name: row['name'] as String,
                       size: row['size'] as int,
                       sentAt: DateTime.fromMillisecondsSinceEpoch(
@@ -1588,8 +1602,9 @@ final class CloudVaultSession {
     return file;
   }
 
-  Future<void> releaseDirect(CloudEntry entry) async =>
-      _releaseDirect(CloudDirectFiles.reference(scope, entry));
+  Future<void> releaseDirect(CloudEntry entry) => _closing != null
+      ? Future<void>.value()
+      : _run(() => _releaseDirect(CloudDirectFiles.reference(scope, entry)));
 
   Future<void> _releaseDirect(StorageDocumentRef ref) async {
     final cached = _directDownloads[ref];
@@ -1636,10 +1651,43 @@ final class CloudVaultSession {
     }
   }
 
-  Future<void> encryptDirect(
+  Future<void> encryptDirect(String id, {bool deleteOriginal = false}) =>
+      _run(() async {
+        _checkWritable();
+        if (!online)
+          throw const StorageTransportException(
+            StorageTransportProblem.unavailable,
+          );
+        final entry = _entry(id);
+        if (!tree.isVisible(id) || entry.directKind != CloudDirectKind.plain) {
+          throw _conflict;
+        }
+        final operation = _codec.stableId(
+          _master,
+          'encrypt:${entry.file!.manifestMessageId}:$id',
+        );
+        final queue = _queue ?? (throw _recoveryRequired);
+        if (queue.find(operation) == null) {
+          queue.enqueue(
+            CloudOfflineAction(
+              id: operation,
+              kind: deleteOriginal
+                  ? CloudOfflineKind.encryptDirectAndRemove
+                  : CloudOfflineKind.encryptDirect,
+              entries: [id],
+              revisions: _revisions([id], null),
+            ),
+          );
+        }
+        _updates.add(null);
+        await _drainQueue();
+      });
+
+  Future<void> _convertDirect(
     String id, {
-    bool deleteOriginal = false,
-  }) => _mutate(() async {
+    required String operation,
+    required bool deleteOriginal,
+  }) async {
     final entry = _entry(id);
     if (!tree.isVisible(id) || entry.directKind != CloudDirectKind.plain) {
       throw _conflict;
@@ -1680,7 +1728,7 @@ final class CloudVaultSession {
         catalog.database.execute(
           'INSERT OR IGNORE INTO cloud_external_deletions VALUES (?, ?, ?, ?, ?, ?)',
           [
-            upload,
+            operation,
             ref.topic.topicId,
             ref.messageId,
             original.name,
@@ -1702,7 +1750,7 @@ final class CloudVaultSession {
             expected: tree.revisionOf(entry.id),
           ),
         ],
-        operation: upload,
+        operation: operation,
         retire: [
           if (canDelete)
             (
@@ -1717,7 +1765,7 @@ final class CloudVaultSession {
       await source.close();
       await _releaseDirect(ref);
     }
-  });
+  }
 
   static void _prepareExternalDeletions(CloudCatalog catalog) =>
       catalog.database.execute(

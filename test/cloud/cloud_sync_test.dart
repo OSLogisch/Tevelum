@@ -3,9 +3,9 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tevelum/features/cloud/cloud_files.dart';
 import 'package:tevelum/features/cloud/cloud_style.dart';
@@ -25,6 +25,7 @@ const operationB = '22222222222222222222222222222222';
 const rootId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
   for (final deleteTopic in [false, true]) {
     test(
       'unlocks and recovers a missing index (topic deleted: $deleteTopic)',
@@ -194,10 +195,11 @@ void main() {
       ),
     );
     final before = await store.unlock(storage, record, password: password);
-    await before.createFolder('Archiv');
+    final root = await before.createFolder('Archiv');
+    final nested = await before.createFolder('Unterordner', parentId: root);
     await before.close();
     final original = storage.documents.first;
-    storage.documents.removeLast();
+    storage.documents.removeRange(1, storage.documents.length);
 
     final recovered = await store.unlock(
       storage,
@@ -210,6 +212,7 @@ void main() {
       },
     );
     expect(recovered.tree.childrenOf(null).single.name, 'Archiv');
+    expect(recovered.tree.entries[nested]?.parentId, root);
     expect(storage.documents.first, original);
     await recovered.close();
 
@@ -712,6 +715,13 @@ void main() {
     'keeps a Telegram original unless its verified conversion was approved for deletion',
     () async {
       final fixture = await _offlineFixture();
+      const channel = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'getTemporaryDirectory');
+        return fixture.directory.path;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final session = await fixture.open(discoverDirectFiles: true);
       addTearDown(session.close);
       final root = await session.createFolder('External');

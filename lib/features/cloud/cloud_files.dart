@@ -191,11 +191,14 @@ class _CloudFilesState extends State<CloudFiles> {
         );
     } on StorageTransportException catch (error) {
       if (mounted) {
-        setState(() => _notice = !widget.connected &&
-                error.problem == StorageTransportProblem.unavailable &&
-                offlineError != null
-            ? offlineError
-            : 'Die Dateioperation konnte nicht bestätigt werden.');
+        setState(
+          () => _notice =
+              !widget.connected &&
+                  error.problem == StorageTransportProblem.unavailable &&
+                  offlineError != null
+              ? offlineError
+              : 'Die Dateioperation konnte nicht bestätigt werden.',
+        );
       }
     } on Object {
       if (mounted)
@@ -309,6 +312,8 @@ class _CloudFilesState extends State<CloudFiles> {
     CloudOfflineKind.rename => 'Umbenennen',
     CloudOfflineKind.createFolder => 'Ordner erstellen',
     CloudOfflineKind.upload => 'Hochladen',
+    CloudOfflineKind.encryptDirect ||
+    CloudOfflineKind.encryptDirectAndRemove => 'Telegram-Datei verschlüsseln',
   };
 
   String _queuedDescription(CloudOfflineAction action) {
@@ -661,10 +666,19 @@ class _CloudFilesState extends State<CloudFiles> {
 
   Future<String?> _chooseDestination({List<CloudEntry> entries = const []}) {
     final selected = entries.map((entry) => entry.id).toSet();
-    final allowVaultRoot = entries.isNotEmpty && entries.every((entry) =>
-        entry.isFolder || _tree.breadcrumbs(entry.id).any(
-          (ancestor) => ancestor.id != entry.id && selected.contains(ancestor.id),
-        ));
+    final allowVaultRoot =
+        entries.isNotEmpty &&
+        entries.every(
+          (entry) =>
+              entry.isFolder ||
+              _tree
+                  .breadcrumbs(entry.id)
+                  .any(
+                    (ancestor) =>
+                        ancestor.id != entry.id &&
+                        selected.contains(ancestor.id),
+                  ),
+        );
     return _dialog<String>(
       builder: (_) => _DestinationDialog(
         tree: _tree,

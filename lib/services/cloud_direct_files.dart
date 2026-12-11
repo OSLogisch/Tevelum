@@ -20,6 +20,7 @@ final class CloudDirectFiles {
     CloudEntry root, {
     required String Function(int topicId, int messageId) idFor,
     required Future<void> Function(List<CloudEdit>) publish,
+    required Future<bool> Function(StorageDocument) canAuthenticateManifest,
   }) async {
     final topicId = root.topicId!;
     final topic = (scope: scope, topicId: topicId);
@@ -61,7 +62,10 @@ final class CloudDirectFiles {
         final id = idFor(topicId, messageId);
         if (!catalog.tree.hasEntryHistory(id) &&
             !edits.any((edit) => edit.id == id)) {
-          final entry = describe(root.id, id, candidate);
+          final manifest = _manifest.hasMatch(candidate.name);
+          final entry = manifest && !await canAuthenticateManifest(candidate)
+              ? describe(root.id, id, candidate, unreadableManifest: true)
+              : describe(root.id, id, candidate);
           if (entry != null) edits.add(CloudEdit.put(entry));
         }
         if (edits.length == 48) {
@@ -89,17 +93,19 @@ final class CloudDirectFiles {
   static CloudEntry? describe(
     String parentId,
     String id,
-    StorageDocument candidate,
-  ) {
+    StorageDocument candidate, {
+    bool unreadableManifest = false,
+  }) {
     final name = candidate.name;
-    if (_internal.hasMatch(name)) return null;
+    if (_internal.hasMatch(name) && !unreadableManifest) return null;
     final fileName = CloudEntry.validName(name) ? name : 'Telegram-Datei';
     final encrypted = _encryptedExtension.hasMatch(name.toLowerCase());
     return CloudEntry(
       id: id,
       parentId: parentId,
       name: fileName,
-      directKind: candidate.size == null || fileName != name
+      directKind:
+          unreadableManifest || candidate.size == null || fileName != name
           ? CloudDirectKind.unreadable
           : encrypted
           ? CloudDirectKind.foreignEncrypted
@@ -163,6 +169,8 @@ final class CloudDirectFiles {
       bytes[0] == 0x54 &&
       bytes[1] == 0x56 &&
       bytes[2] == 0x4c;
+
+  static final _manifest = RegExp(r'^[a-f0-9]{32}\.tvlm$');
 
   static final _internal = RegExp(
     r'^[a-f0-9]{32}(?:[._-][a-zA-Z0-9]+)*\.(?:tvlm|tvlf|tvli|tvlt|tvlo|tvls|tvlc|tvlb)$',
