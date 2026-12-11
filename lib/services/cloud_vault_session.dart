@@ -1187,12 +1187,41 @@ final class CloudVaultSession {
       case CloudOfflineKind.move:
         final copy = action.kind == CloudOfflineKind.copy;
         var next = 0;
+        String newId() => _codec.stableId(_master, 'copy:$id:${next++}');
+        final preview = await ops.relocate(
+          action.entries,
+          copy: copy,
+          parentId: action.destinationId,
+          name: action.name,
+          newId: newId,
+          createTopic: (_) async => 0x7fffffff,
+          transfer: (entry, destination, _) async {
+            final file = entry.file!;
+            return (
+              topicId: destination,
+              manifestMessageId: 0x7fffffffffffffff,
+              thumbnailMessageId: 0x7fffffffffffffff,
+              size: file.size,
+              mimeType: file.mimeType,
+              addedAt: file.addedAt,
+            );
+          },
+        );
+        if (preview.edits.isEmpty) return;
+        // Validate the log envelope before provisioning topics or copying bytes.
+        _codec.encode(
+          _master,
+          id,
+          preview.edits,
+          retiredPayloads: copy ? const [] : _oldPayloads(preview.edits),
+        );
+        next = 0;
         final plan = await ops.relocate(
           action.entries,
           copy: copy,
           parentId: action.destinationId,
           name: action.name,
-          newId: () => _codec.stableId(_master, 'copy:$id:${next++}'),
+          newId: newId,
           createTopic: (rootId) =>
               _createStableTopic(_codec.stableId(_master, 'topic:$id:$rootId')),
           transfer: (entry, destination, destinationId) =>
