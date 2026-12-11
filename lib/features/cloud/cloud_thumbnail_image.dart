@@ -13,11 +13,13 @@ class CloudThumbnailImage extends StatefulWidget {
     super.key,
     required this.session,
     required this.file,
+    this.directEntry,
     this.fit = BoxFit.cover,
   });
 
   final CloudVaultSession session;
   final CloudFile file;
+  final CloudEntry? directEntry;
   final BoxFit fit;
 
   @override
@@ -37,16 +39,30 @@ class _CloudThumbnailImageState extends State<CloudThumbnailImage> {
   @override
   void didUpdateWidget(CloudThumbnailImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.file != widget.file || oldWidget.session != widget.session) {
+    if (oldWidget.file != widget.file ||
+        oldWidget.session != widget.session ||
+        oldWidget.directEntry?.directKind != widget.directEntry?.directKind) {
       _release();
       unawaited(_load());
     }
   }
 
   Future<void> _load() async {
-    if (widget.file.thumbnailMessageId == null) return;
+    final direct = widget.directEntry;
+    if (widget.file.thumbnailMessageId == null &&
+        (direct?.directKind != CloudDirectKind.plain ||
+            !widget.file.mimeType.startsWith('image/'))) {
+      return;
+    }
     final token = ++_request;
-    final result = await widget.session.thumbnail(widget.file);
+    final ui.Image? result;
+    try {
+      result = direct == null
+          ? await widget.session.thumbnail(widget.file)
+          : await widget.session.thumbnailDirect(direct);
+    } on Exception {
+      return;
+    }
     if (!mounted || token != _request) {
       result?.dispose();
       return;

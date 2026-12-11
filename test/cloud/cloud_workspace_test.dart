@@ -27,6 +27,10 @@ import 'package:tvl_core/tvl_core.dart';
 
 const _scope = (accountId: 1, chatId: -100123);
 const _topic = (scope: _scope, topicId: 3);
+const _mediaId = '00000000000000000000000000000001';
+const _archiveId = '00000000000000000000000000000002';
+const _rawId = '00000000000000000000000000000003';
+const _imageId = '00000000000000000000000000000004';
 const _capture = String.fromEnvironment('TEVELUM_CAPTURE_DIRECTORY');
 const _record = CloudVaultRecord(
   id: 'fixture',
@@ -209,6 +213,152 @@ void main() {
   });
 
   testWidgets(
+    'Files exposes sync, offline uploads, multi-selection and trash',
+    (tester) async {
+      final session = (await tester.runAsync(_session))!;
+      addTearDown(session.close);
+      session.tree.apply(
+        CloudChange(2, 'trash-fixture', [
+          CloudEdit.put(
+            const CloudEntry(
+              id: _rawId,
+              name: 'Rohdaten',
+              topicId: 9,
+              trashed: true,
+            ),
+            expected: 1,
+          ),
+        ]),
+      );
+      await _pump(
+        tester,
+        CloudFiles(
+          session: session,
+          record: _record,
+          local: const LocalVault(),
+          onBack: () {},
+          onLock: () {},
+          onEdit: () {},
+          connected: false,
+        ),
+      );
+      expect(find.byTooltip('Synchronisieren'), findsOneWidget);
+      expect(find.text('Upload vorbereiten'), findsOneWidget);
+      expect(find.text('Rohdaten'), findsNothing);
+      await tester.longPress(find.text('Mediendaten'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Korrespondenz'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 ausgewählt'), findsOneWidget);
+      expect(find.byTooltip('Kopieren'), findsOneWidget);
+      expect(find.byTooltip('Verschieben'), findsOneWidget);
+      await tester.tap(find.byTooltip('Auswahl aufheben'));
+      await tester.tap(find.byTooltip('Tresoroptionen'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Papierkorb'));
+      await tester.pumpAndSettle();
+      expect(find.text('Rohdaten'), findsOneWidget);
+      expect(find.text('Mediendaten'), findsNothing);
+      await tester.tap(find.byTooltip('Optionen für Rohdaten'));
+      await tester.pumpAndSettle();
+      expect(find.text('Wiederherstellen'), findsOneWidget);
+      expect(find.text('Endgültig löschen'), findsOneWidget);
+      expect(
+        tester
+            .widget<PopupMenuItem<dynamic>>(
+              find.ancestor(
+                of: find.text('Endgültig löschen'),
+                matching: find.byWidgetPredicate(
+                  (widget) => widget is PopupMenuItem,
+                ),
+              ),
+            )
+            .enabled,
+        isFalse,
+      );
+    },
+  );
+
+  testWidgets('file actions queue offline and show persistent pending state', (
+    tester,
+  ) async {
+    final directory = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('cloud-files-ui-'),
+    ))!;
+    final session = (await tester.runAsync(
+      () => _session(directory: directory, connected: false),
+    ))!;
+    addTearDown(() async {
+      await session.close();
+      await directory.delete(recursive: true);
+    });
+    await _pump(
+      tester,
+      CloudFiles(
+        session: session,
+        record: _record,
+        local: const LocalVault(),
+        onBack: () {},
+        onLock: () {},
+        onEdit: () {},
+        connected: false,
+      ),
+    );
+    await tester.longPress(find.text('Mediendaten'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Korrespondenz'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.byTooltip('In den Papierkorb'));
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(session.pendingCount, 1);
+    expect(find.text('Mediendaten'), findsOneWidget);
+    expect(
+      find.text('Vorgang für die nächste Synchronisierung gespeichert.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byTooltip('Tresoroptionen'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Wartende Vorgänge'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 Vorgang wartet auf Synchronisierung.'), findsOneWidget);
+  });
+
+  testWidgets('the permanent sync control requests metadata', (tester) async {
+    final transport = _FixtureStorage();
+    final session = (await tester.runAsync(
+      () => _session(transport: transport),
+    ))!;
+    addTearDown(session.close);
+    await _pump(
+      tester,
+      CloudFiles(
+        session: session,
+        record: _record,
+        local: const LocalVault(),
+        onBack: () {},
+        onLock: () {},
+        onEdit: () {},
+        connected: true,
+      ),
+    );
+    expect(transport.metadataCalls, 0);
+    await tester.runAsync(() async {
+      await tester.tap(find.byTooltip('Synchronisieren'));
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(transport.metadataCalls, greaterThan(0));
+    expect(find.text('Mediendaten'), findsOneWidget);
+    expect(
+      find.text('Die Dateioperation konnte nicht bestätigt werden.'),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
     'gallery renders grouped sources and editor allows selecting an existing folder',
     (tester) async {
       final session = await tester.runAsync(_session);
@@ -267,37 +417,55 @@ void main() {
   });
 }
 
-Future<CloudVaultSession> _session() async {
+Future<CloudVaultSession> _session({
+  Directory? directory,
+  bool connected = true,
+  _FixtureStorage? transport,
+}) async {
   final sodium = await LocalVault.openSodium();
   final master = TvlVaultCrypto(sodium).createMasterKey();
-  final transport = _FixtureStorage();
+  final storage = connected ? transport ?? _FixtureStorage() : null;
   final codec = CloudMetadataCodec(
     sodium,
     chatId: _topic.scope.chatId,
     topicId: _topic.topicId,
   );
-  final sync = CloudSync(transport, _topic, codec);
   try {
-    final session = CloudVaultSession(transport, sync, codec, master);
+    final catalog = directory == null
+        ? null
+        : CloudCatalog.open(
+            '${directory.path}/vault.db',
+            sodium: sodium,
+            masterKey: master,
+            installationId: Uint8List(16),
+          );
+    final sync = CloudSync(storage, _topic, codec, catalog: catalog);
+    final session = CloudVaultSession(
+      storage,
+      sync,
+      codec,
+      master,
+      ownsCatalog: catalog != null,
+    );
     session.tree.apply(
       CloudChange(
         1,
         'fixture',
         [
           CloudEdit.put(
-            const CloudEntry(id: 'media', name: 'Mediendaten', topicId: 7),
+            const CloudEntry(id: _mediaId, name: 'Mediendaten', topicId: 7),
           ),
           CloudEdit.put(
-            const CloudEntry(id: 'archive', name: 'Korrespondenz', topicId: 8),
+            const CloudEntry(id: _archiveId, name: 'Korrespondenz', topicId: 8),
           ),
           CloudEdit.put(
-            const CloudEntry(id: 'raw', name: 'Rohdaten', topicId: 9),
+            const CloudEntry(id: _rawId, name: 'Rohdaten', topicId: 9),
           ),
           CloudEdit.put(
             CloudEntry(
-              id: 'art',
+              id: _imageId,
               name: 'Aufnahme.jpg',
-              parentId: 'media',
+              parentId: _mediaId,
               file: (
                 topicId: 7,
                 manifestMessageId: 200,
@@ -321,7 +489,7 @@ Future<CloudVaultSession> _session() async {
                 name: 'Aufnahmen',
                 icon: 3,
                 color: 0xffdcff37,
-                folderId: 'media',
+                folderId: _mediaId,
               ),
             ],
           ),
@@ -386,6 +554,7 @@ Future<void> _snapshot(WidgetTester tester, String filename) async {
 final class _FixtureStorage
     implements StorageTransport, CloudMetadataHistory, CloudGroupProvisioning {
   int groupCreates = 0;
+  int metadataCalls = 0;
 
   static const _group = StorageGroup(
     scope: _scope,
@@ -416,7 +585,30 @@ final class _FixtureStorage
   Future<StoragePage<StorageDocument, int>> listMetadata(
     StorageTopicRef topic, {
     int? before,
-  }) async => const StoragePage([], null);
+  }) async {
+    metadataCalls++;
+    return const StoragePage([], null);
+  }
+
+  @override
+  Future<StoragePage<StorageTopic, StorageTopicCursor>> listTopics(
+    StorageScope scope, {
+    StorageTopicCursor? cursor,
+  }) async => StoragePage([
+    for (final (id, name) in const [
+      (7, 'Mediendaten'),
+      (8, 'Korrespondenz'),
+      (9, 'Rohdaten'),
+    ])
+      StorageTopic(
+        ref: (scope: scope, topicId: id),
+        name: name,
+        isGeneral: false,
+        isClosed: false,
+        isHidden: false,
+        isOwned: true,
+      ),
+  ], null);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

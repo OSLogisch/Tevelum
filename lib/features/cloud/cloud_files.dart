@@ -8,18 +8,19 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../adapters/platform/document_sources.dart';
 import '../../adapters/platform/windows_disk_space.dart';
+import '../../services/cloud_offline_queue.dart';
 import '../../services/cloud_tree.dart';
 import '../../services/cloud_vault_session.dart';
 import '../../services/cloud_vault_store.dart';
 import '../../services/local_vault.dart';
+import '../../services/storage_transport.dart';
+import '../../services/telegram_upload_jobs.dart';
 import '../../services/windows_verified_export.dart';
 import '../files/local_file_actions.dart';
 import 'cloud_style.dart';
 import 'cloud_thumbnail_image.dart';
 
-enum _Order { name, newest, size }
-
-enum _Action { rename, copy, move, delete }
+enum _Action { rename, copy, move, trash, restore, purge, encrypt }
 
 class CloudFiles extends StatefulWidget {
   const CloudFiles({
@@ -47,12 +48,17 @@ class CloudFiles extends StatefulWidget {
 
 class _CloudFilesState extends State<CloudFiles> {
   final _search = TextEditingController();
+  final _dialogs = <Route<dynamic>>{};
+  final _selected = <String>{};
+  final _entries = <CloudEntry>[];
   String? _folder;
-  _Order _order = _Order.name;
+  CloudEntryOrder _order = CloudEntryOrder.name;
+  CloudEntryCursor? _next;
   bool _grid = false;
   bool _busy = false;
+  bool _trash = false;
+  bool _selecting = false;
   String? _notice;
-  int _limit = 60;
   late final StreamSubscription<void> _updates;
 
   CloudTree get _tree => widget.session.tree;
@@ -60,14 +66,20 @@ class _CloudFilesState extends State<CloudFiles> {
   @override
   void initState() {
     super.initState();
+    _loadPage();
     _updates = widget.session.updates.listen((_) {
       if (!mounted) return;
-      if (_folder != null &&
-          _tree.entries.containsKey(_folder) &&
-          !_tree.isVisible(_folder!)) {
+      if (_folder != null && !_tree.isVisible(_folder!)) {
         _navigate(null);
       } else {
-        setState(() {});
+        setState(() {
+          _selected.removeWhere(
+            (id) => _trash
+                ? _tree.entries[id]?.trashed != true
+                : !_tree.isVisible(id),
+          );
+          _loadPage();
+        });
       }
     });
   }
@@ -75,18 +87,76 @@ class _CloudFilesState extends State<CloudFiles> {
   @override
   void dispose() {
     unawaited(_updates.cancel());
+    final routes = _dialogs.toList(growable: false);
+    if (routes.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final route in routes.reversed) {
+          if (route.isActive) route.navigator?.removeRoute(route);
+        }
+      });
+    }
     _search.dispose();
     super.dispose();
+  }
+
+  Future<T?> _dialog<T>({required WidgetBuilder builder}) async {
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<T>(
+      context: context,
+      builder: builder,
+      themes: InheritedTheme.capture(from: context, to: navigator.context),
+    );
+    _dialogs.add(route);
+    try {
+      return await navigator.push(route);
+    } finally {
+      _dialogs.remove(route);
+    }
   }
 
   void _navigate(String? folder) => setState(() {
     _folder = folder;
     _search.clear();
-    _limit = 60;
+    _selected.clear();
+    _selecting = false;
+    _loadPage();
   });
 
-  Future<void> _run(Future<void> Function() operation) async {
-    if (_busy) return;
+  void _showTrash(bool enabled) {
+    _trash = enabled;
+    _navigate(null);
+  }
+
+  void _loadPage({bool more = false}) {
+    final page = _tree.page(
+      parentId: _folder,
+      query: _search.text.trim(),
+      order: _order,
+      trashOnly: _trash,
+      after: more ? _next : null,
+    );
+    if (!more) _entries.clear();
+    _entries.addAll(page.items);
+    _next = page.next;
+  }
+
+  void _toggleSelection(String id) => setState(() {
+    _selecting = true;
+    if (!_selected.add(id)) _selected.remove(id);
+  });
+
+  void _stopSelecting() => setState(() {
+    _selecting = false;
+    _selected.clear();
+  });
+
+  Future<bool> _run(
+    Future<void> Function() operation, {
+    String? offlineError,
+  }) async {
+    if (_busy) return false;
+    final pending = widget.session.pendingCount;
+    final conflicts = widget.session.conflictCount;
     setState(() {
       _busy = true;
       _notice = null;
@@ -96,7 +166,13 @@ class _CloudFilesState extends State<CloudFiles> {
         : _tree.breadcrumbs(_folder!);
     try {
       await operation();
-      if (!mounted) return;
+      if (!mounted) return false;
+      if (widget.session.conflictCount > conflicts) {
+        _notice =
+            'Ein Vorgang braucht eine Entscheidung in „Wartende Vorgänge“.';
+      } else if (widget.session.pendingCount > pending) {
+        _notice = 'Vorgang für die nächste Synchronisierung gespeichert.';
+      }
       if (_folder != null && !_tree.isVisible(_folder!)) {
         _navigate(
           ancestors.reversed
@@ -105,6 +181,7 @@ class _CloudFilesState extends State<CloudFiles> {
               ?.id,
         );
       }
+      return true;
     } on TvlException catch (error) {
       if (mounted)
         setState(
@@ -112,6 +189,14 @@ class _CloudFilesState extends State<CloudFiles> {
               ? 'Die Ordnerstruktur wurde geändert. Aktualisiere die Ansicht.'
               : 'Die Dateioperation ist fehlgeschlagen.',
         );
+    } on StorageTransportException catch (error) {
+      if (mounted) {
+        setState(() => _notice = !widget.connected &&
+                error.problem == StorageTransportProblem.unavailable &&
+                offlineError != null
+            ? offlineError
+            : 'Die Dateioperation konnte nicht bestätigt werden.');
+      }
     } on Object {
       if (mounted)
         setState(
@@ -120,208 +205,480 @@ class _CloudFilesState extends State<CloudFiles> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+    return false;
   }
 
-  Future<void> _createFolder() async {
-    final name = await _askName(context, 'Neuer Ordner');
-    if (!mounted || name == null) return;
-    await _run(() => widget.session.createFolder(name, parentId: _folder));
+  Future<void> _refresh() async {
+    await _run(widget.session.refresh);
   }
 
-  Future<void> _upload() => _run(() async {
-    final folder = _folder ?? await _chooseDestination();
-    if (!mounted || folder == null || folder.isEmpty) return;
-    List<DocumentSource> sources = const [];
-    try {
-      const picker = NativeDocumentSources();
-      final mobile = Platform.isIOS || Platform.isAndroid;
-      final selected = mobile ? null : await openFile();
-      if (mobile) sources = await picker.pick(multiple: false);
-      if (selected == null && sources.isEmpty) return;
-      final free = mobile
-          ? await picker.availableCacheBytes()
-          : Platform.isWindows
-          ? windowsAvailableBytes(await widget.local.directory())
-          : TvlArchive.defaultFragmentBytes + 64 * 1024 * 1024;
-      final capacity = min(
-        TvlArchive.defaultFragmentBytes,
-        free - 64 * 1024 * 1024,
-      );
-      if (capacity < 1024) {
-        if (mounted)
-          setState(
-            () => _notice = 'Zu wenig Speicher für die Upload-Vorbereitung.',
-          );
-        return;
-      }
-      await widget.session.upload(
-        parentId: folder,
-        fragmentBytes: capacity,
-        path: selected?.path,
-        document: sources.singleOrNull,
-      );
-    } finally {
-      for (final source in sources) {
-        await source.close();
-      }
+  Future<void> _snapshot() async {
+    if (await _run(widget.session.createSnapshot) && mounted) {
+      setState(() => _notice = 'Wiederherstellungspunkt erstellt.');
     }
-  });
+  }
 
-  Future<void> _act(_Action action, CloudEntry entry) async {
-    switch (action) {
-      case _Action.rename:
-        final name = await _askName(context, 'Umbenennen', initial: entry.name);
-        if (mounted && name != null)
-          await _run(() => widget.session.rename(entry.id, name));
-      case _Action.copy:
-      case _Action.move:
-        final target = await _chooseDestination(entry: entry);
-        if (!mounted || target == null) return;
-        final parent = target.isEmpty ? null : target;
-        await _run(() async {
-          if (action == _Action.copy) {
-            await widget.session.copy(entry.id, parentId: parent);
-          } else {
-            await widget.session.move(entry.id, parentId: parent);
-          }
-        });
-      case _Action.delete:
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (dialog) => AlertDialog(
-            title: const Text('Eintrag löschen'),
-            content: Text('„${entry.name}“ aus dem Tresor entfernen?'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialog),
-                child: const Text('Abbrechen'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dialog, true),
-                child: const Text('Löschen'),
-              ),
-            ],
-          ),
+  Future<void> _compact() async {
+    if (!await _confirm(
+          'Metadaten bereinigen',
+          'Ältere Metadaten werden erst nach Prüfung der Wiederherstellungspunkte entfernt.',
+          'Bereinigen',
+        ) ||
+        !mounted)
+      return;
+    await _run(() async {
+      final removed = await widget.session.compactMetadata();
+      if (mounted) {
+        setState(
+          () => _notice = removed == 0
+              ? 'Keine Metadaten zur Bereinigung vorhanden.'
+              : '$removed Metadaten-Nachrichten entfernt.',
         );
-        if (mounted && confirmed == true)
-          await _run(() => widget.session.delete(entry.id));
+      }
+    });
+  }
+
+  Future<void> _showQueue() => _dialog<void>(
+    builder: (dialog) => StreamBuilder<void>(
+      stream: widget.session.updates,
+      builder: (context, _) {
+        final conflicts = widget.session.queuedConflicts;
+        final pending = widget.session.pendingCount;
+        return AlertDialog(
+          title: const Text('Wartende Vorgänge'),
+          scrollable: true,
+          content: SizedBox(
+            width: 350,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  pending == 1
+                      ? '1 Vorgang wartet auf Synchronisierung.'
+                      : '$pending Vorgänge warten auf Synchronisierung.',
+                ),
+                if (conflicts.isNotEmpty)
+                  Text(
+                    '${widget.session.conflictCount} benötigen eine Entscheidung.',
+                  ),
+                for (final action in conflicts) ...[
+                  const Divider(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(_queuedTitle(action)),
+                    subtitle: Text(_queuedDescription(action)),
+                  ),
+                  OverflowBar(
+                    children: [
+                      TextButton(
+                        onPressed: () => _resolveQueued(
+                          action,
+                          retry: false,
+                          dialog: dialog,
+                        ),
+                        child: const Text('Verwerfen'),
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            _resolveQueued(action, retry: true, dialog: dialog),
+                        child: const Text('Erneut anwenden'),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Schließen'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  String _queuedTitle(CloudOfflineAction action) => switch (action.kind) {
+    CloudOfflineKind.copy => 'Kopieren',
+    CloudOfflineKind.move => 'Verschieben',
+    CloudOfflineKind.trash => 'In den Papierkorb',
+    CloudOfflineKind.restore => 'Wiederherstellen',
+    CloudOfflineKind.rename => 'Umbenennen',
+    CloudOfflineKind.createFolder => 'Ordner erstellen',
+    CloudOfflineKind.upload => 'Hochladen',
+  };
+
+  String _queuedDescription(CloudOfflineAction action) {
+    final names = [
+      if (action.name case final name?) name,
+      for (final id in action.entries.take(3))
+        _tree.entries[id]?.name ?? 'Entfernter Eintrag',
+    ];
+    final destination = _tree.entries[action.destinationId]?.name;
+    final changed = action.revisions.entries
+        .where((entry) => _tree.revisionOf(entry.key) != entry.value)
+        .length;
+    return [
+      if (names.isNotEmpty) names.join(', '),
+      if (action.entries.length > 3) 'und ${action.entries.length - 3} weitere',
+      if (destination != null) '→ $destination',
+      if (changed != 0) '· $changed seit dem Speichern geändert',
+    ].join(' ');
+  }
+
+  Future<void> _resolveQueued(
+    CloudOfflineAction action, {
+    required bool retry,
+    required BuildContext dialog,
+  }) async {
+    final title = retry ? 'Vorgang erneut anwenden' : 'Vorgang verwerfen';
+    if (!await _confirm(
+          title,
+          retry
+              ? 'Der Vorgang wird auf den aktuellen Tresorstand angewendet.'
+              : 'Der vorgemerkte Vorgang wird aus der Warteschlange entfernt.',
+          retry ? 'Erneut anwenden' : 'Verwerfen',
+        ) ||
+        !mounted ||
+        !dialog.mounted)
+      return;
+    Navigator.pop(dialog);
+    await _run(
+      () => retry
+          ? widget.session.retryQueued(action.id)
+          : widget.session.discardQueued(action.id),
+    );
+  }
+
+  Future<void> _showTransfers() async {
+    var transfers = <CloudPendingUpload>[];
+    if (!await _run(() async {
+          transfers = await widget.session.pendingTransfers();
+        }) ||
+        !mounted)
+      return;
+    final transfer = await _dialog<CloudPendingUpload>(
+      builder: (dialog) => SimpleDialog(
+        title: const Text('Unterbrochene Uploads'),
+        children: [
+          if (transfers.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(18),
+              child: Text('Keine Uploads zur Fortsetzung vorhanden.'),
+            ),
+          for (final transfer in transfers)
+            ListTile(
+              title: Text(transfer.name),
+              subtitle: Text(
+                transfer.manifestMessageId == null
+                    ? '${transfer.confirmedParts} von ${transfer.fragmentCount} Teilen bestätigt'
+                    : 'Bestätigt · Zum Tresor hinzufügen',
+              ),
+              trailing: const Icon(Icons.play_arrow_outlined),
+              onTap: () => Navigator.pop(dialog, transfer),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || transfer == null) return;
+    if (transfer.manifestMessageId != null) {
+      await _run(() => widget.session.resumeTransfer(transfer));
+    } else if (await _confirm(
+          'Upload fortsetzen',
+          'Wähle die ursprüngliche Datei „${transfer.name}“ aus.',
+          'Datei auswählen',
+        ) &&
+        mounted) {
+      await _run(
+        () => _withFile(
+          (path, document) => widget.session.resumeTransfer(
+            transfer,
+            path: path,
+            document: document,
+          ),
+        ),
+      );
     }
   }
 
-  Future<void> _export(CloudEntry entry) => _run(() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
+  Future<String?> _askName(String title, {String? initial}) async {
+    var name = initial ?? '';
+    return _dialog<String>(
       builder: (dialog) => AlertDialog(
-        title: const Text('Original exportieren'),
-        content: Text('„${entry.name}“ herunterladen und exportieren?'),
+        title: Text(title),
+        content: TextFormField(
+          initialValue: initial,
+          onChanged: (value) => name = value,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Name'),
+          onFieldSubmitted: (_) => Navigator.pop(dialog, name.trim()),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialog),
             child: const Text('Abbrechen'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialog, true),
-            child: const Text('Exportieren'),
+            onPressed: () => Navigator.pop(dialog, name.trim()),
+            child: const Text('Speichern'),
           ),
-        ],
-      ),
-    );
-    if (!mounted || confirmed != true) return;
-    final result = await widget.session.restore(entry.file!);
-    try {
-      if (!mounted) return;
-      if (Platform.isIOS || Platform.isAndroid) {
-        await const NativeDocumentSources().export(
-          result.files.map((file) => file.path).toList(),
-        );
-      } else if (Platform.isWindows) {
-        final destination = await getDirectoryPath(
-          confirmButtonText: 'Exportieren',
-        );
-        if (destination == null) return;
-        await exportVerifiedWindowsFile(
-          source: result.files.single,
-          destination: destination,
-          name: entry.name,
-        );
-      }
-    } finally {
-      await result.directory.delete(recursive: true);
-    }
-  });
-
-  Future<String?> _chooseDestination({CloudEntry? entry}) {
-    final folders = _tree.visibleEntries.where(
-      (folder) =>
-          folder.isFolder &&
-          (entry == null ||
-              !_tree.breadcrumbs(folder.id).any((node) => node.id == entry.id)),
-    );
-    return showDialog<String>(
-      context: context,
-      builder: (_) => SimpleDialog(
-        title: const Text('Zielordner wählen'),
-        children: [
-          if (entry?.isFolder == true)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, ''),
-              child: const Text('Tresor'),
-            ),
-          for (final folder in folders)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, folder.id),
-              child: Text(
-                _tree
-                    .breadcrumbs(folder.id)
-                    .map((node) => node.name)
-                    .join(' › '),
-              ),
-            ),
-          if (folders.isEmpty && entry == null)
-            const Padding(
-              padding: EdgeInsets.all(18),
-              child: Text('Erstelle zuerst einen Ordner.'),
-            ),
         ],
       ),
     );
   }
 
-  List<CloudEntry> _entries() {
-    final query = _search.text.trim().toLowerCase();
-    final list = query.isEmpty
-        ? _tree.visibleChildrenOf(_folder).toList()
-        : _tree.visibleEntries
-              .where(
-                (entry) =>
-                    entry.name.toLowerCase().contains(query) &&
-                    (_folder == null ||
-                        _tree
-                            .breadcrumbs(entry.id)
-                            .any(
-                              (ancestor) =>
-                                  ancestor.id == _folder &&
-                                  ancestor.id != entry.id,
-                            )),
-              )
-              .toList();
-    int name(CloudEntry a, CloudEntry b) =>
-        a.name.toLowerCase().compareTo(b.name.toLowerCase());
-    return list..sort((a, b) {
-      if (a.isFolder != b.isFolder) return a.isFolder ? -1 : 1;
-      final order = switch (_order) {
-        _Order.name => name(a, b),
-        _Order.newest =>
-          (b.file?.addedAt.millisecondsSinceEpoch ?? 0).compareTo(
-            a.file?.addedAt.millisecondsSinceEpoch ?? 0,
-          ),
-        _Order.size => (b.file?.size ?? 0).compareTo(a.file?.size ?? 0),
-      };
-      if (order != 0) return order;
-      final fallback = name(a, b);
-      return fallback == 0 ? a.id.compareTo(b.id) : fallback;
+  Future<void> _createFolder() async {
+    final name = await _askName('Neuer Ordner');
+    if (!mounted || name == null) return;
+    await _run(() => widget.session.createFolder(name, parentId: _folder));
+  }
+
+  Future<void> _upload() async {
+    await _run(() async {
+      final folder = _folder ?? await _chooseDestination();
+      if (!mounted || folder == null || folder.isEmpty) return;
+      await _withFile((path, document) async {
+        const picker = NativeDocumentSources();
+        final mobile = Platform.isIOS || Platform.isAndroid;
+        final free = mobile
+            ? await picker.availableCacheBytes()
+            : Platform.isWindows
+            ? windowsAvailableBytes(await widget.local.directory())
+            : TvlArchive.defaultFragmentBytes + 64 * 1024 * 1024;
+        final capacity = min(
+          TvlArchive.defaultFragmentBytes,
+          free - 64 * 1024 * 1024,
+        );
+        if (capacity < 1024) {
+          if (mounted)
+            setState(
+              () => _notice = 'Zu wenig Speicher für die Upload-Vorbereitung.',
+            );
+          return;
+        }
+        await widget.session.upload(
+          parentId: folder,
+          fragmentBytes: capacity,
+          path: path,
+          document: document,
+        );
+      });
     });
   }
+
+  Future<void> _withFile(
+    Future<void> Function(String?, DocumentSource?) use,
+  ) async {
+    if (Platform.isIOS || Platform.isAndroid) {
+      final sources = await const NativeDocumentSources().pick(multiple: false);
+      try {
+        if (sources.singleOrNull case final source?) await use(null, source);
+      } finally {
+        for (final source in sources) {
+          await source.close();
+        }
+      }
+    } else {
+      final selected = await openFile();
+      if (selected != null) await use(selected.path, null);
+    }
+  }
+
+  Future<void> _act(_Action action, List<CloudEntry> entries) async {
+    if (entries.isEmpty) return;
+    final ids = entries.map((entry) => entry.id).toList(growable: false);
+    final first = entries.first;
+    var success = false;
+    switch (action) {
+      case _Action.rename:
+        final name = await _askName('Umbenennen', initial: first.name);
+        if (mounted && name != null) {
+          success = await _run(() => widget.session.rename(first.id, name));
+        }
+      case _Action.copy:
+      case _Action.move:
+        final target = await _chooseDestination(entries: entries);
+        if (!mounted || target == null) return;
+        final parent = target.isEmpty ? null : target;
+        success = await _run(() async {
+          if (action == _Action.copy) {
+            await widget.session.copyMany(ids, parentId: parent);
+          } else {
+            await widget.session.moveMany(ids, parentId: parent);
+          }
+        });
+      case _Action.trash:
+        success = await _run(() => widget.session.trashMany(ids));
+      case _Action.restore:
+        success = await _run(() => widget.session.restoreTrash(ids));
+      case _Action.purge:
+        final subject = entries.length == 1
+            ? '„${first.name}“'
+            : '${entries.length} Einträge';
+        if (!await _confirm(
+              'Endgültig löschen',
+              '$subject endgültig aus dem Tresor entfernen?',
+              'Endgültig löschen',
+            ) ||
+            !mounted)
+          return;
+        success = await _run(() => widget.session.purgeTrash(ids));
+      case _Action.encrypt:
+        final remove = await _confirmEncryption(first);
+        if (!mounted || remove == null) return;
+        success = await _run(
+          () => widget.session.encryptDirect(first.id, deleteOriginal: remove),
+        );
+    }
+    if (success && mounted && _selecting) _stopSelecting();
+  }
+
+  Future<void> _emptyTrash() async {
+    if (!await _confirm(
+          'Papierkorb leeren',
+          'Alle Einträge im Papierkorb endgültig aus dem Tresor entfernen?',
+          'Papierkorb leeren',
+        ) ||
+        !mounted)
+      return;
+    if (await _run(widget.session.emptyTrash) && mounted) _stopSelecting();
+  }
+
+  Future<bool> _confirm(String title, String message, String action) async =>
+      await _dialog<bool>(
+        builder: (dialog) => AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: Text(action),
+            ),
+          ],
+        ),
+      ) ==
+      true;
+
+  Future<bool?> _confirmEncryption(CloudEntry entry) {
+    var remove = false;
+    return _dialog<bool>(
+      builder: (dialog) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('Telegram-Datei verschlüsseln'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '„${entry.name}“ verschlüsselt in diesen Tresor übernehmen?',
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Original nach erfolgreicher Prüfung löschen',
+                ),
+                value: remove,
+                onChanged: (value) => update(() => remove = value == true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, remove),
+              child: const Text('Verschlüsseln'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _export(CloudEntry entry) async {
+    await _run(() async {
+      final connected = widget.connected;
+      if (!await _confirm(
+            connected ? 'Original exportieren' : 'Offline exportieren',
+            connected
+                ? '„${entry.name}“ herunterladen und exportieren?'
+                : '„${entry.name}“ aus dem Offline-Speicher exportieren?',
+            'Exportieren',
+          ) ||
+          !mounted)
+        return;
+      if (entry.directKind != null) {
+        final file = await widget.session.exportDirect(entry);
+        try {
+          if (mounted) await _exportFile(file, entry.name);
+        } finally {
+          await widget.session.releaseDirect(entry);
+        }
+        return;
+      }
+      final result = await widget.session.restore(entry.file!);
+      try {
+        if (mounted) {
+          if (Platform.isIOS || Platform.isAndroid) {
+            await const NativeDocumentSources().export(
+              result.files.map((file) => file.path).toList(),
+            );
+          } else if (result.files.isNotEmpty) {
+            await _exportFile(result.files.single, entry.name);
+          }
+        }
+      } finally {
+        await result.directory.delete(recursive: true);
+      }
+    }, offlineError: 'Die Datei ist noch nicht vollständig offline verfügbar.');
+  }
+
+  Future<void> _exportFile(File file, String name) async {
+    if (Platform.isIOS || Platform.isAndroid) {
+      await const NativeDocumentSources().export([file.path]);
+    } else if (Platform.isWindows) {
+      final destination = await getDirectoryPath(
+        confirmButtonText: 'Exportieren',
+      );
+      if (destination != null) {
+        await exportVerifiedWindowsFile(
+          source: file,
+          destination: destination,
+          name: name,
+        );
+      }
+    }
+  }
+
+  Future<String?> _chooseDestination({List<CloudEntry> entries = const []}) {
+    final selected = entries.map((entry) => entry.id).toSet();
+    final allowVaultRoot = entries.isNotEmpty && entries.every((entry) =>
+        entry.isFolder || _tree.breadcrumbs(entry.id).any(
+          (ancestor) => ancestor.id != entry.id && selected.contains(ancestor.id),
+        ));
+    return _dialog<String>(
+      builder: (_) => _DestinationDialog(
+        tree: _tree,
+        vaultName: widget.record.name,
+        excluded: selected,
+        allowVaultRoot: allowVaultRoot,
+      ),
+    );
+  }
+
+  List<CloudEntry> _selection() => [
+    for (final id in _selected)
+      if (_tree.entries[id] case final entry?) entry,
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -329,13 +686,11 @@ class _CloudFilesState extends State<CloudFiles> {
     final path = _folder == null
         ? const <CloudEntry>[]
         : _tree.breadcrumbs(_folder!);
-    final entries = _entries();
-    final visible = entries.take(_limit).toList();
     return Column(
       children: [
         Expanded(
           child: RefreshIndicator(
-            onRefresh: () => _run(widget.session.refresh),
+            onRefresh: _refresh,
             child: CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
@@ -349,7 +704,9 @@ class _CloudFilesState extends State<CloudFiles> {
                           children: [
                             TextButton.icon(
                               onPressed: () {
-                                if (path.isEmpty) {
+                                if (_trash) {
+                                  _showTrash(false);
+                                } else if (path.isEmpty) {
                                   widget.onBack();
                                 } else {
                                   _navigate(path.last.parentId);
@@ -360,7 +717,9 @@ class _CloudFilesState extends State<CloudFiles> {
                                 size: 27,
                               ),
                               label: Text(
-                                path.isEmpty
+                                _trash
+                                    ? widget.record.name
+                                    : path.isEmpty
                                     ? 'Tresore'
                                     : path.length == 1
                                     ? widget.record.name
@@ -378,25 +737,74 @@ class _CloudFilesState extends State<CloudFiles> {
                                   : Icons.cloud_off_outlined,
                               color: color,
                             ),
-                            const SizedBox(width: 12),
+                            IconButton(
+                              tooltip: 'Synchronisieren',
+                              icon: const Icon(Icons.sync_rounded),
+                              onPressed: _busy ? null : _refresh,
+                            ),
                             PopupMenuButton<String>(
                               tooltip: 'Tresoroptionen',
                               icon: const Icon(Icons.more_horiz),
                               onSelected: (value) => switch (value) {
                                 'folder' => _createFolder(),
                                 'edit' => widget.onEdit(),
+                                'trash' => _showTrash(!_trash),
+                                'select' => setState(() => _selecting = true),
+                                'queue' => _showQueue(),
+                                'transfers' => _showTransfers(),
+                                'snapshot' => _snapshot(),
+                                'compact' => _compact(),
                                 _ => widget.onLock(),
                               },
-                              itemBuilder: (_) => const [
+                              itemBuilder: (_) => [
+                                if (!_trash)
+                                  const PopupMenuItem(
+                                    value: 'folder',
+                                    child: Text('Neuer Ordner'),
+                                  ),
+                                if (!_trash)
+                                  const PopupMenuItem(
+                                    value: 'edit',
+                                    child: Text('Tresor bearbeiten'),
+                                  ),
                                 PopupMenuItem(
-                                  value: 'folder',
-                                  child: Text('Neuer Ordner'),
+                                  value: 'trash',
+                                  child: Text(
+                                    _trash
+                                        ? 'Dateien und Ordner'
+                                        : 'Papierkorb',
+                                  ),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'select',
+                                  child: Text('Einträge auswählen'),
                                 ),
                                 PopupMenuItem(
-                                  value: 'edit',
-                                  child: Text('Tresor bearbeiten'),
+                                  value: 'queue',
+                                  child: Text(
+                                    widget.session.conflictCount == 0
+                                        ? 'Wartende Vorgänge'
+                                        : 'Wartende Vorgänge (${widget.session.conflictCount})',
+                                  ),
                                 ),
                                 PopupMenuItem(
+                                  value: 'transfers',
+                                  enabled: widget.connected && !_busy,
+                                  child: const Text('Unterbrochene Uploads'),
+                                ),
+                                PopupMenuItem(
+                                  value: 'snapshot',
+                                  enabled: widget.connected && !_busy,
+                                  child: const Text(
+                                    'Wiederherstellungspunkt erstellen',
+                                  ),
+                                ),
+                                PopupMenuItem(
+                                  value: 'compact',
+                                  enabled: widget.connected && !_busy,
+                                  child: const Text('Metadaten bereinigen'),
+                                ),
+                                const PopupMenuItem(
                                   value: 'lock',
                                   child: Text('Tresor sperren'),
                                 ),
@@ -418,7 +826,10 @@ class _CloudFilesState extends State<CloudFiles> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    path.lastOrNull?.name ?? widget.record.name,
+                                    _trash
+                                        ? 'Papierkorb'
+                                        : path.lastOrNull?.name ??
+                                              widget.record.name,
                                     style: const TextStyle(
                                       fontSize: 31,
                                       fontWeight: FontWeight.w800,
@@ -472,7 +883,7 @@ class _CloudFilesState extends State<CloudFiles> {
                           const SizedBox(height: 20),
                         TextField(
                           controller: _search,
-                          onChanged: (_) => setState(() => _limit = 60),
+                          onChanged: (_) => setState(_loadPage),
                           decoration: const InputDecoration(
                             prefixIcon: Icon(Icons.search),
                             hintText: 'Dateien und Ordner suchen',
@@ -485,6 +896,8 @@ class _CloudFilesState extends State<CloudFiles> {
                               child: Text(
                                 _search.text.trim().isNotEmpty
                                     ? 'Suchergebnisse'
+                                    : _trash
+                                    ? 'Gelöschte Einträge'
                                     : path.isEmpty
                                     ? 'Ordner'
                                     : 'Dateien und Ordner',
@@ -494,23 +907,25 @@ class _CloudFilesState extends State<CloudFiles> {
                                 ),
                               ),
                             ),
-                            PopupMenuButton<_Order>(
+                            PopupMenuButton<CloudEntryOrder>(
                               tooltip: 'Sortierung',
                               initialValue: _order,
                               icon: const Icon(Icons.filter_alt_outlined),
-                              onSelected: (order) =>
-                                  setState(() => _order = order),
+                              onSelected: (order) => setState(() {
+                                _order = order;
+                                _loadPage();
+                              }),
                               itemBuilder: (_) => const [
                                 PopupMenuItem(
-                                  value: _Order.name,
+                                  value: CloudEntryOrder.name,
                                   child: Text('Name'),
                                 ),
                                 PopupMenuItem(
-                                  value: _Order.newest,
+                                  value: CloudEntryOrder.newest,
                                   child: Text('Neueste zuerst'),
                                 ),
                                 PopupMenuItem(
-                                  value: _Order.size,
+                                  value: CloudEntryOrder.size,
                                   child: Text('Größe'),
                                 ),
                               ],
@@ -537,6 +952,7 @@ class _CloudFilesState extends State<CloudFiles> {
                             ),
                           ],
                         ),
+                        if (_selecting) _selectionActions(),
                         if (_busy) const LinearProgressIndicator(),
                         if (_notice case final notice?)
                           Semantics(liveRegion: true, child: Text(notice)),
@@ -555,17 +971,17 @@ class _CloudFilesState extends State<CloudFiles> {
                                 mainAxisSpacing: 8,
                                 crossAxisSpacing: 8,
                               ),
-                          itemCount: visible.length,
+                          itemCount: _entries.length,
                           itemBuilder: (_, index) =>
-                              _fileTile(visible[index], color, grid: true),
+                              _fileTile(_entries[index], color, grid: true),
                         )
                       : SliverList.builder(
-                          itemCount: visible.length,
+                          itemCount: _entries.length,
                           itemBuilder: (_, index) =>
-                              _fileTile(visible[index], color),
+                              _fileTile(_entries[index], color),
                         ),
                 ),
-                if (entries.isEmpty)
+                if (_entries.isEmpty)
                   const SliverToBoxAdapter(
                     child: Padding(
                       padding: EdgeInsets.all(22),
@@ -575,10 +991,10 @@ class _CloudFilesState extends State<CloudFiles> {
                       ),
                     ),
                   ),
-                if (visible.length < entries.length)
+                if (_next != null)
                   SliverToBoxAdapter(
                     child: TextButton(
-                      onPressed: () => setState(() => _limit += 60),
+                      onPressed: () => setState(() => _loadPage(more: true)),
                       child: const Text('Weitere anzeigen'),
                     ),
                   ),
@@ -586,34 +1002,97 @@ class _CloudFilesState extends State<CloudFiles> {
             ),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(18, 8, 18, 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  LocalFileActions(vault: widget.local, compact: true),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: color,
-                        foregroundColor: cloudInk(color),
-                      ),
-                      onPressed: _busy || !widget.connected ? null : _upload,
-                      icon: const Icon(Icons.add),
-                      label: const Text(
-                        'Hochladen',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+        if (_trash)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 10),
+            child: OutlinedButton.icon(
+              onPressed:
+                  _busy ||
+                      !widget.connected ||
+                      (_entries.isEmpty && _search.text.trim().isEmpty)
+                  ? null
+                  : _emptyTrash,
+              icon: const Icon(Icons.delete_sweep_outlined),
+              label: const Text('Papierkorb leeren'),
+            ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    LocalFileActions(vault: widget.local, compact: true),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: color,
+                          foregroundColor: cloudInk(color),
+                        ),
+                        onPressed: _busy ? null : _upload,
+                        icon: const Icon(Icons.add),
+                        label: Text(
+                          widget.connected ? 'Hochladen' : 'Upload vorbereiten',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ),
+      ],
+    );
+  }
+
+  Widget _selectionActions() {
+    final inactive = _busy || _selected.isEmpty;
+    return Row(
+      children: [
+        IconButton(
+          tooltip: 'Auswahl aufheben',
+          onPressed: _stopSelecting,
+          icon: const Icon(Icons.close),
         ),
+        Expanded(child: Text('${_selected.length} ausgewählt')),
+        if (_trash) ...[
+          IconButton(
+            tooltip: 'Wiederherstellen',
+            onPressed: inactive
+                ? null
+                : () => _act(_Action.restore, _selection()),
+            icon: const Icon(Icons.restore_outlined),
+          ),
+          IconButton(
+            tooltip: 'Endgültig löschen',
+            onPressed: inactive || !widget.connected
+                ? null
+                : () => _act(_Action.purge, _selection()),
+            icon: const Icon(Icons.delete_forever_outlined),
+          ),
+        ] else ...[
+          IconButton(
+            tooltip: 'Kopieren',
+            onPressed: inactive ? null : () => _act(_Action.copy, _selection()),
+            icon: const Icon(Icons.copy_outlined),
+          ),
+          IconButton(
+            tooltip: 'Verschieben',
+            onPressed: inactive ? null : () => _act(_Action.move, _selection()),
+            icon: const Icon(Icons.drive_file_move_outlined),
+          ),
+          IconButton(
+            tooltip: 'In den Papierkorb',
+            onPressed: inactive
+                ? null
+                : () => _act(_Action.trash, _selection()),
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ],
       ],
     );
   }
@@ -624,38 +1103,97 @@ class _CloudFilesState extends State<CloudFiles> {
         ? Icons.folder_outlined
         : cloudFileIcon(file.mimeType);
     final totals = file == null ? _tree.folderTotals(entry.id) : null;
-    final subtitle = totals == null
+    final details = totals == null
         ? '${cloudSize(file!.size)} · ${cloudFileType(entry.name, file.mimeType)}'
         : '${totals.files} Dateien · ${cloudSize(totals.bytes)}';
-    final menu = PopupMenuButton<_Action>(
-      tooltip: 'Optionen für ${entry.name}',
-      icon: const Icon(Icons.more_horiz),
-      enabled: !_busy && widget.connected,
-      onSelected: (action) => _act(action, entry),
-      itemBuilder: (_) => const [
-        PopupMenuItem(value: _Action.rename, child: Text('Umbenennen')),
-        PopupMenuItem(value: _Action.copy, child: Text('Kopieren')),
-        PopupMenuItem(value: _Action.move, child: Text('Verschieben')),
-        PopupMenuItem(value: _Action.delete, child: Text('Löschen')),
-      ],
-    );
+    final direct = switch (entry.directKind) {
+      CloudDirectKind.plain => 'Telegram · Unverschlüsselt',
+      CloudDirectKind.foreignEncrypted => 'Telegram · Fremdverschlüsselt',
+      CloudDirectKind.unreadable => 'Telegram · Nicht entschlüsselbar',
+      null => null,
+    };
+    final subtitle = direct == null ? details : '$direct · $details';
+    final menu = _selecting
+        ? Checkbox(
+            semanticLabel: '${entry.name} auswählen',
+            value: _selected.contains(entry.id),
+            onChanged: _busy ? null : (_) => _toggleSelection(entry.id),
+          )
+        : PopupMenuButton<_Action>(
+            tooltip: 'Optionen für ${entry.name}',
+            icon: const Icon(Icons.more_horiz),
+            enabled: !_busy,
+            onSelected: (action) => _act(action, [entry]),
+            itemBuilder: (_) => _trash
+                ? [
+                    const PopupMenuItem(
+                      value: _Action.restore,
+                      child: Text('Wiederherstellen'),
+                    ),
+                    PopupMenuItem(
+                      value: _Action.purge,
+                      enabled: widget.connected,
+                      child: const Text('Endgültig löschen'),
+                    ),
+                  ]
+                : [
+                    const PopupMenuItem(
+                      value: _Action.rename,
+                      child: Text('Umbenennen'),
+                    ),
+                    const PopupMenuItem(
+                      value: _Action.copy,
+                      child: Text('Kopieren'),
+                    ),
+                    const PopupMenuItem(
+                      value: _Action.move,
+                      child: Text('Verschieben'),
+                    ),
+                    if (entry.directKind == CloudDirectKind.plain)
+                      PopupMenuItem(
+                        value: _Action.encrypt,
+                        enabled: widget.connected,
+                        child: const Text('Verschlüsselt übernehmen'),
+                      ),
+                    const PopupMenuItem(
+                      value: _Action.trash,
+                      child: Text('In den Papierkorb'),
+                    ),
+                  ],
+          );
     final title = Text(
       entry.name,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: const TextStyle(fontWeight: FontWeight.w700),
     );
-    final open = file == null
+    final VoidCallback? open = _busy
+        ? null
+        : _selecting
+        ? () => _toggleSelection(entry.id)
+        : _trash
+        ? null
+        : file == null
         ? () => _navigate(entry.id)
-        : _busy || !widget.connected
+        : entry.directKind != null &&
+              (!widget.connected || entry.directKind != CloudDirectKind.plain)
         ? null
         : () => _export(entry);
-    final thumbnail = file != null && file.thumbnailMessageId != null
+    final select = _busy ? null : () => _toggleSelection(entry.id);
+    final thumbnail =
+        file != null &&
+            (file.thumbnailMessageId != null ||
+                entry.directKind == CloudDirectKind.plain &&
+                    file.mimeType.startsWith('image/'))
         ? ClipRRect(
             borderRadius: BorderRadius.circular(9),
             child: SizedBox.square(
               dimension: 47,
-              child: CloudThumbnailImage(session: widget.session, file: file),
+              child: CloudThumbnailImage(
+                session: widget.session,
+                file: file,
+                directEntry: direct == null ? null : entry,
+              ),
             ),
           )
         : null;
@@ -666,6 +1204,7 @@ class _CloudFilesState extends State<CloudFiles> {
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
           onTap: open,
+          onLongPress: select,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 4, 4, 9),
             child: Column(
@@ -700,6 +1239,7 @@ class _CloudFilesState extends State<CloudFiles> {
           subtitle: Text(subtitle, style: const TextStyle(color: cloudMuted)),
           trailing: menu,
           onTap: open,
+          onLongPress: select,
         ),
         const Divider(height: 1, color: cloudLine),
       ],
@@ -707,33 +1247,96 @@ class _CloudFilesState extends State<CloudFiles> {
   }
 }
 
-Future<String?> _askName(
-  BuildContext context,
-  String title, {
-  String? initial,
-}) async {
-  var name = initial ?? '';
-  return showDialog<String>(
-    context: context,
-    builder: (dialog) => AlertDialog(
-      title: Text(title),
-      content: TextFormField(
-        initialValue: initial,
-        onChanged: (value) => name = value,
-        autofocus: true,
-        decoration: const InputDecoration(labelText: 'Name'),
-        onFieldSubmitted: (_) => Navigator.pop(dialog, name.trim()),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialog),
-          child: const Text('Abbrechen'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(dialog, name.trim()),
-          child: const Text('Speichern'),
-        ),
+class _DestinationDialog extends StatefulWidget {
+  const _DestinationDialog({
+    required this.tree,
+    required this.vaultName,
+    required this.excluded,
+    required this.allowVaultRoot,
+  });
+
+  final CloudTree tree;
+  final String vaultName;
+  final Set<String> excluded;
+  final bool allowVaultRoot;
+
+  @override
+  State<_DestinationDialog> createState() => _DestinationDialogState();
+}
+
+class _DestinationDialogState extends State<_DestinationDialog> {
+  final _folders = <CloudEntry>[];
+  CloudEntry? _parent;
+  CloudEntryCursor? _next;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  void _load({bool more = false}) {
+    final page = widget.tree.page(
+      parentId: _parent?.id,
+      foldersOnly: true,
+      after: more ? _next : null,
+      limit: 30,
+    );
+    if (!more) _folders.clear();
+    _folders.addAll(
+      page.items.where((folder) => !widget.excluded.contains(folder.id)),
+    );
+    _next = page.next;
+  }
+
+  void _navigate(CloudEntry? folder) => setState(() {
+    _parent = folder;
+    _load();
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final parent = _parent;
+    return SimpleDialog(
+      title: const Text('Zielordner wählen'),
+      children: [
+        if (parent != null)
+          ListTile(
+            title: Text(
+              widget.tree
+                  .breadcrumbs(parent.id)
+                  .map((folder) => folder.name)
+                  .join(' › '),
+            ),
+            leading: const Icon(Icons.chevron_left),
+            onTap: () => _navigate(widget.tree.entries[parent.parentId]),
+          ),
+        if (parent == null && widget.allowVaultRoot)
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, ''),
+            child: Text(widget.vaultName),
+          ),
+        for (final folder in _folders)
+          ListTile(
+            title: Text(folder.name),
+            onTap: () => Navigator.pop(context, folder.id),
+            trailing: IconButton(
+              tooltip: 'Unterordner von ${folder.name} anzeigen',
+              icon: const Icon(Icons.chevron_right),
+              onPressed: () => _navigate(folder),
+            ),
+          ),
+        if (_folders.isEmpty && _next == null)
+          const Padding(
+            padding: EdgeInsets.all(18),
+            child: Text('Keine Zielordner vorhanden.'),
+          ),
+        if (_next != null)
+          TextButton(
+            onPressed: () => setState(() => _load(more: true)),
+            child: const Text('Weitere anzeigen'),
+          ),
       ],
-    ),
-  );
+    );
+  }
 }
