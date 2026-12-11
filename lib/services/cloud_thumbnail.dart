@@ -72,12 +72,38 @@ final class CloudThumbnail {
     String? path,
     DocumentSource? source,
   }) async {
-    final storage = _storage;
-    if (_closed ||
-        storage == null ||
-        (!mime.startsWith('image/') && !mime.startsWith('video/'))) {
+    final staging = await (await _directory()).createTemp('tevelum-preview-');
+    try {
+      final target = File.fromUri(staging.uri.resolve('$fileId.tvlt'));
+      await prepare(
+        target,
+        topic: topic,
+        master: master,
+        mime: mime,
+        path: path,
+        source: source,
+      );
+      return await publishPrepared(target, topic);
+    } on Exception {
       return null;
+    } finally {
+      await staging.delete(recursive: true);
     }
+  }
+
+  Future<void> prepare(
+    File target, {
+    required StorageTopicRef topic,
+    required SecureKey master,
+    required String mime,
+    String? path,
+    DocumentSource? source,
+  }) async {
+    final fileId = objectId(target.uri.pathSegments.last);
+    if (fileId == null ||
+        _closed ||
+        (!mime.startsWith('image/') && !mime.startsWith('video/')))
+      return;
     Uint8List? preview;
     try {
       if (source is DocumentPreviewSource) {
@@ -87,8 +113,7 @@ final class CloudThumbnail {
       if (preview == null && mime.startsWith('image/') && path != null) {
         preview = await _thumbnailFromPath(path);
       }
-      if (preview == null || preview.length + 44 > maxBytes) return null;
-
+      if (preview == null || preview.length + 44 > maxBytes) return;
       final aead = _sodium.crypto.aeadXChaCha20Poly1305IETF;
       final nonce = _sodium.randombytes.buf(aead.nonceBytes);
       final bytes = _withKey(
@@ -100,29 +125,35 @@ final class CloudThumbnail {
           additionalData: _context(topic, fileId),
         ),
       );
-      final envelope = Uint8List.fromList([..._magic, ...nonce, ...bytes]);
-      final staging = await (await _directory()).createTemp('tevelum-preview-');
-      try {
-        final target = File.fromUri(staging.uri.resolve('$fileId.tvlt'));
-        await target.writeAsBytes(envelope, flush: true);
-        final receipt = await storage.sendDocument(topic, target);
-        final document = await receipt.confirmed;
-        if (document.ref.topic != topic ||
-            document.ref.messageId <= 0 ||
-            document.name != '$fileId.tvlt') {
-          return null;
-        }
-        if (!_closed) _writeDisk(document.ref, (fileId, envelope));
-        return document.ref.messageId;
-      } finally {
-        await staging.delete(recursive: true);
-      }
+      await target.writeAsBytes([..._magic, ...nonce, ...bytes], flush: true);
     } on Exception {
-      // A media provider can omit or fail to decode thumbnails. The verified
-      // original still remains usable and gets its file-type icon.
-      return null;
+      if (await target.exists()) await target.delete();
     } finally {
       preview?.fillRange(0, preview.length, 0);
+    }
+  }
+
+  Future<int?> publishPrepared(File target, StorageTopicRef topic) async {
+    final storage = _storage;
+    final fileId = objectId(target.uri.pathSegments.last);
+    if (_closed || storage == null || fileId == null) return null;
+    try {
+      if (!await target.exists() || await target.length() > maxBytes)
+        return null;
+      final envelope = await target.readAsBytes();
+      if (!hasMagic(envelope)) return null;
+      final receipt = await storage.sendDocument(topic, target);
+      final document = await receipt.confirmed;
+      if (document.ref.topic != topic ||
+          document.ref.messageId <= 0 ||
+          document.name != '$fileId.tvlt' ||
+          document.size != envelope.length)
+        return null;
+      if (!_closed) _writeDisk(document.ref, (fileId, envelope));
+      return document.ref.messageId;
+    } on Exception {
+      // A preview is optional. The verified source remains usable on failure.
+      return null;
     }
   }
 

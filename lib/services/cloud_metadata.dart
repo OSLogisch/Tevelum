@@ -53,16 +53,30 @@ final class CloudMetadataCodec {
       .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
       .join();
 
+  String stableId(SecureKey master, String identity) => _sodium.crypto
+      .genericHash(
+        message: utf8.encode('Tevelum cloud object:$chatId:$identity'),
+        outLen: 16,
+        key: master,
+      )
+      .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+      .join();
+
+  Uint8List ciphertextDigest(Uint8List envelope) =>
+      _sodium.crypto.genericHash(message: envelope, outLen: 32);
+
   Uint8List encode(
     SecureKey master,
     String operation,
     List<CloudEdit> edits, {
     CloudProfileEdit? profile,
     bool recovered = false,
+    List<CloudPayloadRetirement> retiredPayloads = const [],
   }) {
     if (!isId(operation) ||
         edits.isEmpty && profile == null ||
-        edits.length > _maxEdits) {
+        edits.length > _maxEdits ||
+        retiredPayloads.length > _maxEdits) {
       throw _invalid;
     }
     final aead = _sodium.crypto.aeadXChaCha20Poly1305IETF;
@@ -70,6 +84,11 @@ final class CloudMetadataCodec {
       jsonEncode({
         if (recovered) 'recovered': true,
         'edits': edits.map(_encodeEdit).toList(),
+        if (retiredPayloads.isNotEmpty)
+          'retired': [
+            for (final ref in retiredPayloads)
+              [ref.topicId, ref.manifestMessageId, ref.direct],
+          ],
         'profile': profile == null ? null : _encodeProfile(profile),
       }),
     );
@@ -138,6 +157,7 @@ final class CloudMetadataCodec {
           edits.map(_decodeEdit),
           profile: profile == null ? null : _decodeProfile(profile),
           recovered: data['recovered'] == true,
+          retiredPayloads: _decodeRetirements(data['retired']),
         );
       }
       throw _invalid;
@@ -167,6 +187,22 @@ final class CloudMetadataCodec {
     }
   }
 
+  static List<CloudPayloadRetirement> _decodeRetirements(Object? value) {
+    if (value == null) return const [];
+    if (value is! List || value.length > _maxEdits) throw _invalid;
+    return [
+      for (final item in value)
+        if (item case [
+          int topic,
+          int message,
+          bool direct,
+        ] when topic > 0 && message > 0)
+          (topicId: topic, manifestMessageId: message, direct: direct)
+        else
+          throw _invalid,
+    ];
+  }
+
   static Map<String, Object?> _encodeEdit(CloudEdit edit) {
     final entry = edit.entry;
     final file = entry?.file;
@@ -179,6 +215,8 @@ final class CloudMetadataCodec {
               'name': entry.name,
               'parent': entry.parentId,
               'topic': entry.topicId,
+              if (entry.trashed) 'trashed': true,
+              if (entry.directKind case final kind?) 'direct': kind.name,
               'file': file == null
                   ? null
                   : {
@@ -216,6 +254,14 @@ final class CloudMetadataCodec {
               name.length <= 1024 &&
               (parent == null || parent is String && isId(parent)) &&
               _optionalPositiveInt(topic)) {
+        final fields = data as Map;
+        final trashed = fields['trashed'] ?? false;
+        final direct = fields['direct'];
+        if (trashed is! bool || direct != null && file == null) throw _invalid;
+        final kind = CloudDirectKind.values
+            .where((value) => value.name == direct)
+            .firstOrNull;
+        if (direct != null && kind == null) throw _invalid;
         return CloudEdit.put(
           CloudEntry(
             id: id,
@@ -223,6 +269,8 @@ final class CloudMetadataCodec {
             parentId: parent as String?,
             topicId: topic as int?,
             file: file == null ? null : _decodeFile(file),
+            trashed: trashed,
+            directKind: kind,
           ),
           expected: revision,
         );

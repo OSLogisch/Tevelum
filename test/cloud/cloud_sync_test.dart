@@ -709,6 +709,119 @@ void main() {
   });
 
   test(
+    'keeps a Telegram original unless its verified conversion was approved for deletion',
+    () async {
+      final fixture = await _offlineFixture();
+      final session = await fixture.open(discoverDirectFiles: true);
+      addTearDown(session.close);
+      final root = await session.createFolder('External');
+      final ref = (
+        scope: topic.scope,
+        topicId: session.tree.entries[root]!.topicId!,
+      );
+      for (final confirmed in [false, true]) {
+        final source = File('${fixture.directory.path}/sample-$confirmed.txt');
+        await source.writeAsString('Synthetic Telegram document');
+        final original = await (await fixture.storage.sendDocument(
+          ref,
+          source,
+        )).confirmed;
+        fixture.storage.downloads.clear();
+        await session.refresh();
+        expect(
+          fixture.storage.downloads,
+          isNot(contains(original.ref.messageId)),
+        );
+        final entry = session.tree
+            .childrenOf(root)
+            .singleWhere(
+              (item) => item.file?.manifestMessageId == original.ref.messageId,
+            );
+        expect(entry.directKind, CloudDirectKind.plain);
+        await session.encryptDirect(entry.id, deleteOriginal: confirmed);
+        final encrypted = session.tree.entries[entry.id]!;
+        expect(encrypted.directKind, isNull);
+        expect(
+          fixture.storage.documents.any(
+            (document) => document.ref == original.ref,
+          ),
+          !confirmed,
+        );
+        final restored = await session.restore(encrypted.file!);
+        addTearDown(() => restored.directory.delete(recursive: true));
+        expect(
+          await restored.files.single.readAsString(),
+          'Synthetic Telegram document',
+        );
+      }
+    },
+  );
+
+  test(
+    'restores nested and trashed folders on a new device after total index loss',
+    () async {
+      final fixture = await _offlineFixture();
+      final first = await fixture.open();
+      final root = await first.createFolder('Snapshot root');
+      final nested = await first.createFolder('Virtual', parentId: root);
+      final trash = await first.createFolder('Archived', parentId: nested);
+      await first.trashMany([trash]);
+      await first.createSnapshot();
+      await first.createSnapshot();
+      await first.close();
+
+      // The complete metadata topic is gone; both independent snapshot chains
+      // and the user topics remain unchanged on Telegram.
+      fixture.storage.documents.removeWhere(
+        (document) => document.ref.topic == topic,
+      );
+      fixture.storage.metadataDeleted = true;
+      final local = LocalVault(
+        directory: () async =>
+            Directory.fromUri(fixture.directory.uri.resolve('device/')),
+      );
+      final store = CloudVaultStore(local);
+      final old = (await store.list()).single;
+      CloudVaultRecord? replacement;
+      final recovered = await store.unlock(
+        fixture.storage,
+        old,
+        password: _offlinePassword,
+        confirmRecovery: (empty) async {
+          expect(empty, isFalse);
+          return true;
+        },
+        onRecovered: (record) => replacement = record,
+      );
+      addTearDown(recovered.close);
+      expect(replacement?.topic, isNot(old.topic));
+      expect(recovered.tree.entries[nested]?.parentId, root);
+      expect(recovered.tree.entries[trash]?.trashed, isTrue);
+
+      final cold = CloudVaultStore(
+        LocalVault(
+          directory: () async =>
+              Directory.fromUri(fixture.directory.uri.resolve('cold/')),
+        ),
+      );
+      final attached = await cold.attach(
+        fixture.storage,
+        topic.scope,
+        setup: fixture.setup,
+        password: _offlinePassword,
+      );
+      final offline = await cold.unlock(
+        null,
+        attached,
+        password: _offlinePassword,
+      );
+      addTearDown(offline.close);
+      expect(offline.tree.entries[nested]?.parentId, root);
+      expect(offline.tree.entries[trash]?.trashed, isTrue);
+    },
+  );
+
+  test(
     'recovers paginated history and fetches only new metadata on refresh',
     () async {
       final directory = await Directory.systemTemp.createTemp(
@@ -782,7 +895,8 @@ Future<
     Directory directory,
     _History storage,
     VaultSetup setup,
-    Future<CloudVaultSession> Function({bool offline}) open,
+    Future<CloudVaultSession> Function({bool offline, bool discoverDirectFiles})
+    open,
   })
 >
 _offlineFixture() async {
@@ -809,11 +923,13 @@ _offlineFixture() async {
     directory: directory,
     storage: storage,
     setup: setup,
-    open: ({bool offline = false}) => store.unlock(
-      offline ? null : storage,
-      record,
-      password: _offlinePassword,
-    ),
+    open: ({bool offline = false, bool discoverDirectFiles = false}) =>
+        store.unlock(
+          offline ? null : storage,
+          record,
+          password: _offlinePassword,
+          discoverDirectFiles: discoverDirectFiles,
+        ),
   );
 }
 
@@ -822,7 +938,8 @@ final class _History
         StorageTransport,
         CloudMetadataHistory,
         StorageTopicLookup,
-        TransferJournalHistory {
+        TransferJournalHistory,
+        ExternalStorageDocuments {
   _History(this.directory);
 
   final Directory directory;
@@ -984,6 +1101,7 @@ final class _History
       ref: (topic: ref, messageId: id),
       name: staged.uri.pathSegments.last,
       size: await staged.length(),
+      remoteIdentity: 'file-$id',
       sentAt: DateTime.utc(2026),
     );
     await staged.copy('${directory.path}/$id');
@@ -1014,6 +1132,23 @@ final class _History
   @override
   Future<void> releaseDownloadedDocument(StorageDocumentRef ref) async {
     releases.add(ref.messageId);
+  }
+
+  @override
+  Future<void> deleteExternalDocument(
+    StorageDocumentRef ref, {
+    required bool confirmed,
+    required String expectedName,
+    required int expectedSize,
+    required String expectedRemoteIdentity,
+  }) async {
+    final found = await inspectDocument(ref, includeNonstandardName: true);
+    if (!confirmed ||
+        found.name != expectedName ||
+        found.size != expectedSize) {
+      throw const StorageTransportException(StorageTransportProblem.forbidden);
+    }
+    documents.remove(found);
   }
 
   @override

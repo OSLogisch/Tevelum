@@ -9,7 +9,9 @@ import 'package:tvl_core/tvl_core.dart';
 import '../adapters/platform/device_secret_store.dart';
 import '../adapters/platform/native_telegram_storage.dart';
 import 'cloud_metadata.dart';
+import 'cloud_offline_queue.dart';
 import 'cloud_sync.dart';
+import 'cloud_snapshots.dart';
 import 'cloud_tree.dart';
 import 'cloud_vault_session.dart';
 import 'local_vault.dart';
@@ -123,16 +125,37 @@ final class CloudVaultStore {
       chatId: scope.chatId,
       topicId: topic.ref.topicId,
     );
-    final sync = CloudSync(
-      storage,
-      topic.ref,
-      codec,
-      directory: _local.directory,
-    );
-    final session = CloudVaultSession(storage, sync, codec, master);
-    master.dispose();
+    Directory? staging;
+    CloudCatalog? catalog;
+    CloudVaultSession? session;
     try {
-      await session.refresh(discoverTopics: false);
+      final root = await _root();
+      await root.create(recursive: true);
+      staging = await root.createTemp('vault-');
+      await LocalVault(directory: () async => staging!).create(setup.wrapper);
+      catalog = _openCatalog(staging, topic.ref, sodium, master);
+      await CloudSnapshots(
+        storage,
+        scope,
+        sodium,
+        directory: _local.directory,
+      ).restoreLatest(catalog, master, metadataTopicId: topic.ref.topicId);
+      final sync = CloudSync(
+        storage,
+        topic.ref,
+        codec,
+        directory: _local.directory,
+        catalog: catalog,
+      );
+      session = CloudVaultSession(
+        storage,
+        sync,
+        codec,
+        master,
+        ownsCatalog: false,
+      );
+      _guardArchive(sync, catalog, sodium);
+      await sync.refresh(master);
       if (session.tree.profile == null && initialProfile != null) {
         await session.saveProfile(initialProfile);
       }
@@ -145,62 +168,169 @@ final class CloudVaultStore {
         icon: profile.icon,
         color: profile.color,
       );
-      final root = await _root();
-      await root.create(recursive: true);
-      final staging = await root.createTemp('vault-');
-      try {
-        await LocalVault(directory: () async => staging).create(setup.wrapper);
-        await _writeRecord(staging, record);
-        await staging.rename(target.path);
-      } finally {
-        if (await staging.exists()) await staging.delete(recursive: true);
-      }
+      await session.close();
+      session = null;
+      catalog.close();
+      catalog = null;
+      await _writeRecord(staging, record);
+      await staging.rename(target.path);
       return record;
     } finally {
-      await session.close();
+      await session?.close();
+      catalog?.close();
+      master.dispose();
+      if (staging != null && await staging.exists()) {
+        await staging.delete(recursive: true);
+      }
     }
   }
 
+  void _guardArchive(CloudSync sync, CloudCatalog catalog, SodiumSumo sodium) {
+    final id = sync.topic.topicId;
+    sync.isArchived = (message) => CloudSnapshots.isConfirmedRetired(
+      catalog,
+      message,
+      metadataTopicId: id,
+    );
+    sync.archiveCoverage = (key, ids) async {
+      final covered =
+          await CloudSnapshots(
+            sync.storage,
+            sync.topic.scope,
+            sodium,
+            directory: _local.directory,
+          ).verifiedCoverage(
+            key,
+            metadataTopicId: id,
+            messageIds: ids,
+            catalog: catalog,
+          );
+      CloudSnapshots.rememberVerifiedRetirements(
+        catalog,
+        covered,
+        metadataTopicId: id,
+      );
+      return covered;
+    };
+  }
+
+  static CloudCatalog _openCatalog(
+    Directory directory,
+    StorageTopicRef ref,
+    SodiumSumo sodium,
+    SecureKey master,
+  ) {
+    final identity = ByteData(16)
+      ..setInt64(0, ref.scope.accountId)
+      ..setInt64(8, ref.scope.chatId);
+    return CloudCatalog.open(
+      File.fromUri(directory.uri.resolve('index-${ref.topicId}.db')).path,
+      sodium: sodium,
+      masterKey: master,
+      installationId: identity.buffer.asUint8List(),
+    );
+  }
+
   Future<CloudVaultSession> unlock(
-    StorageTransport storage,
+    StorageTransport? storage,
     CloudVaultRecord record, {
     String? password,
     StorageTopicRef? backupTopic,
     bool discoverTopics = true,
+    bool preferCached = false,
+    bool discoverDirectFiles = false,
+    SecureKey? unlockedKey,
     Future<bool> Function(bool empty)? confirmRecovery,
     void Function(CloudVaultRecord)? onRecovered,
     void Function()? onRecoveryDeferred,
   }) async {
     final sodium = await LocalVault.openSodium();
-    final master = password == null
-        ? await _quickKey(sodium, record)
-        : await _unwrap(
-            sodium,
-            await _wrapper(record.topic.scope).readWrapper(),
-            password,
-          );
+    final master =
+        unlockedKey?.copy() ??
+        (password == null
+            ? await _quickKey(sodium, record)
+            : await _unwrap(
+                sodium,
+                await _wrapper(record.topic.scope).readWrapper(),
+                password,
+              ));
     CloudVaultSession? session;
     final scope = record.topic.scope;
     final journal = _wrapper(scope);
     var current = record;
+    final vaultDirectory = await _directory(scope);
 
-    (CloudSync, CloudMetadataCodec) openIndex(StorageTopicRef ref) {
+    CloudCatalog? catalog;
+    CloudCatalog openCatalog(StorageTopicRef ref) =>
+        _openCatalog(vaultDirectory, ref, sodium, master);
+
+    (CloudSync, CloudMetadataCodec) openIndex(
+      StorageTopicRef ref, {
+      CloudCatalog? persistent,
+    }) {
       final codec = CloudMetadataCodec(
         sodium,
         chatId: scope.chatId,
         topicId: ref.topicId,
       );
-      return (
-        CloudSync(storage, ref, codec, directory: _local.directory),
+      final sync = CloudSync(
+        storage,
+        ref,
         codec,
+        directory: _local.directory,
+        catalog: persistent,
       );
+      if (persistent != null) _guardArchive(sync, persistent, sodium);
+      return (sync, codec);
     }
 
     try {
-      var (sync, codec) = openIndex(record.topic);
+      catalog = openCatalog(record.topic);
+      var (sync, codec) = openIndex(record.topic, persistent: catalog);
+      final cached = sync.tree.profile != null;
+      if (storage == null || preferCached && cached) {
+        if (!cached) {
+          throw const StorageTransportException(
+            StorageTransportProblem.unavailable,
+          );
+        }
+        session = CloudVaultSession(
+          storage,
+          sync,
+          codec,
+          master,
+          journal: journal,
+          watch: true,
+          discoverDirectFiles: discoverDirectFiles,
+          backupTopic: backupTopic,
+        );
+        catalog = null;
+        return session;
+      }
+
       var topicMissing = false;
+      final knownMissing = <int>{};
       try {
+        if (cached) {
+          await sync.verifyHistory(master);
+        } else {
+          await CloudSnapshots(
+            storage,
+            scope,
+            sodium,
+            directory: _local.directory,
+          ).restoreLatest(
+            catalog,
+            master,
+            metadataTopicId: record.topic.topicId,
+          );
+        }
         await sync.refresh(master);
+      } on CloudMetadataMissing catch (error) {
+        topicMissing = await _confirmedMissingTopic(storage, record.topic);
+        knownMissing.add(error.messageId);
+        (sync, codec) = openIndex(record.topic);
+        if (!topicMissing) await sync.refresh(master);
       } on StorageTransportException catch (error) {
         if (error.problem != StorageTransportProblem.notFound &&
             error.problem != StorageTransportProblem.failed) {
@@ -210,11 +340,17 @@ final class CloudVaultStore {
         // Require independent forum and topic evidence before recovery.
         topicMissing = await _confirmedMissingTopic(storage, record.topic);
         if (!topicMissing) rethrow;
+        (sync, codec) = openIndex(record.topic);
       }
 
-      final checkpoint = await _readCheckpoint(record.topic, codec, master);
-      final missing = {...checkpoint.ids, ...sync.missingDependencies}
-        ..removeAll(sync.messageIds);
+      final checkpoint = cached
+          ? (ids: <int>{}, profile: catalog.tree.profile)
+          : await _readCheckpoint(record.topic, codec, master);
+      final missing = {
+        ...checkpoint.ids.where((id) => !sync.containsMessage(id)),
+        ...knownMissing,
+        ...sync.missingDependencies,
+      };
       if (sync.tree.profile == null && !topicMissing) {
         topicMissing = await _confirmedMissingTopic(storage, record.topic);
       }
@@ -232,6 +368,10 @@ final class CloudVaultStore {
       }
 
       if (topicMissing || missing.isNotEmpty || sync.tree.profile == null) {
+        if (sync.catalog != null) {
+          (sync, codec) = openIndex(record.topic);
+          if (!topicMissing) await sync.refresh(master);
+        }
         final cachedProfile = missing.any((id) => id > sync.tree.lastMessageId)
             ? checkpoint.profile
             : null;
@@ -253,6 +393,7 @@ final class CloudVaultStore {
           backupTopic: backupTopic,
           fallbackProfile: fallback,
         );
+
         if (confirmRecovery == null) return session;
         final List<CloudEdit> edits;
         try {
@@ -261,9 +402,30 @@ final class CloudVaultStore {
           onRecoveryDeferred?.call();
           return session;
         }
-        final empty = edits.isEmpty && sync.tree.entries.isEmpty;
+        if (topicMissing && catalog.tree.profile == null) {
+          try {
+            await CloudSnapshots(
+              storage,
+              scope,
+              sodium,
+              directory: _local.directory,
+            ).restoreLatest(
+              catalog,
+              master,
+              metadataTopicId: record.topic.topicId,
+            );
+          } on StorageTransportException {
+            onRecoveryDeferred?.call();
+            return session;
+          }
+        }
+        final empty =
+            edits.isEmpty &&
+            sync.tree.entries.isEmpty &&
+            (!topicMissing || catalog.tree.entries.isEmpty);
         if (!await confirmRecovery(empty)) return session;
         CloudVaultSession? writer;
+        CloudCatalog? replacementCatalog;
         try {
           if (topicMissing) {
             if (!await _confirmedMissingTopic(storage, record.topic)) {
@@ -287,7 +449,31 @@ final class CloudVaultStore {
                 replacement.isHidden) {
               throw _unavailable;
             }
-            (sync, codec) = openIndex(replacement.ref);
+            replacementCatalog = openCatalog(replacement.ref);
+            final snapshots = CloudSnapshots(
+              storage,
+              scope,
+              sodium,
+              directory: _local.directory,
+            );
+            if (replacementCatalog.tree.profile == null) {
+              final installed = await snapshots.restoreLatest(
+                replacementCatalog,
+                master,
+                metadataTopicId: replacement.ref.topicId,
+              );
+              if (installed == null) {
+                await snapshots.restoreLatest(
+                  replacementCatalog,
+                  master,
+                  metadataTopicId: record.topic.topicId,
+                );
+              }
+            }
+            (sync, codec) = openIndex(
+              replacement.ref,
+              persistent: replacementCatalog,
+            );
             await sync.refresh(master);
             current = record.withTopic(replacement.ref);
           }
@@ -298,18 +484,59 @@ final class CloudVaultStore {
             master,
             journal: journal,
             backupTopic: backupTopic,
+            ownsCatalog: false,
           );
           // Rescan if a retry found an existing replacement index. Preserve its
           // authenticated structure and use IDs derived for its new topic only.
           final recovered = topicMissing ? await writer.scanRecovery() : edits;
-          if (empty != (recovered.isEmpty && sync.tree.entries.isEmpty)) {
+          if (empty && (recovered.isNotEmpty || sync.tree.entries.isNotEmpty)) {
             throw _unavailable;
           }
           await writer.restoreMetadata(
             recovered,
             topicMissing ? sync.tree.profile ?? fallback : fallback,
           );
-          if (current.topic != record.topic) await _saveRecord(current);
+          if (replacementCatalog != null) {
+            CloudOfflineQueue(
+              catalog,
+            ).copyTo(CloudOfflineQueue(replacementCatalog));
+            if (replacementCatalog.database.select(
+              'SELECT 1 FROM cloud_messages WHERE topic_id NOT IN (0, ?) LIMIT 1',
+              [current.topic.topicId],
+            ).isNotEmpty) {
+              // The replacement topic needs two independent recovery roots
+              // before any device can rely on its inherited revisions.
+              final snapshots = CloudSnapshots(
+                storage,
+                scope,
+                sodium,
+                directory: _local.directory,
+              );
+              final watermark = replacementCatalog.tree.lastMessageId;
+              var chains = await snapshots.verifiedRecoveryChains(
+                master,
+                metadataTopicId: current.topic.topicId,
+                minimumMessageId: watermark,
+              );
+              for (var i = chains.length; i < 2; i++) {
+                await snapshots.publish(
+                  replacementCatalog,
+                  master,
+                  metadataTopicId: current.topic.topicId,
+                );
+              }
+              chains = await snapshots.verifiedRecoveryChains(
+                master,
+                metadataTopicId: current.topic.topicId,
+                minimumMessageId: watermark,
+              );
+              if (chains.length < 2) throw _unavailable;
+            }
+            await _saveRecord(current);
+            catalog.close();
+            catalog = replacementCatalog;
+            replacementCatalog = null;
+          }
           onRecovered?.call(current);
         } on StorageTransportException {
           onRecoveryDeferred?.call();
@@ -319,21 +546,16 @@ final class CloudVaultStore {
           return session;
         } finally {
           await writer?.close();
+          replacementCatalog?.close();
         }
         await session.close();
         session = null;
       }
 
-      final indexTopic = current.topic;
-      Future<void> checkpointIndex(SecureKey key) => _writeCheckpoint(
-        indexTopic,
-        sync.messageIds,
-        codec,
-        key,
-        sync.tree.profile!,
-      );
-      await checkpointIndex(master);
-      sync.rememberMessages = checkpointIndex;
+      if (sync.catalog == null) {
+        (sync, codec) = openIndex(current.topic, persistent: catalog);
+        await sync.refresh(master, rebuild: true);
+      }
       session = CloudVaultSession(
         storage,
         sync,
@@ -341,11 +563,13 @@ final class CloudVaultStore {
         master,
         journal: journal,
         watch: true,
+        discoverDirectFiles: discoverDirectFiles,
         backupTopic: backupTopic,
       );
+      catalog = null;
       if (discoverTopics) {
         try {
-          await session.refresh();
+          await session.refresh(verifyHistory: false);
         } on StorageTransportException {
           // Keep the authenticated vault available if the forum scan fails.
         } on TvlException {
@@ -357,6 +581,7 @@ final class CloudVaultStore {
       await session?.close();
       rethrow;
     } finally {
+      catalog?.close();
       master.dispose();
     }
   }
@@ -413,38 +638,6 @@ final class CloudVaultStore {
       );
     }
     throw _unavailable;
-  }
-
-  Future<void> _writeCheckpoint(
-    StorageTopicRef ref,
-    Set<int> ids,
-    CloudMetadataCodec codec,
-    SecureKey key,
-    CloudVaultProfile profile,
-  ) async {
-    final operation = codec.newId();
-    final encrypted = codec.encode(
-      key,
-      operation,
-      const [],
-      profile: (value: profile, expected: null),
-    );
-    final file = await _checkpoint(ref);
-    final scratch = await file.parent.createTemp('index-');
-    try {
-      final staging = File.fromUri(scratch.uri.resolve('checkpoint.json'));
-      await staging.writeAsString(
-        jsonEncode({
-          'ids': ids.toList(),
-          'operation': operation,
-          'envelope': base64Encode(encrypted),
-        }),
-        flush: true,
-      );
-      await staging.rename(file.path);
-    } finally {
-      await scratch.delete(recursive: true);
-    }
   }
 
   Future<CloudVaultRecord> cacheProfile(

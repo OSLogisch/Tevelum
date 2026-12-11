@@ -328,8 +328,10 @@ final class CloudSnapshots {
       SELECT m.message_id, m.operation_id, m.ciphertext_digest
       FROM cloud_messages m
       WHERE m.ciphertext_digest IS NOT NULL
+        AND m.topic_id IN (0, ?)
         AND m.message_id <= (
           SELECT latest.message_id FROM cloud_messages latest
+          WHERE latest.topic_id IN (0, ?)
           ORDER BY latest.message_id DESC LIMIT 1 OFFSET ?
         )
         AND NOT EXISTS (
@@ -339,7 +341,7 @@ final class CloudSnapshots {
         )
       ORDER BY m.message_id LIMIT ?
     ''',
-      [keepLatest, metadataTopicId, limit],
+      [metadataTopicId, metadataTopicId, keepLatest, metadataTopicId, limit],
     );
     final expected = {
       for (final row in candidates)

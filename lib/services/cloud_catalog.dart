@@ -44,7 +44,15 @@ final class CloudCatalog {
     try {
       database.execute('PRAGMA journal_mode = WAL');
       database.execute('PRAGMA synchronous = FULL');
-      catalog.transaction(() => database.execute(_schema));
+      catalog.transaction(() {
+        database.execute(_schema);
+        final columns = database.select('PRAGMA table_info(cloud_messages)');
+        if (!columns.any((column) => column['name'] == 'topic_id')) {
+          database.execute(
+            'ALTER TABLE cloud_messages ADD COLUMN topic_id INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+      });
       return catalog;
     } on Object {
       catalog.close();
@@ -85,8 +93,9 @@ final class CloudCatalog {
 
   Iterable<int> metadataIdsBetween(
     int lowerInclusive,
-    int? upperExclusive,
-  ) sync* {
+    int? upperExclusive, {
+    int? topicId,
+  }) sync* {
     var after = lowerInclusive - 1;
     while (true) {
       final rows = database.select(
@@ -94,9 +103,14 @@ final class CloudCatalog {
         SELECT message_id FROM cloud_messages
         WHERE message_id > ?
           ${upperExclusive == null ? '' : 'AND message_id < ?'}
+          ${topicId == null ? '' : 'AND topic_id IN (0, ?)'}
         ORDER BY message_id LIMIT 128
       ''',
-        [after, if (upperExclusive != null) upperExclusive],
+        [
+          after,
+          if (upperExclusive != null) upperExclusive,
+          if (topicId != null) topicId,
+        ],
       );
       if (rows.isEmpty) return;
       for (final row in rows) {
@@ -106,9 +120,10 @@ final class CloudCatalog {
     }
   }
 
-  bool containsMetadataMessage(int id) => database.select(
-    'SELECT 1 FROM cloud_messages WHERE message_id = ?',
-    [id],
+  bool containsMetadataMessage(int id, {int? topicId}) => database.select(
+    'SELECT 1 FROM cloud_messages WHERE message_id = ? '
+    '${topicId == null ? '' : 'AND topic_id IN (0, ?)'}',
+    [id, if (topicId != null) topicId],
   ).isNotEmpty;
 
   /// Replace the authenticated projection while keeping local pending work.
@@ -170,7 +185,7 @@ final class CloudCatalog {
     UNION ALL
     SELECT 1 FROM cloud_operations WHERE message_id <= 0 OR message_id > ? OR conflict NOT IN (0, 1)
     UNION ALL
-    SELECT 1 FROM cloud_messages WHERE message_id <= 0 OR message_id > ?
+    SELECT 1 FROM cloud_messages WHERE message_id <= 0 OR message_id > ? OR topic_id < 0
     UNION ALL
     SELECT 1 FROM cloud_dependencies WHERE message_id <= 0 OR message_id > ?
     UNION ALL
@@ -225,13 +240,14 @@ final class CloudCatalog {
   void rememberMetadataMessage(
     CloudChange change, {
     Uint8List? ciphertextDigest,
+    int topicId = 0,
   }) {
     database.execute(
       '''
-      INSERT INTO cloud_messages(message_id, operation_id, ciphertext_digest)
-      VALUES(?, ?, ?)
+      INSERT INTO cloud_messages(message_id, operation_id, ciphertext_digest, topic_id)
+      VALUES(?, ?, ?, ?)
     ''',
-      [change.messageId, change.operationId, ciphertextDigest],
+      [change.messageId, change.operationId, ciphertextDigest, topicId],
     );
     final profile = change.profile;
     if (profile != null) {
@@ -735,7 +751,8 @@ final class CloudCatalog {
     CREATE TABLE IF NOT EXISTS cloud_messages (
       message_id INTEGER PRIMARY KEY,
       operation_id TEXT NOT NULL,
-      ciphertext_digest BLOB CHECK(ciphertext_digest IS NULL OR length(ciphertext_digest) = 32)
+      ciphertext_digest BLOB CHECK(ciphertext_digest IS NULL OR length(ciphertext_digest) = 32),
+      topic_id INTEGER NOT NULL DEFAULT 0 CHECK(topic_id >= 0)
     );
     CREATE TABLE IF NOT EXISTS cloud_dependencies (
       message_id INTEGER PRIMARY KEY

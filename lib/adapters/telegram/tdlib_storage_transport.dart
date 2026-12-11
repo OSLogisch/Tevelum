@@ -578,6 +578,7 @@ final class TdlibStorageTransport
     final id = _integer(message['id']);
     final fileId = _integer(file?['id']);
     final date = _integer(message['date']);
+    final identity = _map(file?['remote'])?['unique_id'];
     final expectedSize = file?['expected_size'];
     final size =
         file?['size'] == 0 && allowPending && message['sending_state'] != null
@@ -589,6 +590,9 @@ final class TdlibStorageTransport
         ref: (topic: topic, messageId: id),
         name: name,
         size: size is int && size > 0 ? size : null,
+        remoteIdentity: identity is String && identity.isNotEmpty
+            ? identity
+            : null,
         sentAt: DateTime.fromMillisecondsSinceEpoch(date * 1000, isUtc: true),
       ),
       fileId: fileId,
@@ -922,6 +926,7 @@ final class TdlibStorageTransport
     required bool confirmed,
     required String expectedName,
     required int expectedSize,
+    required String expectedRemoteIdentity,
   }) => _mapped(() async {
     _permit(
       confirmed && !_validName.hasMatch(expectedName) && expectedSize >= 0,
@@ -930,7 +935,9 @@ final class TdlibStorageTransport
     final candidate = await _loadDocument(ref, true);
     _permit(
       candidate.document.name == expectedName &&
-          candidate.document.size == expectedSize,
+          candidate.document.size == expectedSize &&
+          expectedRemoteIdentity.isNotEmpty &&
+          candidate.document.remoteIdentity == expectedRemoteIdentity,
     );
     await _revokeDocument(ref);
   });

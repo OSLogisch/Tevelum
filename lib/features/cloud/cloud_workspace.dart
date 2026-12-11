@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
+import 'package:sodium/sodium_sumo.dart' show SecureKey;
 
 import '../../adapters/platform/device_secret_store.dart';
 import '../../adapters/telegram/telegram_auth_controller.dart';
@@ -93,8 +94,10 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
   void _authChanged(TelegramAuthState state) {
     if (!mounted) return;
     final next = widget.telegram.auth.readyAuthorization;
-    if (!identical(next, _authorization)) {
-      _authorization = next;
+    final authorizationChanged =
+        _authorization != null && !identical(next, _authorization);
+    _authorization = next;
+    if (authorizationChanged || state.step == TelegramAuthStep.loggingOut) {
       _galleryEpoch++;
       for (final session in _sessions.values) {
         unawaited(session.close());
@@ -103,9 +106,24 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
       _opened = null;
       _galleryAuthorized = false;
     }
-    if (state.onlineReady && !_wasOnline) {
-      for (final session in _sessions.values) {
-        unawaited(session.refresh().then<void>((_) {}, onError: (Object _) {}));
+    if (state.onlineReady != _wasOnline ||
+        next != null && authorizationChanged) {
+      final storage = widget.telegram.storage;
+      for (final session in _sessions.values.toList()) {
+        if (state.accountId != null &&
+            state.accountId != session.scope.accountId) {
+          unawaited(session.close());
+          _sessions.removeWhere(
+            (_, candidate) => identical(candidate, session),
+          );
+        } else {
+          session.bindStorage(storage);
+          if (storage != null) {
+            unawaited(
+              session.refresh().then<void>((_) {}, onError: (Object _) {}),
+            );
+          }
+        }
       }
     }
     _wasOnline = state.onlineReady;
@@ -236,12 +254,14 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     CloudVaultRecord record, {
     String? password,
     bool discoverTopics = true,
+    CloudVaultSession? recovering,
   }) async {
-    final storage = widget.telegram.storage;
     final authorization = _authorization;
-    if (storage == null ||
-        authorization == null ||
-        widget.telegram.auth.state.accountId != record.topic.scope.accountId) {
+    final account = widget.telegram.auth.state.accountId;
+    final storage = account == record.topic.scope.accountId
+        ? widget.telegram.storage
+        : null;
+    if (account != null && account != record.topic.scope.accountId) {
       if (mounted)
         setState(() => _notice = 'Verbinde das Telegram-Konto dieses Tresors.');
       return null;
@@ -254,12 +274,15 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
     }
     if (!mounted || !identical(authorization, _authorization)) return null;
     var current = record;
-    final session = await _store.unlock(
+    Future<CloudVaultSession> unlock([SecureKey? key]) => _store.unlock(
       storage,
       record,
       password: password,
       backupTopic: backupTopic,
       discoverTopics: discoverTopics,
+      preferCached: recovering == null,
+      discoverDirectFiles: true,
+      unlockedKey: key,
       onRecovered: (updated) => current = updated,
       onRecoveryDeferred: () {
         if (mounted && identical(authorization, _authorization)) {
@@ -301,18 +324,49 @@ class _CloudWorkspaceState extends State<CloudWorkspace>
             identical(authorization, _authorization);
       },
     );
+    final session = recovering == null
+        ? await unlock()
+        : await recovering.recoverWithKey(unlock);
     if (!mounted || !identical(authorization, _authorization)) {
       await session.close();
       return null;
     }
     await _sessions[record.id]?.close();
     _sessions[record.id] = session;
+    session.onHistoryLoss = () {
+      if (!mounted || !identical(_sessions[record.id], session)) return;
+      unawaited(_recoverDuringSync(record, session));
+    };
     final updated = await _store.cacheProfile(current, session.profile!);
     if (mounted && identical(_sessions[record.id], session)) {
       setState(() => _replace(updated));
+      if (storage != null && recovering == null) {
+        unawaited(
+          session
+              .refresh(verifyHistory: false)
+              .then<void>((_) {}, onError: (Object _) {}),
+        );
+      }
       return session;
     }
     return null;
+  }
+
+  Future<void> _recoverDuringSync(
+    CloudVaultRecord record,
+    CloudVaultSession session,
+  ) async {
+    try {
+      await _unlock(record, recovering: session);
+    } on Object catch (error) {
+      if (mounted && identical(_sessions[record.id], session)) {
+        setState(
+          () => _notice = error is StorageTransportException
+              ? _storageNotice(error)
+              : 'Die Wiederherstellung konnte nicht vorbereitet werden.',
+        );
+      }
+    }
   }
 
   Future<void> _open(CloudVaultRecord record, {bool faceId = false}) => _run(

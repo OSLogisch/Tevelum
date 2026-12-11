@@ -68,6 +68,7 @@ final class StorageDocument {
     required this.name,
     required this.size,
     required this.sentAt,
+    this.remoteIdentity,
   });
 
   final StorageDocumentRef ref;
@@ -76,6 +77,7 @@ final class StorageDocument {
   final String name;
   final int? size;
   final DateTime sentAt;
+  final String? remoteIdentity;
 }
 
 /// Store this in the transfer journal as soon as TDLib accepts the send.
@@ -209,6 +211,7 @@ abstract interface class ExternalStorageDocuments {
     required bool confirmed,
     required String expectedName,
     required int expectedSize,
+    required String expectedRemoteIdentity,
   });
 }
 
