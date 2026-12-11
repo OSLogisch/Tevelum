@@ -628,6 +628,12 @@ void main() {
         expect(error.problem, StorageTransportProblem.outcomeUnknown);
       }
       expect(fixture.storage.documents.length, count + 1);
+      final outgoing = Directory.fromUri(
+        fixture.directory.uri.resolve(
+          'device/tevelum-cloud-pending/1--100123-3/',
+        ),
+      );
+      expect(await outgoing.list().length, 1);
       await offline.close();
 
       final restarted = await fixture.open(offline: true);
@@ -635,6 +641,7 @@ void main() {
       restarted.bindStorage(fixture.storage);
       await restarted.refresh();
       expect(fixture.storage.documents.length, count + 1);
+      expect(await outgoing.list().isEmpty, isTrue);
       expect(restarted.pendingCount, 0);
       expect(restarted.tree.visibleChildrenOf(target).single.name, 'Copy me');
     },

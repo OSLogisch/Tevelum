@@ -164,6 +164,10 @@ jobs:
             (cd "$package" && shasum -a 256 "$ipa" compile-provenance.txt native-SHA256SUMS \
               toolchain.json licenses/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           done
+      - name: Record the verified production IPA checksum
+        run: |
+          ipa=build/tevelum-ios-arm64-unsigned/Tevelum.ipa
+          shasum -a 256 "$ipa" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tevelum-ios-arm64-unsigned

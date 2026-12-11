@@ -116,14 +116,19 @@ final class CloudSync {
       );
       final root = await _directory();
       await root.create(recursive: true);
-      final staging = await root.createTemp('tevelum-cloud-');
+      final staging = db == null
+          ? await root.createTemp('tevelum-cloud-')
+          : _outgoingDirectory(root);
+      var keepForConfirmation = false;
+      final file = File.fromUri(staging.uri.resolve('$operationId.tvli'));
       try {
-        final file = File.fromUri(staging.uri.resolve('$operationId.tvli'));
+        await staging.create(recursive: true);
         await file.writeAsBytes(bytes, flush: true);
         db?.execute(
           'INSERT INTO cloud_metadata_sends(operation, size) VALUES(?, ?)',
           [operationId, bytes.length],
         );
+        keepForConfirmation = db != null;
         StorageSendReceipt? receipt;
         try {
           receipt = await storage.sendDocument(topic, file);
@@ -149,6 +154,7 @@ final class CloudSync {
                           StorageTransportProblem.invalidDocument ||
                       error.problem ==
                           StorageTransportProblem.premiumRequired)) {
+            keepForConfirmation = false;
             db?.execute(
               'DELETE FROM cloud_metadata_sends WHERE operation = ?',
               [operationId],
@@ -157,19 +163,59 @@ final class CloudSync {
           rethrow;
         }
       } finally {
-        await staging.delete(recursive: true);
+        if (db == null) {
+          await staging.delete(recursive: true);
+        } else if (!keepForConfirmation && await file.exists()) {
+          await file.delete();
+        }
       }
       await _refresh(master);
     }
 
     if (!tree.hasOperation(operationId)) throw _unconfirmed;
-    db?.execute('DELETE FROM cloud_metadata_sends WHERE operation = ?', [
-      operationId,
-    ]);
+    if (db != null) {
+      await _clearConfirmedSends();
+    }
     if (tree.hasConflict(operationId)) {
       throw const TvlException(TvlErrorCode.conflict, 'Cloud entries changed');
     }
   });
+
+  Directory _outgoingDirectory(Directory root) => Directory.fromUri(
+    root.uri.resolve(
+      'tevelum-cloud-pending/${topic.scope.accountId}-${topic.scope.chatId}-${topic.topicId}/',
+    ),
+  );
+
+  Future<void> _clearConfirmedSends() async {
+    final db = catalog?.database;
+    if (db == null ||
+        db
+            .select(
+              "SELECT name FROM sqlite_schema WHERE name = 'cloud_metadata_sends'",
+            )
+            .isEmpty)
+      return;
+    final pending = db.select(
+      'SELECT s.operation FROM cloud_metadata_sends s '
+      'JOIN cloud_operations o ON s.operation = o.id LIMIT 64',
+    );
+    if (pending.isEmpty) return;
+    final directory = _outgoingDirectory(await _directory());
+    for (final row in pending) {
+      final id = row['operation'] as String;
+      if (!CloudMetadataCodec.isId(id)) throw _invalidHistory;
+      final staged = File.fromUri(directory.uri.resolve('$id.tvli'));
+      try {
+        if (await staged.exists()) await staged.delete();
+        db.execute('DELETE FROM cloud_metadata_sends WHERE operation = ?', [
+          id,
+        ]);
+      } on FileSystemException {
+        // Keep the reference so a later sync can reclaim this ciphertext.
+      }
+    }
+  }
 
   Future<void> _serialize(Future<void> Function() action) {
     final run = _current.then((_) => action());
@@ -311,6 +357,7 @@ final class CloudSync {
           }
         }
       });
+      await _clearConfirmedSends();
     } else {
       changes.sort((left, right) => left.messageId.compareTo(right.messageId));
       for (final change in changes) {
