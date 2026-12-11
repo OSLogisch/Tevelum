@@ -178,11 +178,11 @@ jobs:
           if-no-files-found: error
           compression-level: 6
   ios-storage-simulator:
-    if: github.ref == 'refs/heads/codex/tevelum-build11-step1' || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
+    if: github.ref == 'refs/heads/build-14' || github.ref == 'refs/heads/codex/tevelum-build11-step1' || contains(github.event.pull_request.labels.*.name, 'telegram-test-dc')
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON(github.ref == 'refs/heads/codex/tevelum-build11-step1' && '["iPhone", "iPad"]' || '["iPhone"]') }}
+        device: ${{ fromJSON((github.ref == 'refs/heads/build-14' || github.ref == 'refs/heads/codex/tevelum-build11-step1') && '["iPhone", "iPad"]' || '["iPhone"]') }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:
