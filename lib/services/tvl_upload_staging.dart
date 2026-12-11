@@ -10,6 +10,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../adapters/platform/document_sources.dart';
 import 'local_archive_inputs.dart';
+import 'remote_transfer_journal.dart';
 import 'storage_transport.dart';
 import 'upload_coordinator.dart';
 
@@ -49,9 +50,11 @@ final class TvlUploadStaging implements UploadStaging {
 
   Future<UploadPlan> createPlan({
     String? sourcePath,
+    String? requestedId,
     required StorageTopicRef target,
     required int effectiveFragmentBytes,
     TvlCompressionMode compressionMode = TvlCompressionMode.auto,
+    bool remoteJournal = false,
   }) => _io(() async {
     final source = sourcePath == null
         ? _selectedDocument()
@@ -62,7 +65,9 @@ final class TvlUploadStaging implements UploadStaging {
     final count = initial.size == 0 ? 1 : (initial.size - 1) ~/ capacity + 1;
     if (count > TvlHeader.maxFragments) throw _limit;
     final fingerprint = await _fingerprint(source, initial);
-    final fileId = LocalArchiveInputs.hex(_sodium.randombytes.buf(16));
+    final fileId =
+        requestedId ?? LocalArchiveInputs.hex(_sodium.randombytes.buf(16));
+    if (!_idPattern.hasMatch(fileId)) throw _unsafe;
     if (sourcePath == null) _recentDocumentPlan = fileId;
     return UploadPlan(
       fileId: fileId,
@@ -74,8 +79,11 @@ final class TvlUploadStaging implements UploadStaging {
       modifiedEpochMs: initial.modified,
       fragmentBytes: effectiveFragmentBytes,
       compressionMode: compressionMode,
+      remoteJournal: remoteJournal,
     );
   });
+
+  String sourceName(UploadPlan plan) => _resolve(plan.sourceRef).name;
 
   Future<String> _fingerprint(
     _UploadSource source,
@@ -241,6 +249,7 @@ final class TvlUploadStaging implements UploadStaging {
 
   @override
   Future<void> release(UploadPlan plan, UploadPart part) => _io(() async {
+    if (part.artifact.path == remoteArtifactPath) return;
     final root = await _stageRoot(plan, create: false);
     final file = File(part.artifact.path);
     final attempt = file.parent;

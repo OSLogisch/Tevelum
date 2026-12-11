@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -5,6 +7,7 @@ import 'dart:typed_data';
 import 'package:sodium/sodium.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import 'encrypted_transfer_cache.dart';
 import 'local_archive_inputs.dart';
 import 'provider_archive.dart';
 import 'storage_transport.dart';
@@ -21,12 +24,14 @@ final class TelegramRestore {
     Future<int> Function()? availableBytes,
     SecureKey? resumeRowKey,
     Directory? resumeLockDirectory,
+    EncryptedTransferCache? encryptedCache,
     this.maxSearchPages = 20,
     this.maxCandidatesPerPart = 16,
     this.maxDeepScanDownloads = 128,
     this.maxDeepScanExtraBytes = defaultMaxDeepScanExtraBytes,
   }) : _availableBytes = availableBytes,
        _resumeRowKey = resumeRowKey,
+       _encryptedCache = encryptedCache,
        _resumeLockDirectory = resumeLockDirectory ?? _privateCache {
     if (maxSearchPages < 1 ||
         maxCandidatesPerPart < 1 ||
@@ -36,12 +41,20 @@ final class TelegramRestore {
     }
   }
 
-  final StorageTransport _transport;
+  final StorageTransport? _transport;
+  StorageTransport get _online =>
+      _transport ??
+      (throw const StorageTransportException(
+        StorageTransportProblem.unavailable,
+      ));
   final TvlArchive _archive;
   final Sodium _sodium;
   final Directory _privateCache;
   final Future<int> Function()? _availableBytes;
   final SecureKey? _resumeRowKey;
+  final EncryptedTransferCache? _encryptedCache;
+  static int _runningCloudDownloads = 0;
+  static final _waitingCloudDownloads = <Completer<void>>[];
   final Directory _resumeLockDirectory;
   final int maxSearchPages;
   final int maxCandidatesPerPart;
@@ -73,40 +86,53 @@ final class TelegramRestore {
     void Function(int verified, int total)? onProgress,
     Directory? leasedExportStage,
   }) async {
-    final selected = await _transport.inspectDocument(manifestRef);
-    if (selected.ref != manifestRef ||
-        manifestRef.messageId <= 0 ||
-        !_manifestName.hasMatch(selected.name)) {
-      throw _conflict;
-    }
-    final storedBytes = selected.size;
-    if (storedBytes == null ||
-        storedBytes < TvlHeader.length + 27 ||
-        storedBytes > _manifestLimit) {
-      throw _limit;
-    }
-    await _checkSpace(storedBytes, 0);
-    final resumeKey = _resumeRowKey;
-    final digest = resumeKey == null
-        ? null
-        : _sodium.crypto.genericHash.createConsumer(outLen: 32);
-    final TvlManifest manifest;
-    final Uint8List? fingerprint;
-    try {
-      manifest = await _archive.readManifest(
-        _downloadManifest(manifestRef, storedBytes).map((chunk) {
-          digest?.add(chunk);
-          return chunk;
-        }),
+    if (_encryptedCache == null) {
+      return _restore(
+        manifestRef,
         masterKey,
+        deepScan,
+        onProgress,
+        leasedExportStage,
+      );
+    }
+    if (_runningCloudDownloads < 2) {
+      _runningCloudDownloads++;
+    } else {
+      final next = Completer<void>();
+      _waitingCloudDownloads.add(next);
+      await next.future;
+    }
+    try {
+      return await _restore(
+        manifestRef,
+        masterKey,
+        deepScan,
+        onProgress,
+        leasedExportStage,
       );
     } finally {
-      fingerprint = await digest?.close();
+      if (_waitingCloudDownloads.isEmpty) {
+        _runningCloudDownloads--;
+      } else {
+        _waitingCloudDownloads.removeAt(0).complete();
+      }
     }
-    if (selected.name != '${manifest.objectId}.tvlm') throw _conflict;
-    final scan = deepScan
+  }
+
+  Future<ProviderArchiveArtifacts> _restore(
+    StorageDocumentRef manifestRef,
+    SecureKey masterKey,
+    bool deepScan,
+    void Function(int verified, int total)? onProgress,
+    Directory? leasedExportStage,
+  ) async {
+    if (manifestRef.messageId <= 0) throw _conflict;
+    final (manifest, fingerprint) = await _openManifest(manifestRef, masterKey);
+    final resumeKey = _resumeRowKey;
+    final storage = _transport;
+    final scan = deepScan && storage != null
         ? _DeepScan(
-            _transport,
+            storage,
             manifestRef,
             manifest.parts.map((part) => part.storedBytes).toSet(),
             maxSearchPages,
@@ -214,19 +240,81 @@ final class TelegramRestore {
     }
   }
 
-  Stream<Uint8List> _downloadManifest(StorageDocumentRef ref, int size) async* {
-    final file = await downloadStorageDocument(_transport, ref, maxBytes: size);
+  Future<(TvlManifest, Uint8List?)> _openManifest(
+    StorageDocumentRef ref,
+    SecureKey master,
+  ) async {
+    final cache = _encryptedCache;
+    final cacheName = cache == null ? null : _cacheName(ref, master);
     try {
-      final input = await file.open();
+      final selected = await _online.inspectDocument(ref);
+      if (selected.ref != ref || !_manifestName.hasMatch(selected.name)) {
+        throw _conflict;
+      }
+      final size = selected.size;
+      if (size == null ||
+          size < TvlHeader.length + 27 ||
+          size > _manifestLimit) {
+        throw _limit;
+      }
+      await _checkSpace(size, 0);
+      final file = await downloadStorageDocument(_online, ref, maxBytes: size);
       try {
-        yield* _readExact(input, size);
+        final result = await _readManifest(file, size, master);
+        if (selected.name != '${result.$1.objectId}.tvlm') throw _conflict;
+        if (cacheName != null) await cache!.put(cacheName, file, size);
+        return result;
+      } finally {
+        await _online.releaseDownloadedDocument(ref);
+      }
+    } on StorageTransportException catch (error) {
+      if (cacheName == null || !canResumeAfter(error.problem)) rethrow;
+      final file = await cache!.find(
+        cacheName,
+        minBytes: TvlHeader.length + 27,
+        maxBytes: _manifestLimit,
+      );
+      if (file == null) rethrow;
+      try {
+        return await _readManifest(file, await file.length(), master);
+      } on TvlException {
+        await cache.discard(cacheName);
+        rethrow;
+      }
+    }
+  }
+
+  Future<(TvlManifest, Uint8List?)> _readManifest(
+    File file,
+    int size,
+    SecureKey master,
+  ) async {
+    final digest = _resumeRowKey == null
+        ? null
+        : _sodium.crypto.genericHash.createConsumer(outLen: 32);
+    final input = await file.open();
+    final TvlManifest manifest;
+    final Uint8List? fingerprint;
+    try {
+      manifest = await _archive.readManifest(
+        _readExact(input, size).map((chunk) {
+          digest?.add(chunk);
+          return chunk;
+        }),
+        master,
+      );
+    } finally {
+      try {
+        fingerprint = await digest?.close();
       } finally {
         await input.close();
       }
-    } finally {
-      await _transport.releaseDownloadedDocument(ref);
     }
+    return (manifest, fingerprint);
   }
+
+  String _cacheName(StorageDocumentRef ref, SecureKey master) =>
+      '${LocalArchiveInputs.hex(_sodium.crypto.genericHash(message: utf8.encode(jsonEncode(['Tevelum encrypted manifest cache v1', ref.topic.scope.accountId, ref.topic.scope.chatId, ref.topic.topicId, ref.messageId])), key: master, outLen: 32))}.tvlm';
 
   Stream<Uint8List> _fragment(
     StorageTopicRef topic,
@@ -235,6 +323,26 @@ final class TelegramRestore {
     _DeepScan? scan,
   ) async* {
     final name = '${id}_${part.number.toString().padLeft(6, '0')}.tvlf';
+    final cache = _encryptedCache;
+    final cacheName = '${part.hash}.tvlf';
+    final cached = await cache?.find(
+      cacheName,
+      minBytes: part.storedBytes,
+      maxBytes: part.storedBytes,
+    );
+    if (cached != null) {
+      final input = await cached.open();
+      try {
+        if (await _matchesFragment(input, part)) {
+          await input.setPosition(0);
+          yield* _readExact(input, part.storedBytes);
+          return;
+        }
+      } finally {
+        await input.close();
+      }
+      await cache!.discard(cacheName);
+    }
     var sawCandidate = false;
     await for (final (candidate, discovery) in _candidates(
       topic,
@@ -247,7 +355,7 @@ final class TelegramRestore {
       final File file;
       try {
         file = await downloadStorageDocument(
-          _transport,
+          _online,
           candidate.ref,
           maxBytes: part.storedBytes,
           includeNonstandardName: discovery != null || candidate.name != name,
@@ -282,21 +390,9 @@ final class TelegramRestore {
             sawCandidate = true;
             await input.setPosition(0);
           }
-          final hash = _sodium.crypto.genericHash.createConsumer(outLen: 32);
-          try {
-            await for (final bytes in _readExact(input, part.storedBytes)) {
-              hash.add(bytes);
-            }
-          } on TvlException catch (error) {
-            if (error.code != TvlErrorCode.conflict) rethrow;
-            await hash.close();
-            continue;
-          } catch (_) {
-            await hash.close();
-            rethrow;
-          }
-          if (LocalArchiveInputs.hex(await hash.close()) != part.hash) continue;
+          if (!await _matchesFragment(input, part)) continue;
           discovery?.refundVerifiedDownload(part.storedBytes);
+          await cache?.put(cacheName, file, part.storedBytes);
           await input.setPosition(0);
           yield* _readExact(input, part.storedBytes);
           return;
@@ -304,7 +400,7 @@ final class TelegramRestore {
           await input.close();
         }
       } finally {
-        await _transport.releaseDownloadedDocument(candidate.ref);
+        await _online.releaseDownloadedDocument(candidate.ref);
       }
     }
     throw sawCandidate
@@ -316,6 +412,25 @@ final class TelegramRestore {
             TvlErrorCode.missingPart,
             'Remote fragment unavailable',
           );
+  }
+
+  Future<bool> _matchesFragment(
+    RandomAccessFile input,
+    TvlManifestPart part,
+  ) async {
+    final hash = _sodium.crypto.genericHash.createConsumer(outLen: 32);
+    final Uint8List digest;
+    try {
+      await for (final bytes in _readExact(input, part.storedBytes)) {
+        hash.add(bytes);
+      }
+    } on TvlException catch (error) {
+      if (error.code != TvlErrorCode.conflict) rethrow;
+      return false;
+    } finally {
+      digest = await hash.close();
+    }
+    return LocalArchiveInputs.hex(digest) == part.hash;
   }
 
   Stream<(StorageDocument, _DeepScan?)> _candidates(
@@ -344,7 +459,7 @@ final class TelegramRestore {
     if (hint != null && hint > 0) {
       final ref = (topic: topic, messageId: hint);
       try {
-        final document = await _transport.inspectDocument(
+        final document = await _online.inspectDocument(
           ref,
           includeNonstandardName: true,
         );
@@ -362,7 +477,7 @@ final class TelegramRestore {
     final cursors = <int>{};
     int? cursor;
     for (var pageIndex = 0; pageIndex < maxSearchPages; pageIndex++) {
-      final page = await _transport.listDocuments(
+      final page = await _online.listDocuments(
         topic,
         cursor: cursor,
         fileName: name,

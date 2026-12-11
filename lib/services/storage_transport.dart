@@ -202,6 +202,16 @@ abstract interface class StorageTransport {
   });
 }
 
+/// Explicit removal of a single adopted Telegram document after verification.
+abstract interface class ExternalStorageDocuments {
+  Future<void> deleteExternalDocument(
+    StorageDocumentRef ref, {
+    required bool confirmed,
+    required String expectedName,
+    required int expectedSize,
+  });
+}
+
 /// Resolves an already selected forum topic by its stable identifier.
 abstract interface class StorageTopicLookup {
   Future<StorageTopic> inspectTopic(StorageTopicRef ref);
@@ -210,6 +220,30 @@ abstract interface class StorageTopicLookup {
 /// Ordered history for a vault's append-only metadata topic.
 abstract interface class CloudMetadataHistory {
   Future<StoragePage<StorageDocument, int>> listMetadata(
+    StorageTopicRef topic, {
+    int? before,
+  });
+}
+
+/// Ordered journal documents in a vault's metadata topic.
+abstract interface class TransferJournalHistory {
+  Future<StoragePage<StorageDocument, int>> listTransferJournal(
+    StorageTopicRef topic, {
+    int? before,
+  });
+}
+
+/// Ordered server history to check for sibling manifests before collection.
+abstract interface class ManagedPayloadHistory {
+  Future<StoragePage<StorageDocument, int>> listManagedManifests(
+    StorageTopicRef topic, {
+    int? before,
+  });
+}
+
+/// Ordered server history for complete snapshot descriptors in a vault.
+abstract interface class CloudSnapshotHistory {
+  Future<StoragePage<StorageDocument, int>> listCloudSnapshots(
     StorageTopicRef topic, {
     int? before,
   });

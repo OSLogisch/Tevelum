@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:tvl_core/tvl_core.dart';
 
@@ -113,3 +115,28 @@ final class _NativeDocumentSource
 
 /// Compatibility name for callers using the Android picker.
 typedef AndroidDocumentSources = NativeDocumentSources;
+
+/// A user-selected desktop source. Only the worker opens the file handle.
+final class FileDocumentSource implements DocumentSource {
+  FileDocumentSource(this.file, this.name, this.size);
+
+  final File file;
+  @override
+  final String name;
+  @override
+  final int size;
+  RandomAccessFile? _input;
+
+  @override
+  Future<Uint8List> read(int maxBytes) async =>
+      (_input ??= await file.open()).read(maxBytes);
+
+  @override
+  Future<void> rewind() async => (_input ??= await file.open()).setPosition(0);
+
+  @override
+  Future<void> close() async {
+    await _input?.close();
+    _input = null;
+  }
+}

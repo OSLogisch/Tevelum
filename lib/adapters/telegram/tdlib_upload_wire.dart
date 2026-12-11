@@ -117,6 +117,23 @@ final class TdlibUploadWire implements UploadWire {
     }
   }
 
+  /// Verifies the exact journal-confirmed message against its wire bytes.
+  Future<UploadEvidence> verifyConfirmed(
+    UploadPlan plan,
+    UploadPart part,
+    StorageDocument document,
+  ) {
+    if (part.confirmedMessageId != document.ref.messageId) {
+      return Future.value(const UploadConflict());
+    }
+    return _verifyRemote(
+      plan,
+      part,
+      plan.containerName(part.ordinal),
+      document,
+    );
+  }
+
   Future<UploadEvidence> _scanHistory(
     UploadPlan plan,
     UploadPart part,

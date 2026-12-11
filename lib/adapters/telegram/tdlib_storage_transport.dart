@@ -5,6 +5,7 @@ import 'package:tvl_core/tvl_core.dart';
 
 import '../../services/cloud_metadata.dart';
 import '../../services/cloud_thumbnail.dart';
+import '../../services/remote_transfer_journal.dart';
 import '../../services/storage_transport.dart';
 import 'tdlib_client.dart';
 
@@ -13,9 +14,13 @@ import 'tdlib_client.dart';
 final class TdlibStorageTransport
     implements
         StorageTransport,
+        ExternalStorageDocuments,
         StorageTopicLookup,
         BoundedStorageDownloads,
         CloudMetadataHistory,
+        TransferJournalHistory,
+        ManagedPayloadHistory,
+        CloudSnapshotHistory,
         CloudGroupProvisioning {
   TdlibStorageTransport(
     this._client, {
@@ -30,7 +35,7 @@ final class TdlibStorageTransport
   static final _clientDownloads =
       Expando<Map<StorageDocumentRef, _DownloadLease>>();
   static final _validName = RegExp(
-    r'^[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mbit])$',
+    r'^(?:[0-9a-f]{32}(?:_[0-9]{6}\.tvlf|\.tvl[mbitsc])|74786a31[0-9a-f]{24}\.tvlo)$',
   );
 
   final TdlibClient _client;
@@ -398,7 +403,44 @@ final class TdlibStorageTransport
   Future<StoragePage<StorageDocument, int>> listMetadata(
     StorageTopicRef topic, {
     int? before,
-  }) => _mapped(() async {
+  }) => _cloudHistory(
+    topic,
+    before,
+    (name) => CloudMetadataCodec.operationFromFilename(name) != null,
+  );
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listTransferJournal(
+    StorageTopicRef topic, {
+    int? before,
+  }) =>
+      _cloudHistory(topic, before, RemoteTransferJournal.namePattern.hasMatch);
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listManagedManifests(
+    StorageTopicRef topic, {
+    int? before,
+  }) => _cloudHistory(
+    topic,
+    before,
+    (name) => name.length == 37 && name.endsWith('.tvlm'),
+  );
+
+  @override
+  Future<StoragePage<StorageDocument, int>> listCloudSnapshots(
+    StorageTopicRef topic, {
+    int? before,
+  }) => _cloudHistory(
+    topic,
+    before,
+    (name) => name.length == 37 && name.endsWith('.tvls'),
+  );
+
+  Future<StoragePage<StorageDocument, int>> _cloudHistory(
+    StorageTopicRef topic,
+    int? before,
+    bool Function(String name) matches,
+  ) => _mapped(() async {
     if (before != null && (before <= 0 || before > _maxTdlibSize)) {
       throw ArgumentError.value(before, 'before');
     }
@@ -426,8 +468,7 @@ final class TdlibStorageTransport
       }
       if (oldest == null || id < oldest) oldest = id;
       final candidate = _document(topic, message)?.document;
-      if (candidate != null &&
-          CloudMetadataCodec.operationFromFilename(candidate.name) != null) {
+      if (candidate != null && matches(candidate.name)) {
         documents.add(candidate);
       }
     }
@@ -872,6 +913,29 @@ final class TdlibStorageTransport
     _permit(confirmed);
     await _loadGroup(ref.topic.scope);
     await _loadDocument(ref, false);
+    await _revokeDocument(ref);
+  });
+
+  @override
+  Future<void> deleteExternalDocument(
+    StorageDocumentRef ref, {
+    required bool confirmed,
+    required String expectedName,
+    required int expectedSize,
+  }) => _mapped(() async {
+    _permit(
+      confirmed && !_validName.hasMatch(expectedName) && expectedSize >= 0,
+    );
+    await _loadGroup(ref.topic.scope);
+    final candidate = await _loadDocument(ref, true);
+    _permit(
+      candidate.document.name == expectedName &&
+          candidate.document.size == expectedSize,
+    );
+    await _revokeDocument(ref);
+  });
+
+  Future<void> _revokeDocument(StorageDocumentRef ref) async {
     final properties = await _request('getMessageProperties', {
       'chat_id': ref.topic.scope.chatId,
       'message_id': ref.messageId,
@@ -882,7 +946,7 @@ final class TdlibStorageTransport
       'message_ids': [ref.messageId],
       'revoke': true,
     }, expects: 'ok');
-  });
+  }
 
   @override
   Stream<StorageChange> changes(StorageScope scope) async* {

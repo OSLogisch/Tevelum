@@ -137,6 +137,9 @@ final class TvlCodec {
     required SecureKey masterKey,
     TvlKind? expectedKind,
     int? plaintextLimit,
+    // With transient output, consumers must copy bytes they retain before
+    // requesting another chunk or cancelling the stream.
+    bool transientOutput = false,
     void Function(TvlHeader)? onAuthenticatedHeader,
     void Function(TvlRecordCodec)? onRecord,
   }) async* {
@@ -183,48 +186,59 @@ final class TvlCodec {
           ciphertextLength: length,
         );
         final (plaintext, tag) = session.pull(ciphertext, ad);
-        final payload = TvlRecords.decodePayload(
-          plaintext,
-          kind: header.kind,
-          remainingBudget: remaining,
-        );
-        TvlRecords.validateTag(
-          tag,
-          payload: payload,
-          header: header,
-          index: index,
-        );
-        remaining -= payload.originalLength;
-        final finalRecord = tag == TvlRecords.finalTag;
-        if (finalRecord && await input.hasByte()) {
-          throw const TvlException(
-            TvlErrorCode.invalidFormat,
-            'Bytes after FINAL record',
+        Uint8List? expanded;
+        try {
+          final payload = TvlRecords.decodePayload(
+            plaintext,
+            kind: header.kind,
+            remainingBudget: remaining,
           );
-        }
-        final Uint8List body;
-        if (payload.codec == TvlRecordCodec.zstd) {
-          final decoder = compression;
-          if (decoder == null) {
-            throw const TvlException(
-              TvlErrorCode.unsupported,
-              'Zstd adapter unavailable',
-            );
-          }
-          body = decoder.decompress(payload.body, payload.originalLength);
-          if (body.length != payload.originalLength) {
+          TvlRecords.validateTag(
+            tag,
+            payload: payload,
+            header: header,
+            index: index,
+          );
+          remaining -= payload.originalLength;
+          final finalRecord = tag == TvlRecords.finalTag;
+          if (finalRecord && await input.hasByte()) {
             throw const TvlException(
               TvlErrorCode.invalidFormat,
-              'Decoded record length mismatch',
+              'Bytes after FINAL record',
             );
           }
-        } else {
-          body = payload.body;
+          final Uint8List body;
+          if (payload.codec == TvlRecordCodec.zstd) {
+            final decoder = compression;
+            if (decoder == null) {
+              throw const TvlException(
+                TvlErrorCode.unsupported,
+                'Zstd adapter unavailable',
+              );
+            }
+            body = expanded = decoder.decompress(
+              payload.body,
+              payload.originalLength,
+            );
+            if (body.length != payload.originalLength) {
+              throw const TvlException(
+                TvlErrorCode.invalidFormat,
+                'Decoded record length mismatch',
+              );
+            }
+          } else {
+            body = payload.body;
+          }
+          if (index == 0) onAuthenticatedHeader?.call(header);
+          onRecord?.call(payload.codec);
+          if (body.isNotEmpty) yield body;
+          if (finalRecord) break;
+        } finally {
+          if (transientOutput) {
+            plaintext.fillRange(0, plaintext.length, 0);
+            expanded?.fillRange(0, expanded.length, 0);
+          }
         }
-        if (index == 0) onAuthenticatedHeader?.call(header);
-        onRecord?.call(payload.codec);
-        if (body.isNotEmpty) yield body;
-        if (finalRecord) break;
       }
     } finally {
       session.dispose();

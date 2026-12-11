@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
+import 'package:tevelum/services/encrypted_transfer_cache.dart';
 import 'package:tevelum/services/provider_archive.dart';
 import 'package:tevelum/services/storage_transport.dart';
 import 'package:tevelum/services/telegram_restore.dart';
@@ -78,6 +79,43 @@ void main() {
     resumeLockDirectory: staging.parent,
     maxDeepScanDownloads: maxDeepScanDownloads,
     maxDeepScanExtraBytes: maxDeepScanExtraBytes,
+  );
+
+  test(
+    'verified ciphertext survives an interrupted restore and serves offline',
+    () async {
+      final retained = await staging.parent.createTemp('encrypted-');
+      TelegramRestore reader(StorageTransport? transport) => TelegramRestore(
+        transport,
+        archive,
+        sodium,
+        staging,
+        encryptedCache: EncryptedTransferCache(retained),
+      );
+      final manifest = documents.last.ref;
+      final first = documents.first.ref;
+      storage.unavailable = documents[1].ref;
+      await expectLater(
+        reader(storage).restore(manifestRef: manifest, masterKey: master),
+        throwsA(isA<StorageTransportException>()),
+      );
+      expect(await staging.list().toList(), isEmpty);
+      expect(await retained.list().length, 2);
+      final count = storage.released.where((ref) => ref == first).length;
+      storage.unavailable = null;
+      final restored = await reader(
+        storage,
+      ).restore(manifestRef: manifest, masterKey: master);
+      expect(await restored.files.single.readAsBytes(), original);
+      expect(storage.released.where((ref) => ref == first).length, count);
+      await restored.directory.delete(recursive: true);
+
+      final disconnected = await reader(
+        null,
+      ).restore(manifestRef: manifest, masterKey: master);
+      expect(await disconnected.files.single.readAsBytes(), original);
+      expect(storage.released.where((ref) => ref == first).length, count);
+    },
   );
 
   test(

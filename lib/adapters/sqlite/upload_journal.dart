@@ -5,6 +5,9 @@ import 'package:sodium/sodium.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:tvl_core/tvl_core.dart';
 
+import 'native_sqlite.dart';
+
+import '../../services/remote_transfer_journal.dart';
 import '../../services/storage_transport.dart';
 import '../../services/upload_coordinator.dart';
 
@@ -52,10 +55,47 @@ final class SqliteUploadJournal implements UploadJournal {
       final key = sodium.secureCopy(bytes);
       Database? db;
       try {
-        db = sqlite3.open(path);
+        db = openVaultDatabase(
+          path,
+          sodium: sodium,
+          masterKey: masterKey,
+          installationId: installationId,
+          verifyLegacy: (source) {
+            if (source.userVersion != _schemaVersion ||
+                source.select('PRAGMA application_id').single.values.single !=
+                    _applicationId) {
+              throw const UploadJournalException(
+                UploadJournalError.unsupportedSchema,
+              );
+            }
+            final existing = SqliteUploadJournal._(
+              source,
+              sodium,
+              key,
+              workspace,
+            );
+            final rows = source.select(
+              'SELECT payload FROM upload_workspaces WHERE id = ?',
+              [workspace],
+            );
+            if (rows.length != 1 ||
+                existing._unseal(
+                      'upload_workspaces',
+                      [],
+                      rows.single['payload'],
+                    ) !=
+                    'TVL1 upload journal') {
+              _corrupt();
+            }
+          },
+        );
         final journal = SqliteUploadJournal._(db, sodium, key, workspace);
         journal._initialize();
         return journal;
+      } on VaultDatabaseException {
+        db?.dispose();
+        key.dispose();
+        throw const UploadJournalException(UploadJournalError.corrupt);
       } catch (_) {
         db?.dispose();
         key.dispose();
@@ -89,7 +129,69 @@ final class SqliteUploadJournal implements UploadJournal {
     });
   }
 
-  String? pendingForTopic(StorageTopicRef topic) {
+  bool hasJob(String fileId) => _jobRow(fileId) != null;
+
+  /// Mirrors authenticated Telegram state into the existing local ledger. A
+  /// matching local stage may still be needed by TDLib, so retain its path.
+  void syncRemote(RemoteTransferJob remote, {UploadPlan? verifiedLocalPlan}) {
+    final id = remote.plan.fileId;
+    if (_jobRow(id) == null) create(verifiedLocalPlan ?? remote.plan);
+    _write(() {
+      final current = checkpoint(id);
+      final plan = current.plan;
+      if (plan.target != remote.plan.target ||
+          plan.sourceFingerprint != remote.plan.sourceFingerprint ||
+          plan.sourceBytes != remote.plan.sourceBytes ||
+          plan.fragmentBytes != remote.plan.fragmentBytes ||
+          plan.compressionMode != remote.plan.compressionMode ||
+          current.nextOrdinal > remote.nextOrdinal)
+        _conflict();
+      final active = remote.active?.part;
+      for (final incoming in [
+        ...remote.confirmed.skip(current.nextOrdinal - 1),
+        ?active,
+      ]) {
+        final ordinal = incoming.ordinal;
+        final local = readPart(id, ordinal);
+        if (local?.confirmedMessageId != null &&
+            local?.confirmedMessageId != incoming.confirmedMessageId)
+          _conflict();
+        final matches =
+            local?.artifact.containerHash == incoming.artifact.containerHash;
+        final part = UploadPart(
+          ordinal,
+          matches ? local!.artifact : incoming.artifact,
+          temporaryMessageId: matches ? local?.temporaryMessageId : null,
+          confirmedMessageId: incoming.confirmedMessageId,
+        );
+        _db.execute(
+          'INSERT OR REPLACE INTO job_parts (workspace, job, ordinal, payload) VALUES (?, ?, ?, ?)',
+          [_workspace, id, ordinal, _sealPart(id, part)],
+        );
+      }
+      // No active remote claim means the local reservation never dispatched,
+      // or Telegram definitively rejected the dispatch.
+      if (active == null && !remote.done) {
+        _db.execute(
+          'DELETE FROM job_parts WHERE workspace = ? AND job = ? AND ordinal = ?',
+          [_workspace, id, remote.nextOrdinal],
+        );
+      }
+      _db.execute(
+        'UPDATE jobs SET payload = ? WHERE workspace = ? AND id = ?',
+        [
+          _sealJob(plan, remote.nextOrdinal, remoteJournal: true),
+          _workspace,
+          id,
+        ],
+      );
+    });
+  }
+
+  Iterable<UploadCheckpoint> pendingForTopic(
+    StorageTopicRef topic, {
+    bool legacyOnly = false,
+  }) sync* {
     String? cursor;
     while (true) {
       final rows = _db.select(
@@ -101,12 +203,14 @@ final class SqliteUploadJournal implements UploadJournal {
         final id = row['id'] as String;
         final job = checkpoint(id);
         if (job.plan.target == topic &&
+            (!legacyOnly || !job.plan.remoteJournal) &&
+            !job.plan.sourceRef.startsWith('document:archive:') &&
             job.nextOrdinal <= job.plan.manifestOrdinal) {
-          return id;
+          yield job;
         }
         cursor = id;
       }
-      if (rows.length < 50) return null;
+      if (rows.length < 50) return;
     }
   }
 
@@ -118,7 +222,10 @@ final class SqliteUploadJournal implements UploadJournal {
       throw const UploadJournalException(UploadJournalError.missingJob);
     }
     final value = _unseal('jobs', [fileId], row['payload']);
-    if (value
+    final fields = value is List && value.length == 11
+        ? [...value, false]
+        : value;
+    if (fields
         case [
           final String sourceRef,
           final String sourceFingerprint,
@@ -131,6 +238,7 @@ final class SqliteUploadJournal implements UploadJournal {
           final int fragmentBytes,
           final int compressionMode,
           final int nextOrdinal,
+          final bool remoteJournal,
         ]
         when compressionMode >= 0 &&
             compressionMode < TvlCompressionMode.values.length) {
@@ -147,6 +255,7 @@ final class SqliteUploadJournal implements UploadJournal {
         modifiedEpochMs: modifiedEpochMs,
         fragmentBytes: fragmentBytes,
         compressionMode: TvlCompressionMode.values[compressionMode],
+        remoteJournal: remoteJournal,
       );
       if (_validPlan(plan) &&
           nextOrdinal >= 1 &&
@@ -362,23 +471,25 @@ final class SqliteUploadJournal implements UploadJournal {
     );
   }
 
-  Uint8List _sealJob(UploadPlan plan, int nextOrdinal) => _seal(
-    'jobs',
-    [plan.fileId],
-    [
-      plan.sourceRef,
-      plan.sourceFingerprint,
-      plan.target.scope.accountId,
-      plan.target.scope.chatId,
-      plan.target.topicId,
-      plan.fragmentCount,
-      plan.sourceBytes,
-      plan.modifiedEpochMs,
-      plan.fragmentBytes,
-      plan.compressionMode.index,
-      nextOrdinal,
-    ],
-  );
+  Uint8List _sealJob(UploadPlan plan, int nextOrdinal, {bool? remoteJournal}) =>
+      _seal(
+        'jobs',
+        [plan.fileId],
+        [
+          plan.sourceRef,
+          plan.sourceFingerprint,
+          plan.target.scope.accountId,
+          plan.target.scope.chatId,
+          plan.target.topicId,
+          plan.fragmentCount,
+          plan.sourceBytes,
+          plan.modifiedEpochMs,
+          plan.fragmentBytes,
+          plan.compressionMode.index,
+          nextOrdinal,
+          if (remoteJournal ?? plan.remoteJournal) true,
+        ],
+      );
 
   Uint8List _sealPart(String fileId, UploadPart part) => _seal(
     'job_parts',
