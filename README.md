@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png" width="112" alt="Tevelum app icon">
+  <img src="https://raw.githubusercontent.com/OSLogisch/Tevelum/4e036133286ab51d18b449e6d9eb5bf09fc727a8/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png" width="112" alt="Tevelum app icon">
 
   <h1>Tevelum</h1>
 
