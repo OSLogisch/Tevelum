@@ -17,6 +17,7 @@ enum TelegramSetupStage {
   openFfi,
   setTdlibParameters,
   waitForPhone,
+  setAuthenticationPhoneNumber,
 }
 
 final class TelegramConnectionDiagnostics {
@@ -33,7 +34,19 @@ final class TelegramConnectionDiagnostics {
     _append(next.name);
   }
 
-  void fail(Object error) {
+  void phoneResult(String result, String connection) {
+    _append('setAuthenticationPhoneNumber $result / connection $connection');
+  }
+
+  void authorizationState(TdlibAuthStep step) {
+    _append('TDLib-Autorisierung: ${step.name}');
+  }
+
+  void logoutRequested() {
+    _append('Tevelum-Anfrage: logOut');
+  }
+
+  void fail(Object error, {TelegramSetupStage? operation}) {
     final detail = switch (error) {
       DeviceSecretStoreException() => [
         error.code.name,
@@ -47,7 +60,7 @@ final class TelegramConnectionDiagnostics {
       TimeoutException() => 'timeout',
       _ => 'unexpectedError',
     };
-    _append('${stage?.name ?? 'setup'} failed: $detail');
+    _append('${(operation ?? stage)?.name ?? 'setup'} failed: $detail');
   }
 
   void _append(String event) {

@@ -19,9 +19,7 @@ void main(List<String> arguments) => runApp(
         : const LocalVault(),
     telegram: TelegramWorkspace(
       useTestDc: _telegramTestDc,
-      liveApproved:
-          _telegramTestDc ||
-          const bool.fromEnvironment('TEVELUM_TELEGRAM_LIVE_APPROVED'),
+      liveApproved: _telegramTestDc,
     ),
     offline: arguments.contains('--offline'),
   ),

@@ -50,3 +50,35 @@ Die Projektlizenz bleibt gemäß Masterplan beim Rechteinhaber.
 | [Bot-Bedingungen](https://telegram.org/tos/bot-developers) § 5.2(e) | Das Cloud-Speicher-Beispiel steht in den Regeln für die Bot-Plattform. Der geplante Betrieb verwendet einen direkten TDLib-Client mit persönlichem Konto. Die Einordnung unter den Client-Bedingungen bleibt separat offen. |
 
 **Status: offen.** Vor echten Konto- und Live-Tests dokumentiert der Projektverantwortliche die Zulässigkeitsentscheidung samt Geltungsbereich. Bei fortbestehendem Konflikt ist gemäß Masterplan eine Klärung durch Telegram oder eine qualifizierte Prüfung erforderlich. Diese Bestandsaufnahme umfasst ausschließlich öffentliche Dokumentation und lokale Toolchain-Prüfungen. Offline-Entwicklung, Fake-TDLib-Tests sowie native ABI- und Secure-Store-Prüfungen können weiterlaufen. [Masterplan, Abschnitte 10.5 und 22](../MASTERPLAN.md)
+
+## Telegram-Sitzungswiderruf in Build 11
+
+Nach dem Login mit dem iOS-Produktionspaket von Commit `10ce2c7`
+wurden laut Nutzer Tevelum und die offizielle Telegram-App unmittelbar
+abgemeldet. Die beiden bekannten TDLib-Berichte beschreiben vergleichbare
+Widerrufe auf mehreren Geräten. Der TDLib-Maintainer führt sie auf
+serverseitige Sicherheitsmechanismen zurück und nennt weder ein spezielles
+Clientereignis für die Ursache noch einen clientseitigen Schutz dagegen.
+Ein serverseitiger Widerruf ist eine plausible Erklärung für Build 11.
+Für diesen konkreten Vorfall fehlt eine bestätigte Telegram-Ursache.
+[TDLib #3044](https://github.com/tdlib/td/issues/3044) ·
+[TDLib #3101](https://github.com/tdlib/td/issues/3101)
+
+| Pfad | Befund für Build 11 |
+| --- | --- |
+| Konfiguration | TDLib 1.8.71, Revision `1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d`. Das Livepaket verwendet Produktions-DCs. Der Testmodus führt getrennte Profilreferenzen. Gerätegebundene Schlüssel schützen die TDLib-Datenbank. Leere `system_version` lässt TDLib die OS-Version bestimmen. Der Client meldet bisher `Tevelum` als Gerätemodell und `de` als Systemsprache. Das sind offene Metadatenabweichungen vom Schema, ohne Nachweis eines Zusammenhangs mit dem Vorfall. |
+| Anmeldung und Sitzungsstart | Telefonnummer, optionale E-Mail-Verifizierung, Code und 2FA folgen den TDLib-Zuständen. Auf `Ready` folgt `getMe` zur Kontozuordnung. Die iOS-Präsenz wird nach dem Lebenszyklus gesetzt. Der Code fordert nur auf Nutzeraktion eine erneute Codezustellung an. |
+| Ausdrückliche Abmeldung | Tevelum sendet `logOut` für die eigene TDLib-Sitzung. Nur ein zuvor gespeicherter Nutzerauftrag kann nach Wiederverbindung fortgesetzt werden. Die Zustandspfade unterscheiden den eigenen Auftrag vom durch TDLib gemeldeten Widerruf. |
+| App-Schließen, Offline-Modus und lokale Entfernung | Der Client sendet `close`. Lokale Entfernung räumt Schlüssel und Sitzungsdateien auf. Im Produktionspfad existiert kein Aufruf von `terminateSession` oder `terminateAllOtherSessions`. |
+| Widerruf und Verbindungsabbruch | `SESSION_REVOKED`, `AUTH_KEY_UNREGISTERED` und relevante TDLib-Zustandswechsel werden von regulärem Schließen unterschieden. Ein erkannter Widerruf sperrt kontogebundene Online-Funktionen. Die Diagnose trennt TDLib-Zustände von einem durch Tevelum gesendeten `logOut`. |
+| API-Konformität | Die Bedingungen verlangen für die Anwendung eine eigene API-ID, eine sichtbare API-Kennzeichnung und erwartungsgemäße Telegram-Grundfunktionen. Tevelum kennzeichnet die API, trennt seine Marke, verwirft Kanäle in den sichtbaren Telegram-Pfaden und meldet Präsenz, Lesen und Tippen. Der grundlegende Funktionsumfang und die Interoperabilität des Datei- und Chat-Clients sind für eine Produktionsfreigabe noch nicht vollständig nachgewiesen. |
+
+[TDLib-Schema der geprüften Revision](https://github.com/tdlib/td/blob/1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d/td/generate/scheme/td_api.tl) ·
+[Telegram-Client-Bedingungen](https://core.telegram.org/api/terms) ·
+[Telegram-App-Registrierung](https://core.telegram.org/api/obtaining_api_id)
+
+Der Produktionsmodus bleibt gesperrt. Eine Reproduktion auf Test-DCs kann
+die App-Pfade prüfen, aber keine Aussage darüber treffen, ob Telegrams
+Produktionsserver eine Sitzung widerrufen. Netzwerkversuche erfolgen nur
+mit einem separaten Entwicklungskonto. Bei einem weiteren
+Sitzungswiderruf endet der Versuch ohne automatische Neuanmeldung.

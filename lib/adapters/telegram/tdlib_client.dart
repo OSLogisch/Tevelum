@@ -112,6 +112,12 @@ class TdlibRequestError implements Exception {
           when diagnostic.startsWith("Can't init database in the directory ") ||
               diagnostic.startsWith("Can't init files directory ") =>
         TdlibAuthProblem.databaseUnavailable,
+      (_, _, 'API_ID_INVALID' || 'API_ID_PUBLISHED_FLOOD') =>
+        TdlibAuthProblem.apiCredentialsRejected,
+      (_, _, 'PHONE_NUMBER_BANNED') => TdlibAuthProblem.phoneNumberBanned,
+      (_, _, 'PHONE_NUMBER_FLOOD' || 'PHONE_PASSWORD_FLOOD') =>
+        TdlibAuthProblem.rateLimited,
+      (_, 429, _) => TdlibAuthProblem.rateLimited,
       (_, _, 'PHONE_NUMBER_INVALID') => TdlibAuthProblem.invalidPhoneNumber,
       (_, _, 'PHONE_CODE_INVALID') => TdlibAuthProblem.invalidCode,
       (_, _, 'PHONE_CODE_EXPIRED') => TdlibAuthProblem.expiredCode,
@@ -135,6 +141,9 @@ class TdlibRequestError implements Exception {
 }
 
 enum TdlibAuthProblem {
+  apiCredentialsRejected,
+  phoneNumberBanned,
+  rateLimited,
   invalidPhoneNumber,
   invalidCode,
   expiredCode,
