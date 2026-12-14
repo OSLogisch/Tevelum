@@ -339,16 +339,13 @@ class _TelegramSettingsState extends State<TelegramSettings> {
               const Text(
                 'Telegram verlangt eine zusätzliche Prüfung. Du kannst lokal weiterarbeiten.',
               )
-            else if (_configured)
+            else if (_configured &&
+                state.problem != TelegramAuthProblem.sessionRevoked)
               FilledButton(
                 onPressed: _working ? null : () => _run(workspace.start),
-                child: Text(
-                  state.problem == TelegramAuthProblem.sessionRevoked
-                      ? 'Erneut bei Telegram anmelden'
-                      : 'Telegram öffnen',
-                ),
+                child: const Text('Telegram öffnen'),
               )
-            else ...[
+            else if (!_configured) ...[
               if (isIOS) ...[
                 const Text(
                   'Gib die API-ID und den API-Hash für Tevelum ein. '
@@ -539,7 +536,7 @@ class _TelegramSettingsState extends State<TelegramSettings> {
     TelegramAuthProblem.unlockCancelled =>
       'Die Geräteentsperrung wurde abgebrochen.',
     TelegramAuthProblem.sessionRevoked =>
-      'Telegram hat die Sitzung widerrufen.',
+      'Die Telegram-Sitzung wurde gesperrt. Prüfe zuerst die aktiven Geräte in der offiziellen Telegram-App.',
     TelegramAuthProblem.logoutPending =>
       'Die Abmeldung wird beim nächsten Online-Start fortgesetzt.',
     TelegramAuthProblem.timeout =>

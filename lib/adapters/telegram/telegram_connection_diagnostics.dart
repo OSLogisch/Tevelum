@@ -50,6 +50,12 @@ final class TelegramConnectionDiagnostics {
     _append('${stage?.name ?? 'setup'} failed: $detail');
   }
 
+  void authTransition(String step, String connection, String? problem) {
+    _append(
+      ['auth', step, connection, if (problem != null) problem].join(' / '),
+    );
+  }
+
   void _append(String event) {
     if (_events.length == 24) _events.removeAt(0);
     _events.add(event);

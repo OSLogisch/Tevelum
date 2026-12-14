@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' show PlatformDispatcher;
 
 import '../adapters/platform/device_secret_store.dart';
 import '../adapters/platform/native_telegram_storage.dart';
@@ -44,8 +45,8 @@ final class TelegramWorkspace {
               );
             }
           : null,
-      systemLanguageCode: 'de',
-      deviceModel: 'Tevelum',
+      systemLanguageCode: PlatformDispatcher.instance.locale.toLanguageTag(),
+      deviceModel: 'Tevelum (${Platform.operatingSystem})',
       appVersion: '0.1.0',
     );
   }
